@@ -359,6 +359,30 @@ impl Pui {
                         if workflow_id.is_none() {
                             layout.hidden.insert(Card::Workflow);
                         }
+                        let outputs_empty = if task.is_some() {
+                            task_outputs.is_empty()
+                        } else {
+                            self.outputs.is_empty()
+                        };
+                        let pulls_empty =
+                            bound_pr_summary.is_none() && self.pulls.links.is_empty();
+                        let has_bg_jobs = !self.agents.active.is_empty()
+                            && !self.automation.active_chat_jobs(&self.agents.active).is_empty();
+                        let bg_empty = active_bg_count == 0
+                            && finished_bg_count == 0
+                            && !has_bg_jobs
+                            && self
+                                .inspector_workflow()
+                                .is_none_or(|t| !t.phase.active());
+                        if outputs_empty {
+                            layout.hidden.insert(Card::Outputs);
+                        }
+                        if pulls_empty {
+                            layout.hidden.insert(Card::Pulls);
+                        }
+                        if bg_empty {
+                            layout.hidden.insert(Card::BackgroundTasks);
+                        }
                         let mut open_pr_from_card = false;
                         let action = inspector::stack_actions(
                             ui,
@@ -707,6 +731,15 @@ impl Pui {
                         }
                         if workflow_id.is_none() && !original_hidden.contains(&Card::Workflow) {
                             layout.hidden.remove(&Card::Workflow);
+                        }
+                        for (empty, card) in [
+                            (outputs_empty, Card::Outputs),
+                            (pulls_empty, Card::Pulls),
+                            (bg_empty, Card::BackgroundTasks),
+                        ] {
+                            if empty && !original_hidden.contains(&card) {
+                                layout.hidden.remove(&card);
+                            }
                         }
                         self.prefs.cards = layout;
                         if action == Some(Card::Workflow) {
@@ -1579,10 +1612,16 @@ mod tests {
             collect_texts(&clipped.shape, &mut texts);
         }
         assert!(
-            texts
+            !texts
                 .iter()
-                .any(|(t, _)| t == "No active background tasks."),
-            "foreground tools should not populate Background tasks: {texts:?}"
+                .any(|(t, _)| t == "Background tasks" || t == "No active background tasks."),
+            "empty Background tasks card must stay hidden when only foreground tools ran: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|(t, _)| t == "Pull requests" || t == "No pull request links in this chat."),
+            "empty Pull requests card must stay hidden: {texts:?}"
         );
         assert!(
             !texts

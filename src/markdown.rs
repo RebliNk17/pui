@@ -530,6 +530,17 @@ fn show_galley_with_find(
         }
     }
 }
+fn heading_metrics(level: Option<pulldown_cmark::HeadingLevel>) -> (f32, f32, f32, f32) {
+    use pulldown_cmark::HeadingLevel::*;
+    match level {
+        Some(H1) => (19.5, 26.0, 11.0, 6.0),
+        Some(H2) => (17.0, 22.0, 10.0, 5.0),
+        Some(H3) => (15.0, 22.0, 8.0, 4.0),
+        Some(H4 | H5 | H6) => (14.0, 21.0, 6.0, 3.0),
+        None => (14.0, 22.0, 0.0, 0.0),
+    }
+}
+
 fn format(
     ctx: &egui::Context,
     bold: bool,
@@ -538,17 +549,35 @@ fn format(
     code: bool,
     link: bool,
 ) -> TextFormat {
+    format_with_heading(
+        ctx,
+        bold,
+        italic,
+        heading.then_some(pulldown_cmark::HeadingLevel::H2),
+        code,
+        link,
+    )
+}
+
+fn format_with_heading(
+    ctx: &egui::Context,
+    bold: bool,
+    italic: bool,
+    heading_level: Option<pulldown_cmark::HeadingLevel>,
+    code: bool,
+    link: bool,
+) -> TextFormat {
     let colors = crate::theme::palette(ctx);
     // Inline code shares the surrounding text's size; a smaller monospace font
     // has a shorter ascent and looks raised even with the same line height.
-    let size = if heading { 17.0 } else { 14.0 };
+    let (size, leading, _, _) = heading_metrics(heading_level);
     TextFormat {
         font_id: if code {
             FontId::monospace(size)
         } else {
             FontId::new(
                 size,
-                if bold || heading {
+                if bold || heading_level.is_some() {
                     egui::FontFamily::Name("body-bold".into())
                 } else {
                     egui::FontFamily::Proportional
@@ -568,7 +597,7 @@ fn format(
             Color32::TRANSPARENT
         },
         italics: italic,
-        line_height: Some(22.0),
+        line_height: Some(leading),
         valign: egui::Align::Center,
         ..Default::default()
     }
@@ -673,14 +702,20 @@ fn show_events_with_media(
     } else {
         Vec::new()
     };
-    let text_format = |ctx: &egui::Context, bold, italic, heading, code, link| {
-        let mut format = format(ctx, bold, italic, heading, code, link);
+    let text_format = |ctx: &egui::Context,
+                       bold,
+                       italic,
+                       heading_level: Option<pulldown_cmark::HeadingLevel>,
+                       code,
+                       link| {
+        let mut format = format_with_heading(ctx, bold, italic, heading_level, code, link);
         if reply {
-            format.line_height = Some(21.0);
+            if heading_level.is_none() {
+                format.line_height = Some(21.0);
+            }
             if code {
-                // A neutral wash, not a second card or an accent-colored pill.
                 format.background = if ctx.style().visuals.dark_mode {
-                    Color32::from_white_alpha(6)
+                    Color32::from_white_alpha(8)
                 } else {
                     Color32::from_black_alpha(8)
                 };
@@ -698,7 +733,9 @@ fn show_events_with_media(
     };
     let mut job = LayoutJob::default();
     let mut links = Vec::new();
-    let (mut bold, mut italic, mut heading) = (false, false, false);
+    let (mut bold, mut italic) = (false, false);
+    let mut heading: Option<pulldown_cmark::HeadingLevel> = None;
+    let mut has_emitted_block = false;
     let mut link: Option<String> = None;
     let mut capsule_link = false;
     let mut image_dest: Option<(String, String)> = None;
@@ -732,10 +769,14 @@ fn show_events_with_media(
                 event_index += 1;
             }
             reply::list(ui, &events[start..event_index], top_level);
+            has_emitted_block = true;
+            if top_level {
+                ui.add_space(4.0);
+            }
             event_index = (event_index + 1).min(events.len());
             continue;
         }
-        if let Event::Start(Tag::BlockQuote(Some(kind))) = event {
+        if let Event::Start(Tag::BlockQuote(kind_opt)) = event {
             flush(ui, &mut job, &mut links);
             let start = event_index;
             let mut depth = 1;
@@ -753,7 +794,12 @@ fn show_events_with_media(
                 event_index += 1;
             }
             let body = &events[start..event_index];
-            alert(ui, kind, body);
+            if let Some(kind) = kind_opt {
+                alert(ui, kind, body);
+            } else {
+                blockquote(ui, body, reply);
+            }
+            has_emitted_block = true;
             event_index = (event_index + 1).min(events.len());
             continue;
         }
@@ -777,15 +823,20 @@ fn show_events_with_media(
             Event::End(TagEnd::Table) => {
                 if let Some(table) = table.take() {
                     table.show(ui);
-                    ui.add_space(6.0);
+                    has_emitted_block = true;
+                    ui.add_space(8.0);
                 }
             }
             Event::Start(Tag::Strong) => bold = true,
             Event::End(TagEnd::Strong) => bold = false,
             Event::Start(Tag::Emphasis) => italic = true,
             Event::End(TagEnd::Emphasis) => italic = false,
-            Event::Start(Tag::Heading { .. }) => {
+            Event::Start(Tag::Heading { level, .. }) => {
                 flush(ui, &mut job, &mut links);
+                let (_, _, space_before, _) = heading_metrics(Some(level));
+                if has_emitted_block && top_level {
+                    ui.add_space(space_before);
+                }
                 let target: Option<usize> = ui.ctx().data(|d| d.get_temp(scroll_heading_id()));
                 if target == Some(heading_index) {
                     ui.scroll_to_cursor(Some(egui::Align::TOP));
@@ -793,12 +844,14 @@ fn show_events_with_media(
                         .data_mut(|d| d.remove_temp::<usize>(scroll_heading_id()));
                 }
                 heading_index += 1;
-                heading = true;
+                heading = Some(level);
             }
-            Event::End(TagEnd::Heading(_)) => {
+            Event::End(TagEnd::Heading(level)) => {
                 flush(ui, &mut job, &mut links);
-                heading = false;
-                ui.add_space(4.0);
+                let (_, _, _, space_after) = heading_metrics(Some(level));
+                heading = None;
+                has_emitted_block = true;
+                ui.add_space(space_after);
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
                 capsule_link = false;
@@ -879,96 +932,147 @@ fn show_events_with_media(
                         .ctx()
                         .data(|d| d.get_temp::<bool>(mermaid_src_id))
                         .unwrap_or(false);
+                if has_emitted_block && top_level {
+                    ui.add_space(2.0);
+                }
+                let block_width = ui.available_width().max(120.0);
                 egui::Frame::new()
                     .fill(colors.code_bg)
                     .stroke(egui::Stroke::new(1.0, colors.border))
-                    .corner_radius(8)
-                    .inner_margin(12)
+                    .corner_radius(10)
+                    .inner_margin(0)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(theme::small(ui, &language));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if crate::icons::button(
-                                        ui,
-                                        crate::icons::Icon::Copy,
-                                        "Copy code",
-                                    )
-                                    .clicked()
-                                    {
-                                        ui.ctx().copy_text(code_text.clone());
-                                    }
-                                    if reply
-                                        && let Some(command) =
-                                            is_runnable_shell_block(&language, &code_text)
-                                    {
-                                        let run_btn = crate::icons::button(
-                                            ui,
-                                            crate::icons::Icon::Play,
-                                            "Run in Terminal",
-                                        );
-                                        #[cfg(test)]
-                                        ui.ctx().data_mut(|d| {
-                                            let mut rects = d
-                                                .get_temp::<Vec<(String, egui::Rect)>>(
-                                                    egui::Id::new("markdown-run-buttons"),
-                                                )
-                                                .unwrap_or_default();
-                                            rects.push((command.clone(), run_btn.rect));
-                                            d.insert_temp(
-                                                egui::Id::new("markdown-run-buttons"),
-                                                rects,
-                                            );
-                                        });
-                                        if run_btn.clicked() {
-                                            request_terminal_command(ui.ctx(), command);
-                                        }
-                                    }
-                                    if is_mermaid {
-                                        let toggle_label = if show_mermaid_source {
-                                            "Diagram"
+                        let inner_w = (block_width - 2.0).max(100.0);
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        egui::Frame::new()
+                            .fill(colors.surface.gamma_multiply(0.55))
+                            .corner_radius(egui::CornerRadius {
+                                nw: 9,
+                                ne: 9,
+                                sw: 0,
+                                se: 0,
+                            })
+                            .inner_margin(egui::Margin::symmetric(12, 4))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 24.0).max(80.0));
+                                ui.horizontal(|ui| {
+                                    let lang_label =
+                                        language.split_whitespace().next().unwrap_or("");
+                                    ui.label(
+                                        RichText::new(if lang_label.is_empty() {
+                                            "code"
                                         } else {
-                                            "Source"
-                                        };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(theme::small(ui, toggle_label))
-                                                    .frame(false),
+                                            lang_label
+                                        })
+                                        .font(FontId::monospace(11.0))
+                                        .color(colors.muted),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if crate::icons::button(
+                                                ui,
+                                                crate::icons::Icon::Copy,
+                                                "Copy code",
                                             )
                                             .clicked()
-                                        {
-                                            show_mermaid_source = !show_mermaid_source;
-                                            ui.ctx().data_mut(|d| {
-                                                d.insert_temp(mermaid_src_id, show_mermaid_source);
-                                            });
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                        let rendered_diagram =
-                            is_mermaid && !show_mermaid_source && mermaid::show(ui, &code_text);
-                        if !rendered_diagram {
-                            egui::ScrollArea::horizontal()
-                                .id_salt(ui.next_auto_id())
-                                .show(ui, |ui| {
-                                    let text = code_text.trim_end();
-                                    let response = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(text)
-                                                .font(FontId::monospace(12.0))
-                                                .color(colors.code_text),
-                                        )
-                                        .selectable(true),
+                                            {
+                                                ui.ctx().copy_text(code_text.clone());
+                                            }
+                                            if reply
+                                                && let Some(command) =
+                                                    is_runnable_shell_block(&language, &code_text)
+                                            {
+                                                let run_btn = crate::icons::button(
+                                                    ui,
+                                                    crate::icons::Icon::Play,
+                                                    "Run in Terminal",
+                                                );
+                                                #[cfg(test)]
+                                                ui.ctx().data_mut(|d| {
+                                                    let mut rects = d
+                                                        .get_temp::<Vec<(String, egui::Rect)>>(
+                                                            egui::Id::new("markdown-run-buttons"),
+                                                        )
+                                                        .unwrap_or_default();
+                                                    rects.push((command.clone(), run_btn.rect));
+                                                    d.insert_temp(
+                                                        egui::Id::new("markdown-run-buttons"),
+                                                        rects,
+                                                    );
+                                                });
+                                                if run_btn.clicked() {
+                                                    request_terminal_command(ui.ctx(), command);
+                                                }
+                                            }
+                                            if is_mermaid {
+                                                let toggle_label = if show_mermaid_source {
+                                                    "Diagram"
+                                                } else {
+                                                    "Source"
+                                                };
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(theme::small(
+                                                            ui,
+                                                            toggle_label,
+                                                        ))
+                                                        .frame(false),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    show_mermaid_source = !show_mermaid_source;
+                                                    ui.ctx().data_mut(|d| {
+                                                        d.insert_temp(
+                                                            mermaid_src_id,
+                                                            show_mermaid_source,
+                                                        );
+                                                    });
+                                                }
+                                            }
+                                        },
                                     );
-                                    capture::offer(ui, &response, text);
                                 });
-                        }
+                            });
+                        let div_y = ui.cursor().top();
+                        let left = ui.min_rect().left();
+                        ui.painter().line_segment(
+                            [egui::pos2(left, div_y), egui::pos2(left + inner_w, div_y)],
+                            egui::Stroke::new(1.0, colors.border.gamma_multiply(0.75)),
+                        );
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 28.0).max(80.0));
+                                let rendered_diagram = is_mermaid
+                                    && !show_mermaid_source
+                                    && mermaid::show(ui, &code_text);
+                                if !rendered_diagram {
+                                    egui::ScrollArea::horizontal()
+                                        .id_salt(ui.next_auto_id())
+                                        .show(ui, |ui| {
+                                            let text = code_text.trim_end();
+                                            let mut code_job = LayoutJob::simple_singleline(
+                                                text.to_owned(),
+                                                FontId::monospace(12.5),
+                                                colors.code_text,
+                                            );
+                                            code_job.wrap.max_width = f32::INFINITY;
+                                            for sec in &mut code_job.sections {
+                                                sec.format.line_height = Some(19.0);
+                                            }
+                                            let response =
+                                                ui.add(egui::Label::new(code_job).selectable(true));
+                                            capture::offer(ui, &response, text);
+                                        });
+                                }
+                            });
                     });
                 code_text.clear();
                 code = false;
-                ui.add_space(4.0);
+                has_emitted_block = true;
+                ui.add_space(8.0);
             }
             Event::Start(Tag::List(start)) => {
                 flush(ui, &mut job, &mut links);
@@ -992,17 +1096,19 @@ fn show_events_with_media(
                 job.append(
                     &marker,
                     0.0,
-                    text_format(ui.ctx(), false, false, false, false, false),
+                    text_format(ui.ctx(), false, false, None, false, false),
                 );
             }
             Event::End(TagEnd::Item) => {
                 flush(ui, &mut job, &mut links);
                 in_item = false;
+                has_emitted_block = true;
             }
             Event::End(TagEnd::Paragraph) => {
                 if !in_item {
                     flush(ui, &mut job, &mut links);
-                    ui.add_space(4.0);
+                    has_emitted_block = true;
+                    ui.add_space(if top_level { 5.5 } else { 4.0 });
                 }
             }
             Event::Text(text) if image_dest.is_some() => {
@@ -1116,13 +1222,51 @@ fn show_events_with_media(
             ),
             Event::Rule => {
                 flush(ui, &mut job, &mut links);
-                ui.separator();
+                ui.add_space(6.0);
+                let y = ui.cursor().top();
+                let left = ui.min_rect().left();
+                let w = ui.available_width();
+                ui.painter().line_segment(
+                    [egui::pos2(left, y), egui::pos2(left + w, y)],
+                    egui::Stroke::new(1.0, colors.border.gamma_multiply(0.75)),
+                );
+                ui.add_space(8.0);
+                has_emitted_block = true;
             }
             _ => {}
         }
     }
     flush(ui, &mut job, &mut links);
     table::show_expanded_modal(ui.ctx());
+}
+
+fn blockquote(ui: &mut Ui, events: &[Event<'static>], reply: bool) {
+    let colors = theme::palette(ui.ctx());
+    let response = egui::Frame::new()
+        .fill(colors.surface.gamma_multiply(0.45))
+        .corner_radius(egui::CornerRadius {
+            nw: 3,
+            sw: 3,
+            ne: 7,
+            se: 7,
+        })
+        .inner_margin(egui::Margin {
+            left: 14,
+            right: 12,
+            top: 7,
+            bottom: 5,
+        })
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(0.0));
+            show_events(ui, events, reply, None);
+        });
+    let rect = response.response.rect;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(rect.left_top(), egui::vec2(3.0, rect.height())),
+        2,
+        colors.accent.gamma_multiply(0.65),
+    );
+    ui.add_space(6.0);
 }
 
 fn alert(ui: &mut Ui, kind: pulldown_cmark::BlockQuoteKind, events: &[Event<'static>]) {

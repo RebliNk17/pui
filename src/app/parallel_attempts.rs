@@ -820,7 +820,7 @@ impl Pui {
         let selected = self.parallel_attempts.selected_count.clamp(1, 3);
         let enabled = !self.demo && !self.loading_chat;
 
-        let pill = egui::Frame::new()
+        egui::Frame::new()
             .fill(colors.surface)
             .stroke(Stroke::new(1.0, colors.border))
             .corner_radius(7)
@@ -881,7 +881,6 @@ impl Pui {
                     }
                 }
             });
-        pill.response.on_hover_text(SELECTOR_TOOLTIP);
     }
 
     /// Intercepts composer submit when `selected_count > 1` (`2` or `3`) to launch

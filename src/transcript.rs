@@ -399,7 +399,7 @@ impl Transcript {
         child.spacing_mut().interact_size.y = 22.0;
         child.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
         let gutter = if self.embedded { 16.0 } else { 64.0 };
-        let column = (content.width() - gutter).clamp(120.0, 736.0);
+        let column = (content.width() - gutter).clamp(120.0, 768.0);
         let padding =
             ((content.width() - column) / 2.0).max(if self.embedded { 8.0 } else { 12.0 });
         let mut area = egui::ScrollArea::vertical()
@@ -585,11 +585,11 @@ impl Transcript {
                         },
                     );
                     ui.add_space(if is_host_card {
-                        8.0
+                        10.0
                     } else if group[0].role == "user" {
-                        16.0
+                        18.0
                     } else {
-                        20.0
+                        22.0
                     });
                     self.heights
                         .insert(start, (signature, column, ui.cursor().top() - before));
@@ -975,15 +975,16 @@ fn user_bubble(
         |ui| {
             ui.vertical(|ui| {
                 ui.set_width(width);
-                egui::Frame::new()
+                let corner = egui::CornerRadius {
+                    nw: 16,
+                    ne: 16,
+                    sw: 16,
+                    se: 6,
+                };
+                let bubble_frame = egui::Frame::new()
                     .fill(colors.user_bg)
-                    .corner_radius(egui::CornerRadius {
-                        nw: 18,
-                        ne: 18,
-                        sw: 18,
-                        se: 4,
-                    })
-                    .inner_margin(egui::Margin::symmetric(17, 10))
+                    .corner_radius(corner)
+                    .inner_margin(egui::Margin::symmetric(17, 11))
                     .show(ui, |ui| {
                         ui.set_min_width((width - 34.0).max(0.0));
                         gallery.user_thumbnails(ui, &message.images);
@@ -1027,6 +1028,12 @@ fn user_bubble(
                             crate::app::composer_text::show_message(ui, text);
                         }
                     });
+                ui.painter().rect_stroke(
+                    bubble_frame.response.rect,
+                    corner,
+                    Stroke::new(1.0, colors.border.gamma_multiply(0.75)),
+                    egui::StrokeKind::Inside,
+                );
             });
         },
     );
@@ -1854,14 +1861,19 @@ fn activity(
         }
     }
     egui::Frame::new()
+        .fill(if open {
+            colors.surface.gamma_multiply(0.55)
+        } else {
+            egui::Color32::TRANSPARENT
+        })
         .stroke(if open {
             Stroke::new(1.0, colors.border)
         } else {
             Stroke::NONE
         })
-        .corner_radius(12)
+        .corner_radius(10)
         .inner_margin(if open {
-            egui::Margin::symmetric(10, 6)
+            egui::Margin::symmetric(12, 8)
         } else {
             egui::Margin::ZERO
         })
@@ -1913,6 +1925,13 @@ fn activity(
                 .interact(toggle_left_rect, id.with("header"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(summary.label());
+            if !open && toggle_left.hovered() {
+                ui.painter().rect_filled(
+                    rect.expand2(egui::vec2(6.0, 1.0)),
+                    7,
+                    colors.hover.gamma_multiply(0.55),
+                );
+            }
             let toggle_right = if shown_thumbs > 0 {
                 Some(
                     ui.interact(

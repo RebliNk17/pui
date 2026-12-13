@@ -509,7 +509,7 @@ impl Drop for OsrPool {
 
 fn new_state(width: i32, height: i32, scale: f32, live: bool) -> Arc<Mutex<CaptureState>> {
     Arc::new(Mutex::new(CaptureState {
-        width: width.clamp(160, 1200),
+        width: width.clamp(160, 1440),
         height: height.clamp(MIN_HEIGHT, MAX_HEIGHT),
         scale: scale.clamp(1.0, 3.0),
         loaded: false,
@@ -694,7 +694,7 @@ impl LiveVisual {
     }
     pub fn resize(&self, width: i32, height: i32) {
         let changed = self.state.lock().is_ok_and(|mut s| {
-            let (w, h) = (width.clamp(160, 1200), height.clamp(MIN_HEIGHT, MAX_HEIGHT));
+            let (w, h) = (width.clamp(160, 1440), height.clamp(MIN_HEIGHT, MAX_HEIGHT));
             let changed = s.width != w || s.height != h;
             if changed {
                 s.width = w;

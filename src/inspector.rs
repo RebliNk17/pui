@@ -345,22 +345,10 @@ pub fn stack_actions<'a>(
                 }
                 if !collapsed {
                     ui.add_space(4.0);
-                    let max_height = (ui.ctx().screen_rect().height() * 0.55).clamp(160.0, 420.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("card-body", card))
-                        .max_height(max_height)
-                        // Reserve the body budget even below the outer viewport, then
-                        // shrink to content. A zero minimum squeezes later cards shut.
-                        .min_scrolled_height(max_height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            // Nested auto-hiding scrollbars must not change the
-                            // body/action right edge relative to section dividers.
-                            let inner_width = width.max(40.0);
-                            ui.set_width(inner_width);
-                            ui.set_max_width(inner_width);
-                            contents(ui, card);
-                        });
+                    let inner_width = width.max(40.0);
+                    ui.set_width(inner_width);
+                    ui.set_max_width(inner_width);
+                    contents(ui, card);
                 }
             });
         });
@@ -537,7 +525,7 @@ mod tests {
         }
     }
     #[test]
-    fn cards_fit_short_content_cap_long_content_and_fully_collapse() {
+    fn cards_fit_short_and_long_content_without_nested_scrollbars_and_fully_collapse() {
         for theme in [crate::theme::Theme::Dark, crate::theme::Theme::Light] {
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);
@@ -586,8 +574,8 @@ mod tests {
             let long = render(&mut layout, true);
             assert!(short < 110.0, "Short card must shrink to content: {short}");
             assert!(
-                long > 400.0 && long <= short + 420.0,
-                "Long body must cap at 420pt plus header: {long}"
+                long > 800.0,
+                "Long body must fit full content naturally without an inner 420pt scrollbar cap: {long}"
             );
             layout.collapsed.insert(Card::Environment);
             let collapsed = render(&mut layout, true);

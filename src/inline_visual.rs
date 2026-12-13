@@ -113,13 +113,41 @@ impl PageSnapshots {
     }
 }
 
+fn hex_rgb(c: egui::Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+fn has_full_document_chrome(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    lower.contains("<!doctype")
+        || lower.contains("<html")
+        || lower.contains("body{")
+        || lower.contains("body {")
+}
+
 /// Wrap inline visual markup in the exact same restrictive CSP as Pui's local HTML viewer,
-/// plus subtle dark/light base typography defaults that agent `<style>` rules can override.
+/// matching the active Pui theme palette and avoiding extra body padding around full documents.
 pub fn prepare_visual_html(source: &str, dark: bool) -> String {
-    let (scheme, bg, fg, border) = if dark {
-        ("dark", "#191919", "#e8e8e6", "#323230")
+    let (bg, fg, border) = if dark {
+        ("#191919", "#e8e8e6", "#323230")
     } else {
-        ("light", "#fafaf8", "#262624", "#d7d7d2")
+        ("#fafaf8", "#262624", "#d7d7d2")
+    };
+    prepare_visual_html_colors(source, dark, bg, fg, border)
+}
+
+fn prepare_visual_html_colors(
+    source: &str,
+    dark: bool,
+    bg: &str,
+    fg: &str,
+    border: &str,
+) -> String {
+    let scheme = if dark { "dark" } else { "light" };
+    let body_pad = if has_full_document_chrome(source) {
+        "0"
+    } else {
+        "14px"
     };
     format!(
         concat!(
@@ -128,8 +156,8 @@ pub fn prepare_visual_html(source: &str, dark: bool) -> String {
             "<meta charset=\"utf-8\">",
             "<style>",
             ":root{{color-scheme:{scheme};--pui-bg:{bg};--pui-fg:{fg};--pui-border:{border};}}",
-            "html,body{{margin:0;padding:0;background:{bg};color:{fg};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;line-height:1.45;box-sizing:border-box;}}",
-            "body{{padding:14px;overflow-x:auto;}}",
+            "html,body{{width:100%;margin:0;padding:0;background:{bg};color:{fg};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;line-height:1.45;box-sizing:border-box;}}",
+            "body{{padding:{body_pad};overflow-x:auto;}}",
             "*,*::before,*::after{{box-sizing:border-box;}}",
             "svg{{max-width:100%;height:auto;display:block;}}",
             "::-webkit-scrollbar{{width:10px;height:10px;}}",
@@ -143,6 +171,7 @@ pub fn prepare_visual_html(source: &str, dark: bool) -> String {
         bg = bg,
         fg = fg,
         border = border,
+        body_pad = body_pad,
         source = source,
     )
 }
@@ -171,9 +200,9 @@ fn hash_visual(html: &str, height: Option<u32>) -> u64 {
 }
 
 fn quantize_width(width: f32) -> u32 {
-    // Quantize to 64pt buckets so minor chat/panel width adjustments don't thrash captures.
-    let clamped = width.clamp(220.0, 960.0);
-    ((clamped / 64.0).round() as u32 * 64).clamp(220, 960)
+    // Capture at exact rounded logical width up to 1400pt so visuals fill 100% of
+    // the card width with zero right-side gap; resize thrash is prevented by RESIZE_SETTLE.
+    width.round().clamp(220.0, 1400.0) as u32
 }
 
 const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(350);
@@ -745,7 +774,14 @@ impl InlineVisualHost {
                 width: key.width,
                 dark: key.dark,
             };
-            let html = prepare_visual_html(&visual.html, dark);
+            let palette = crate::theme::palette(ui.ctx());
+            let html = prepare_visual_html_colors(
+                &visual.html,
+                dark,
+                &hex_rgb(palette.surface),
+                &hex_rgb(palette.text),
+                &hex_rgb(palette.border),
+            );
             match self.osr.enqueue(cef_osr::CaptureRequest {
                 key: osr_key,
                 html,
@@ -821,7 +857,14 @@ impl InlineVisualHost {
         });
         if inside && !current {
             self.live = None;
-            let html = prepare_visual_html(&visual.html, dark);
+            let palette = crate::theme::palette(&ctx);
+            let html = prepare_visual_html_colors(
+                &visual.html,
+                dark,
+                &hex_rgb(palette.surface),
+                &hex_rgb(palette.text),
+                &hex_rgb(palette.border),
+            );
             let scale = ctx.pixels_per_point().clamp(1.0, 3.0);
             if let Ok(visual) = self
                 .osr
@@ -1044,106 +1087,153 @@ impl InlineVisualHost {
         let before = (open, show_source);
         let mut expand = false;
 
-        ui.add_space(6.0);
-        // Header row matching "Made a visual  ⤢  v"
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let header_label = if visual.title.is_empty() {
-                "Made a visual".to_owned()
-            } else {
-                format!("Made a visual · {}", visual.title)
-            };
-            let label_resp = ui
-                .add(
-                    egui::Label::new(RichText::new(header_label).size(12.0).color(colors.muted))
-                        .truncate()
-                        .sense(Sense::click()),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if label_resp.clicked() {
-                open = !open;
-            }
-            if icons::button(ui, Icon::Expand, "Open interactive visual in Browser").clicked() {
-                expand = true;
-            }
-            if icons::button(
-                ui,
-                Icon::Code,
-                if show_source {
-                    "Show rendered visual"
-                } else {
-                    "View HTML source"
-                },
-            )
-            .clicked()
-            {
-                show_source = !show_source;
-                open = true;
-            }
-            let (chev_rect, chev_resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-            icons::chevron(
-                ui,
-                egui::Rect::from_center_size(chev_rect.center(), Vec2::splat(12.0)),
-                open,
-                if chev_resp.hovered() {
-                    colors.text
-                } else {
-                    colors.dim
-                },
-            );
-            if chev_resp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(if open {
-                    "Collapse visual"
-                } else {
-                    "Expand visual"
-                })
-                .clicked()
-            {
-                open = !open;
-            }
-        });
+        ui.add_space(8.0);
+        let card_width = ui.available_width().max(180.0);
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(12)
+            .inner_margin(0)
+            .show(ui, |ui| {
+                let inner_width = (card_width - 2.0).max(160.0);
+                ui.set_width(inner_width);
+                ui.spacing_mut().item_spacing.y = 0.0;
 
-        if open {
-            ui.add_space(4.0);
-            let card_width = ui.available_width().max(180.0);
-            egui::Frame::new()
-                .fill(colors.surface)
-                .stroke(Stroke::new(1.0_f32, colors.border))
-                .corner_radius(10)
-                .inner_margin(if show_source { 10 } else { 0 })
-                .show(ui, |ui| {
-                    ui.set_width((card_width - if show_source { 22.0 } else { 2.0 }).max(160.0));
-                    if show_source {
+                // Integrated Claude-style Artifact/Visual header bar inside the card
+                egui::Frame::new()
+                    .fill(colors.bg.gamma_multiply(0.35))
+                    .corner_radius(egui::CornerRadius {
+                        nw: 11,
+                        ne: 11,
+                        sw: if open { 0 } else { 11 },
+                        se: if open { 0 } else { 11 },
+                    })
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.set_width((inner_width - 24.0).max(120.0));
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("HTML")
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(colors.dim),
-                            );
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            icons::inline(ui, Icon::Spark, colors.accent);
+                            let header_label = if visual.title.is_empty() {
+                                "Made a visual".to_owned()
+                            } else {
+                                format!("Made a visual · {}", visual.title)
+                            };
+                            let max_title_w = (ui.available_width() - 84.0).max(40.0);
+                            let label_resp = ui
+                                .add_sized(
+                                    [max_title_w, 20.0],
+                                    egui::Label::new(
+                                        RichText::new(header_label)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(colors.text),
+                                    )
+                                    .truncate()
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if label_resp.clicked() {
+                                open = !open;
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icons::button(ui, Icon::Copy, "Copy HTML source").clicked() {
-                                    ui.ctx().copy_text(visual.html.clone());
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let (chev_rect, chev_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                                icons::chevron(
+                                    ui,
+                                    egui::Rect::from_center_size(
+                                        chev_rect.center(),
+                                        Vec2::splat(12.0),
+                                    ),
+                                    open,
+                                    if chev_resp.hovered() {
+                                        colors.text
+                                    } else {
+                                        colors.dim
+                                    },
+                                );
+                                if chev_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(if open {
+                                        "Collapse visual"
+                                    } else {
+                                        "Expand visual"
+                                    })
+                                    .clicked()
+                                {
+                                    open = !open;
+                                }
+                                if icons::button(
+                                    ui,
+                                    Icon::Expand,
+                                    "Open interactive visual in Browser",
+                                )
+                                .clicked()
+                                {
+                                    expand = true;
+                                }
+                                if icons::button(
+                                    ui,
+                                    Icon::Code,
+                                    if show_source {
+                                        "Show rendered visual"
+                                    } else {
+                                        "View HTML source"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    show_source = !show_source;
+                                    open = true;
                                 }
                             });
                         });
-                        egui::ScrollArea::both()
-                            .id_salt(("inline-visual-source-scroll", tool_id))
-                            .max_height(320.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(visual.html.trim_end())
-                                            .font(FontId::monospace(11.5))
-                                            .color(colors.code_text),
-                                    )
-                                    .selectable(true),
+                    });
+
+                if open {
+                    let divider_y = ui.cursor().top();
+                    let left = ui.min_rect().left();
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(left, divider_y),
+                            egui::pos2(left + inner_width, divider_y),
+                        ],
+                        Stroke::new(1.0, colors.border),
+                    );
+                    if show_source {
+                        egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                            ui.set_width((inner_width - 24.0).max(120.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("HTML")
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(colors.dim),
                                 );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icons::button(ui, Icon::Copy, "Copy HTML source").clicked() {
+                                        ui.ctx().copy_text(visual.html.clone());
+                                    }
+                                });
                             });
+                            ui.add_space(4.0);
+                            egui::ScrollArea::both()
+                                .id_salt(("inline-visual-source-scroll", tool_id))
+                                .max_height(320.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(visual.html.trim_end())
+                                                .font(FontId::monospace(11.5))
+                                                .color(colors.code_text),
+                                        )
+                                        .selectable(true),
+                                    );
+                                });
+                        });
                     } else {
-                        let inner_width = ui.available_width().max(160.0);
                         let q_width = quantize_width(inner_width);
                         let content_hash = hash_visual(&visual.html, visual.height);
                         let fallback_ready = self.best_ready_texture(content_hash, q_width, dark);
@@ -1176,11 +1266,10 @@ impl InlineVisualHost {
                             Some((Some((tex_id, tex_size)), _)) => {
                                 let ppp = ui.ctx().pixels_per_point().max(1.0);
                                 let logical = tex_size / ppp;
-                                let scale = (inner_width / logical.x.max(1.0)).min(1.0);
-                                let display = Vec2::new(
-                                    (logical.x * scale).min(inner_width),
-                                    (logical.y * scale).clamp(80.0, 820.0),
-                                );
+                                // Always span 100% of inner_width flush edge-to-edge (no right gap).
+                                let scale = inner_width / logical.x.max(1.0);
+                                let display =
+                                    Vec2::new(inner_width, (logical.y * scale).clamp(80.0, 820.0));
                                 let (rect, _resp) = ui.allocate_exact_size(display, Sense::hover());
                                 #[cfg(target_os = "macos")]
                                 let painted = self.interact(ui, tool_id, visual, &key, dark, rect);
@@ -1188,12 +1277,17 @@ impl InlineVisualHost {
                                 let painted = None;
                                 if ui.is_rect_visible(rect) {
                                     egui::Image::new((painted.unwrap_or(tex_id), display))
-                                        .corner_radius(9)
+                                        .corner_radius(egui::CornerRadius {
+                                            nw: 0,
+                                            ne: 0,
+                                            sw: 11,
+                                            se: 11,
+                                        })
                                         .paint_at(ui, rect);
                                 }
                             }
                             Some((None, Some(error))) => {
-                                egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                                egui::Frame::new().inner_margin(14).show(ui, |ui| {
                                     ui.label(RichText::new(error).size(11.5).color(colors.muted));
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
@@ -1225,9 +1319,9 @@ impl InlineVisualHost {
                             }
                         }
                     }
-                });
-        }
-        ui.add_space(6.0);
+                }
+            });
+        ui.add_space(8.0);
         if (open, show_source) != before {
             ui.ctx().data_mut(|d| {
                 d.insert_temp(open_id, open);
