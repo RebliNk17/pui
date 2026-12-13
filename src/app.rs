@@ -2796,6 +2796,7 @@ impl Pui {
                 context_window: 600000,
                 input_cost: 2.0,
                 output_cost: 10.0,
+                ..Default::default()
             },
             crate::protocol::Model {
                 id: "claude-opus-5-5".into(),
@@ -2804,6 +2805,7 @@ impl Pui {
                 context_window: 200000,
                 input_cost: 5.0,
                 output_cost: 25.0,
+                ..Default::default()
             },
         ];
         self.state.levels = ["low", "medium", "high", "xhigh"]

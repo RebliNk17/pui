@@ -394,6 +394,7 @@ mod tests {
             input_cost: price,
             output_cost: price * 5.0,
             context_window: 200000,
+            ..Default::default()
         }
     }
     fn pool() -> Vec<Candidate> {

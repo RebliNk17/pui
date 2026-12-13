@@ -24,6 +24,7 @@ fn app() -> Pui {
         context_window: 200000,
         input_cost: 0.1,
         output_cost: 0.5,
+        ..Default::default()
     }];
     app.client = Some(rpc::Client::stub());
     app

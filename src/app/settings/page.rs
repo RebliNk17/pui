@@ -1211,9 +1211,54 @@ impl Pui {
             );
         });
         self.settings_pi_folder(ui);
-        section(ui, "Updates", "");
+        section(
+            ui,
+            "Updates",
+            "Keep Pui up to date with SHA-256 and codesign-verified releases.",
+        );
         card(ui, |ui| {
-            updates::update_preferences(ui, &mut self.prefs.settings);
+            self.prefs.settings.normalize_update_preferences();
+            row(
+                ui,
+                "Automatically check for updates",
+                "Periodically check GitHub Releases for new stable versions.",
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut self.prefs.settings.auto_check_updates,
+                        "Automatically check for updates",
+                    );
+                },
+            );
+            separator(ui);
+            row(
+                ui,
+                "Automatically download updates",
+                "Download and verify new releases with SHA-256 and codesign in the background.",
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut self.prefs.settings.auto_download_updates,
+                        "Automatically download updates",
+                    );
+                },
+            );
+            self.prefs.settings.normalize_update_preferences();
+            separator(ui);
+            ui.add_enabled_ui(self.prefs.settings.auto_download_updates, |ui| {
+                row(
+                    ui,
+                    "Automatically install updates",
+                    "Relaunch only when all agents are sleeping and you’ve been inactive for 10 minutes.",
+                    |ui| {
+                        toggle(
+                            ui,
+                            &mut self.prefs.settings.auto_install_updates,
+                            "Automatically install updates",
+                        );
+                    },
+                );
+            });
             self.updates
                 .apply_download_preference(&mut self.prefs.settings);
             separator(ui);
@@ -2529,6 +2574,7 @@ mod tests {
                     context_window: 32000,
                     input_cost: 0.1,
                     output_cost: 0.4,
+                    ..Default::default()
                 }];
                 let frame = |app: &mut Pui, events| {
                     ctx.run(

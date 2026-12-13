@@ -36,16 +36,28 @@ export function unmanagedAgentLaunch(name: string, args: any) {
   const code = args.command;
   if (typeof code !== "string") return false;
   // Direct shell commands (including absolute paths, wrappers and pipelines).
-  const shell = /(?:^\s*|[;&|()\n]\s*|\b(?:env|nohup|exec|command|sudo)\s+|\bcommand\s*:\s*["'`]|\b(?:exec|execSync)\s*\(\s*["'`])(?:[A-Za-z_]\w*=[^\s]+\s+)*["']?(?:[^\s"'`;&|()\[\],]*[/\\])?(pi|claude|codex|opencode|aider)["']?(?=\s|$)([^;&|\n]*)/g;
+  const shell = /(?:^\s*|[;&|()\n]\s*|\b(?:env|nohup|exec|command|sudo)\s+|\bcommand\s*:\s*["'`]|\b(?:exec|execSync)\s*\(\s*["'`])(?:[A-Za-z_]\w*=[^\s]+\s+)*(["']?(?:[^\s"'`;&|()\[\],]*[/\\])?(pi|claude|codex|opencode|aider)["']?)(?=\s|$)([^;&|\n]*)/g;
   for (const match of code.matchAll(shell)) {
+    const token = match[1];
+    const rest = match[3];
+    // Standalone quoted string literal on its own line in embedded Python/JS/JSON (e.g. `"pi"`).
+    if (/^["'](?:pi|claude|codex|opencode|aider)["']$/.test(token) && rest.trim() === "") continue;
     // Discovery does not start a model session. No trailing prompt/options.
-    if (!/^\s*(?:--help|-h|--version|-v|auth\s+check|--list-models)\s*$/.test(match[2])) return true;
+    if (!/^\s*(?:--help|-h|--version|-v|auth\s+check|--list-models)\s*$/.test(rest)) return true;
   }
-  // Python/Node subprocess arrays, including a variable later passed to Popen.
-  const processCall = /\b(?:Popen|run|call|check_call|check_output|spawn|spawnSync|exec|execFile|execFileSync|execSync|Start-Process)\s*\(?/;
-  if (processCall.test(code) && /[\[(,]\s*["'](?:[^"'\n]*[/\\])?(?:pi|claude|codex|opencode|aider)["'](?=\s*[,\])])/.test(code)) return true;
+  // Python/Node subprocess calls and argv arrays (without matching `runtime`, `exec_module`, or trailing `, "pi")` args).
+  const agentBin = String.raw`(?:[^"'\n]*[/\\])?(?:pi|claude|codex|opencode|aider)`;
+  const directSpawn = new RegExp(
+    String.raw`\b(?:Popen|run|call|check_call|check_output|spawn|spawnSync|exec|execFile|execFileSync|execSync)\s*\(\s*["']${agentBin}["'](?=\s*[,)])|\bStart-Process\s+(?:-\w+\s+)*["']?${agentBin}["']?(?=\s|$)`,
+  );
+  if (directSpawn.test(code)) return true;
+  const processCall = /\b(?:Popen|run|call|check_call|check_output|spawn|spawnSync|exec|execFile|execFileSync|execSync)\s*\(/;
+  const argvArray = new RegExp(
+    String.raw`\[\s*(?:["'](?:[^"'\n]*[/\\])?(?:env|nohup|command|sudo)["']\s*,\s*)*(?:["'][A-Za-z_]\w*=[^"'\n]*["']\s*,\s*)*["']${agentBin}["'](?=\s*[,\]])`,
+  );
+  if (processCall.test(code) && argvArray.test(code)) return true;
   // The Pi SDK is another unmanaged launch route, even without a CLI process.
-  return /\bcreateAgentSession\s*\(/.test(code);
+  return /\b(?:createAgentSession|new\s+AgentSession)\s*\(/.test(code);
 }
 const modelKey = (model: any) => `${model.provider}/${model.id}`;
 const priced = (model: any) => [model.cost?.input, model.cost?.output].every((n: any) => typeof n === "number" && Number.isFinite(n) && n >= 0);
@@ -816,6 +828,9 @@ export function installPermissions(pi: any, initial: any = {}) {
           if (revision !== version || ctx.signal?.aborted || controller.signal.aborted) return block("Permission check cancelled; retry under the current settings.");
           if (deadline.aborted) throw new Error("Classifier deadline exceeded");
           spent += result.usage?.cost?.total || 0;
+          if (result.usage && !process.env.PUI_TASK_ROLE && typeof (pi as any).appendUsage === "function") {
+            try { (pi as any).appendUsage({ kind: "classifier", provider: model.provider, model: model.id, usage: result.usage, note: name }); } catch {}
+          }
           status(ctx);
           if (result.stopReason !== "stop") throw new Error("Classifier did not finish safely");
           const text = result.content.filter((c: any) => c.type === "text").map((c: any) => c.text).join("").trim();

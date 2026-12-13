@@ -25,11 +25,16 @@ pub struct Summary {
     pub blocked_classifier: usize,
     pub blocked_sandbox: usize,
     pub blocked_policy: usize,
+    pub blocked_guard: usize,
     git: git::Summary,
 }
 impl Summary {
     pub fn blocked(&self) -> usize {
-        self.blocked_auto + self.blocked_classifier + self.blocked_sandbox + self.blocked_policy
+        self.blocked_auto
+            + self.blocked_classifier
+            + self.blocked_sandbox
+            + self.blocked_policy
+            + self.blocked_guard
     }
 
     fn record_denial(&mut self, kind: DenialKind) {
@@ -38,6 +43,7 @@ impl Summary {
             DenialKind::ClassifierUnavailable => self.blocked_classifier += 1,
             DenialKind::Sandbox => self.blocked_sandbox += 1,
             DenialKind::PolicyRule => self.blocked_policy += 1,
+            DenialKind::Guard => self.blocked_guard += 1,
         }
     }
 
@@ -98,6 +104,7 @@ impl Summary {
             (self.blocked_classifier, "classifier unavailable"),
             (self.blocked_sandbox, "blocked by sandbox"),
             (self.blocked_policy, "blocked by mode"),
+            (self.blocked_guard, "blocked by guard"),
         ] {
             if count > 0 {
                 parts.push(format!("{count} {suffix}"));
@@ -213,11 +220,18 @@ pub fn classify_denial(output: &str, failed: bool) -> Option<(DenialKind, String
         return Some((DenialKind::Sandbox, normalize_reason(line)));
     }
 
+    if trimmed.starts_with("Unmanaged agent launches are disabled")
+        || trimmed.starts_with("Read-only Pui worker:")
+        || trimmed.starts_with("Model router has no tool access")
+        || trimmed.starts_with("Task check runner executes only")
+        || trimmed.starts_with("Verified-task builders use bounded")
+    {
+        return Some((DenialKind::Guard, normalize_reason(first_line)));
+    }
+
     if trimmed.starts_with("Plan mode is read-only")
         || trimmed.starts_with("Don't ask:")
         || trimmed.starts_with("Action not approved.")
-        || trimmed.starts_with("Unmanaged agent launches are disabled")
-        || trimmed.starts_with("Read-only Pui worker:")
         || trimmed.starts_with("Permission mode changed")
     {
         return Some((DenialKind::PolicyRule, normalize_reason(first_line)));
@@ -723,17 +737,28 @@ mod tests {
             );
         }
 
-        // PolicyRule variants.
+        // PolicyRule variants (permission-mode / approval blocks).
         for sample in [
             "Plan mode is read-only. Approve the written plan and change mode in Pui before implementation.",
             "Don't ask: this action requires approval and was automatically denied.",
             "Action not approved.",
-            "Unmanaged agent launches are disabled in Pui. Use pui_spawn_agent (sidebar child chat) or pui_background_agent (in-turn background subagent) so the worker is tracked and stoppable in Pui. If managed spawning is unavailable or denied, report the blocker; do not launch a detached CLI or SDK agent.",
-            "Read-only Pui worker: tool not allowed",
             "Permission mode changed; retry the action.",
         ] {
             let (kind, reason) = classify_denial(sample, true).expect("policy rule denial");
             assert_eq!(kind, DenialKind::PolicyRule, "{sample}");
+            assert!(
+                reason.chars().count() <= MAX_DENIAL_REASON_CHARS,
+                "{reason}"
+            );
+        }
+
+        // Guard variants (mode-independent worker / unmanaged-agent safety guards).
+        for sample in [
+            "Unmanaged agent launches are disabled in Pui. Use pui_spawn_agent (sidebar child chat) or pui_background_agent (in-turn background subagent) so the worker is tracked and stoppable in Pui. If managed spawning is unavailable or denied, report the blocker; do not launch a detached CLI or SDK agent.",
+            "Read-only Pui worker: tool not allowed",
+        ] {
+            let (kind, reason) = classify_denial(sample, true).expect("guard denial");
+            assert_eq!(kind, DenialKind::Guard, "{sample}");
             assert!(
                 reason.chars().count() <= MAX_DENIAL_REASON_CHARS,
                 "{reason}"

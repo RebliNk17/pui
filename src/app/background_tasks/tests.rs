@@ -1089,3 +1089,122 @@ fn open_agent_transcript_action_routes_background_to_detail_view_and_session_to_
     app.view_agent(&sess_id);
     assert_eq!(app.agents.active, sess_id);
 }
+
+#[test]
+fn subagent_detail_shortens_worktree_paths_never_collides_with_duration_and_shows_live_thinking() {
+    let (ctx, mut app) = test_app();
+    theme::install(&ctx);
+    let root = app.agents.active.clone();
+    let bg_res = app
+        .agent_control(
+            &root,
+            &json!({
+                "action": "spawn_background",
+                "name": "Investigate Bypass mode block",
+                "task": "Check why a bash call was blocked.",
+                "access": "read-only"
+            }),
+        )
+        .expect("spawn bg agent");
+    let bg_id = bg_res["agent_id"].as_str().unwrap().to_owned();
+    let worktree = PathBuf::from(
+        "/Users/test/Library/Application Support/pui/worktrees/agent-314-1797158254818610000",
+    );
+    app.agents.nodes.get_mut(&bg_id).unwrap().worktree = Some(worktree.clone());
+
+    let mut parked = agents::Chat::default();
+    parked.state.messages.push(protocol::Message {
+        role: "assistant".into(),
+        thinking: "Inspecting unmanagedAgentLaunch in scripts/permissions.ts to see why runtime matched.".into(),
+        tools: vec![
+            protocol::Tool {
+                id: "t1".into(),
+                name: "read".into(),
+                path: worktree
+                    .join("scripts/permissions.ts")
+                    .to_string_lossy()
+                    .into_owned(),
+                finished: true,
+                duration_ms: Some(12),
+                ..Default::default()
+            },
+            protocol::Tool {
+                id: "t2".into(),
+                name: "read".into(),
+                path: "/Users/other/very/deeply/nested/path/that/exceeds/panel/width/by/a/lot/src/component.rs".into(),
+                finished: true,
+                duration_ms: Some(0),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    app.agents.parked.insert(bg_id.clone(), parked);
+    app.background_tasks.open = true;
+    app.background_tasks.selected_agent = Some(bg_id.clone());
+    app.background_tasks.expanded_tools.insert(bg_id.clone());
+
+    let screen_width = 760.0_f32;
+    let mut rects = Vec::new();
+    for _ in 0..2 {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(screen_width, 640.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                app.background_tasks_panel(ctx);
+            },
+        );
+        rects.clear();
+        fn walk_rects(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.job.text.clone(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk_rects(s, out)),
+                _ => {}
+            }
+        }
+        for s in output.shapes {
+            walk_rects(&s.shape, &mut rects);
+        }
+    }
+
+    assert!(
+        rects
+            .iter()
+            .any(|(t, _)| t == "read scripts/permissions.ts"),
+        "worktree path stripped to relative path: {rects:?}"
+    );
+    assert!(
+        rects
+            .iter()
+            .any(|(t, _)| t.contains("Inspecting unmanagedAgentLaunch")),
+        "live thinking excerpt shown while running: {rects:?}"
+    );
+    for (text, rect) in &rects {
+        assert!(
+            rect.right() <= screen_width + 1.0,
+            "text {text:?} overflowed screen width ({rect:?} > {screen_width})"
+        );
+    }
+    let long_row = rects
+        .iter()
+        .find(|(t, _)| t.starts_with("read /Users/other/"))
+        .expect("long path row rendered")
+        .1;
+    let dur_same_row = rects
+        .iter()
+        .find(|(t, r)| t == "0s" && (r.center().y - long_row.center().y).abs() < 6.0)
+        .expect("0s duration rendered on same row")
+        .1;
+    assert!(
+        long_row.right() <= dur_same_row.left(),
+        "truncated tool label ({long_row:?}) must not overlap duration ({dur_same_row:?})"
+    );
+}

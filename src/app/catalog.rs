@@ -339,6 +339,11 @@ fn parse(stdout: &[u8]) -> Result<Vec<CatalogModel>, String> {
                 context_window: m["contextWindow"].as_u64().unwrap_or_default(),
                 input_cost: m["cost"]["input"].as_f64().unwrap_or_default(),
                 output_cost: m["cost"]["output"].as_f64().unwrap_or_default(),
+                label: m["label"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                rank: m["rank"].as_i64(),
             },
             max_tokens: m["maxTokens"].as_u64().unwrap_or_default(),
             text: m["input"]

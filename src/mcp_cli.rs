@@ -10,6 +10,8 @@ use std::{
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MCP_EXPOSURES: &[&str] = &["codemode", "deferred", "direct", "hidden"];
+const MCP_PROTOCOLS: &[&str] = &["auto", "2026-07-28"];
+const MCP_SCHEMA_URL: &str = "https://pi.dev/schemas/mcp.schema.json";
 const RESERVED_NAMES: &[&str] = &["__proto__", "constructor", "prototype"];
 const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]"];
 
@@ -225,6 +227,7 @@ Options:
       --oauth-client-name <name>  Client name for OAuth dynamic registration
       --oauth-client-registration <mode>  auto (default), cimd, or dcr
       --exposure <mode>           codemode (default), deferred, direct, or hidden
+      --protocol <mode>           auto (default) or 2026-07-28 (stateless MCP)
       --description <text>        Server description shown to the agent
       --timeout <seconds>         Positive timeout in seconds
       --disabled                  Add server in disabled state
@@ -383,6 +386,7 @@ fn cmd_add(
     let mut oauth_client_name: Option<String> = None;
     let mut oauth_client_registration: Option<String> = None;
     let mut exposure: Option<String> = None;
+    let mut protocol: Option<String> = None;
     let mut description: Option<String> = None;
     let mut timeout: Option<f64> = None;
     let mut disabled = false;
@@ -514,6 +518,9 @@ fn cmd_add(
                 }
                 "--exposure" => {
                     exposure = Some(take_value(flag, inline, args, &mut i)?.to_owned());
+                }
+                "--protocol" => {
+                    protocol = Some(take_value(flag, inline, args, &mut i)?.to_owned());
                 }
                 "--description" => {
                     description = Some(take_value(flag, inline, args, &mut i)?.to_owned());
@@ -699,6 +706,9 @@ fn cmd_add(
 
     if let Some(exp) = exposure {
         entry.insert("exposure".into(), Value::String(exp));
+    }
+    if let Some(proto) = protocol {
+        entry.insert("protocol".into(), Value::String(proto));
     }
     if let Some(desc) = description {
         entry.insert("description".into(), Value::String(desc));
@@ -1489,6 +1499,20 @@ fn validate_server_config(name: &str, raw: Value, scope: Scope) -> Result<Value,
         let normalized = normalize_exposure(exp)?;
         obj.insert("exposure".into(), Value::String(normalized));
     }
+    if let Some(proto) = obj.get("protocol") {
+        let Some(raw_proto) = proto.as_str() else {
+            return Err(format!(
+                "Server \"{name}\": protocol must be \"auto\" or \"2026-07-28\"."
+            ));
+        };
+        let normalized = raw_proto.trim();
+        if !MCP_PROTOCOLS.contains(&normalized) {
+            return Err(format!(
+                "Server \"{name}\": invalid protocol \"{normalized}\". Use \"auto\" or \"2026-07-28\"."
+            ));
+        }
+        obj.insert("protocol".into(), Value::String(normalized.to_owned()));
+    }
     if let Some(tool_exp) = obj.get("toolExposure") {
         let Some(map) = tool_exp.as_object() else {
             return Err(format!(
@@ -1781,6 +1805,9 @@ fn edit_mcp_file<T>(
     };
 
     let (before_bytes, mut config) = read_config_object(file)?;
+    if before_bytes.is_none() && !config.contains_key("$schema") {
+        config.insert("$schema".into(), Value::String(MCP_SCHEMA_URL.into()));
+    }
     if let Some(existing) = config.get("mcpServers") {
         if !existing.is_object() {
             return Err(format!("Invalid mcpServers object in {}.", file.display()));
@@ -2154,6 +2181,48 @@ mod tests {
         let (code, _, err) = exec(&ctx, &["add", "safe", "--", "echo"]);
         assert_ne!(code, 0);
         assert!(err.contains("symlink"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn supports_pi_1_8_stateless_mcp_protocol_and_writes_schema_on_new_config() {
+        let (root, ctx) = temp_ctx();
+        let (code, _, err) = exec(
+            &ctx,
+            &[
+                "add",
+                "--transport",
+                "http",
+                "--protocol",
+                "2026-07-28",
+                "stateless_srv",
+                "https://mcp.example.com/v1",
+            ],
+        );
+        assert_eq!(code, 0, "stderr: {err}");
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(ctx.agent_dir.join("mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["$schema"], "https://pi.dev/schemas/mcp.schema.json");
+        assert_eq!(
+            saved["mcpServers"]["stateless_srv"]["protocol"],
+            "2026-07-28"
+        );
+
+        let (bad_code, _, bad_err) = exec(
+            &ctx,
+            &[
+                "add",
+                "--transport",
+                "http",
+                "--protocol",
+                "invalid-rev",
+                "bad_srv",
+                "https://mcp.example.com/v1",
+            ],
+        );
+        assert_ne!(bad_code, 0);
+        assert!(bad_err.contains("2026-07-28"), "stderr: {bad_err}");
         let _ = fs::remove_dir_all(root);
     }
 }

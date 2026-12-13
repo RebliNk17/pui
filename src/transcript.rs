@@ -1940,7 +1940,8 @@ fn activity(
                 let amber_blocked = part.ends_with("blocked by Auto")
                     || part.ends_with("blocked by sandbox")
                     || part.ends_with("classifier unavailable");
-                let mode_blocked = part.ends_with("blocked by mode");
+                let mode_blocked =
+                    part.ends_with("blocked by mode") || part.ends_with("blocked by guard");
                 if amber_blocked || mode_blocked {
                     job.append(
                         part,

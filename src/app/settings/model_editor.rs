@@ -1587,6 +1587,7 @@ mod tests {
                 context_window: 128_000,
                 input_cost: 0.0,
                 output_cost: 0.0,
+                ..Default::default()
             },
             protocol::Model {
                 id: "m2".into(),
@@ -1595,6 +1596,7 @@ mod tests {
                 context_window: 128_000,
                 input_cost: 0.0,
                 output_cost: 0.0,
+                ..Default::default()
             },
             protocol::Model {
                 id: "pro".into(),
@@ -1603,6 +1605,7 @@ mod tests {
                 context_window: 1_000_000,
                 input_cost: 1.25,
                 output_cost: 5.0,
+                ..Default::default()
             },
             protocol::Model {
                 id: "sonnet".into(),
@@ -1611,6 +1614,7 @@ mod tests {
                 context_window: 200_000,
                 input_cost: 3.0,
                 output_cost: 15.0,
+                ..Default::default()
             },
         ];
 
@@ -1700,6 +1704,7 @@ mod tests {
                 context_window: 1_000_000,
                 input_cost: 0.0,
                 output_cost: 0.0,
+                ..Default::default()
             },
             protocol::Model {
                 id: "claude-sonnet-4-6".into(),
@@ -1708,6 +1713,7 @@ mod tests {
                 context_window: 200_000,
                 input_cost: 3.0,
                 output_cost: 15.0,
+                ..Default::default()
             },
         ];
         for mode in [theme::Theme::Light, theme::Theme::Dark] {

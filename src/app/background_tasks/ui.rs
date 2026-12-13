@@ -1,6 +1,7 @@
 //! Quiet Mac UI for Background Tasks: both the compact Inspector card and the
 //! dedicated right-side Background tasks pane (list + subagent detail view).
 use super::*;
+use std::path::Path;
 
 #[derive(Clone)]
 struct AgentSnapshot {
@@ -53,6 +54,86 @@ enum PanelAction {
     ToggleExpand,
     Close,
     CopyText(String),
+}
+
+fn shorten_agent_tool_path(raw: &str, node: &agents::Node, workspace_cwd: &Path) -> String {
+    let trimmed = raw.trim();
+    let candidate = Path::new(trimmed);
+    for prefix in [
+        node.worktree.as_deref(),
+        Some(node.cwd.as_path()),
+        Some(workspace_cwd),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(rel) = candidate.strip_prefix(prefix) {
+            let s = rel.to_string_lossy();
+            if !s.is_empty() {
+                return s.into_owned();
+            }
+            return ".".into();
+        }
+    }
+    if let Some((_, after)) = trimmed.split_once("/Library/Application Support/pui/worktrees/") {
+        if let Some((_, rel)) = after.split_once('/') {
+            if !rel.is_empty() {
+                return rel.to_owned();
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(rel) = candidate.strip_prefix(&home) {
+            return format!("~/{}", rel.to_string_lossy());
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn format_agent_tool_label(
+    tool: &protocol::Tool,
+    node: &agents::Node,
+    workspace_cwd: &Path,
+    shorten: bool,
+) -> String {
+    if !tool.command.is_empty() {
+        let first = tool
+            .command
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or(&tool.command)
+            .trim();
+        if shorten {
+            shorten_agent_tool_path(first, node, workspace_cwd)
+        } else {
+            first.to_owned()
+        }
+    } else if !tool.path.is_empty() {
+        let path = if shorten {
+            shorten_agent_tool_path(&tool.path, node, workspace_cwd)
+        } else {
+            tool.path.clone()
+        };
+        format!("{} {}", tool.name, path)
+    } else {
+        tool.name.clone()
+    }
+}
+
+fn latest_thinking_excerpt(raw: &str) -> String {
+    let para = raw
+        .rsplit("\n\n")
+        .map(str::trim)
+        .find(|p| !p.is_empty())
+        .unwrap_or_else(|| raw.trim());
+    let compact: String = para.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= 480 {
+        compact
+    } else {
+        let tail: Vec<char> = compact.chars().collect();
+        let start = tail.len().saturating_sub(480);
+        format!("…{}", tail[start..].iter().collect::<String>().trim_start())
+    }
 }
 
 fn map_workflow_action(action: workflow_ui::WorkflowUiAction) -> PanelAction {
@@ -1353,17 +1434,22 @@ impl Pui {
         let agent = self.snapshot_agent(node);
         let mut action = PanelAction::None;
 
+        let outer_width = ui.available_width().max(120.0);
         egui::ScrollArea::vertical()
             .id_salt(("bg-agent-detail", id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.set_max_width(outer_width);
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(16, 12))
                     .show(ui, |ui| {
-                        ui.set_width((ui.available_width() - 4.0).max(80.0));
+                        let inner_width = (outer_width - 36.0).max(80.0);
+                        ui.set_width(inner_width);
+                        ui.set_max_width(inner_width);
 
-                        // Back navigation header (`<  Groups: left order column + groups popup`).
+                        // Back navigation header (`<  Title` + right-aligned elapsed / Stop).
                         ui.horizontal(|ui| {
+                            ui.set_max_width(inner_width);
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -1377,12 +1463,16 @@ impl Pui {
                             {
                                 action = PanelAction::BackToList;
                             }
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&agent.name).size(13.0).color(colors.text),
-                                )
-                                .truncate(),
-                            );
+                            let title_max = (ui.available_width() - 84.0).max(40.0);
+                            ui.scope(|ui| {
+                                ui.set_max_width(title_max);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&agent.name).size(13.0).color(colors.text),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if agent.running {
                                     if stop_square_button(ui, "Stop background subagent").clicked()
@@ -1474,6 +1564,8 @@ impl Pui {
                         let mut tool_total = 0usize;
                         let mut failed_tools = 0usize;
                         let mut latest_text: Option<String> = None;
+                        let mut latest_thinking: Option<String> = None;
+                        let mut active_tool_desc: Option<String> = None;
                         let mut state_error: Option<String> = None;
                         if let Some(chat) = self.agents.parked.get(id) {
                             let summary = summarize_agent_tools(&chat.state);
@@ -1510,24 +1602,27 @@ impl Pui {
                                     .fill(colors.surface)
                                     .stroke(Stroke::new(1.0_f32, colors.border))
                                     .corner_radius(8.0)
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
+                                        let row_w = (inner_width - 22.0).max(60.0);
+                                        ui.set_width(row_w);
+                                        ui.set_max_width(row_w);
+                                        ui.spacing_mut().item_spacing.y = 2.0;
                                         for tool in
                                             chat.state.messages.iter().flat_map(|m| &m.tools)
                                         {
-                                            let label = if !tool.command.is_empty() {
-                                                tool.command
-                                                    .lines()
-                                                    .find(|l| !l.trim().is_empty())
-                                                    .unwrap_or(&tool.command)
-                                                    .trim()
-                                                    .to_owned()
-                                            } else if !tool.path.is_empty() {
-                                                format!("{} {}", tool.name, tool.path)
-                                            } else {
-                                                tool.name.clone()
-                                            };
+                                            let full_label = format_agent_tool_label(
+                                                tool,
+                                                node,
+                                                &self.prefs.cwd,
+                                                false,
+                                            );
+                                            let short_label = format_agent_tool_label(
+                                                tool,
+                                                node,
+                                                &self.prefs.cwd,
+                                                true,
+                                            );
                                             let text_color = if tool.failed {
                                                 colors.red
                                             } else if !tool.finished {
@@ -1535,52 +1630,92 @@ impl Pui {
                                             } else {
                                                 colors.muted
                                             };
-                                            ui.horizontal(|ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&label)
-                                                            .monospace()
-                                                            .size(10.5)
-                                                            .color(text_color),
-                                                    )
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(&label);
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if let Some(ms) = tool.duration_ms {
-                                                            ui.label(
-                                                                RichText::new(
-                                                                    format_task_duration(
-                                                                        Duration::from_millis(ms),
-                                                                    ),
-                                                                )
-                                                                .size(10.0)
-                                                                .color(colors.dim),
-                                                            );
-                                                        } else if !tool.finished {
-                                                            ui.label(
-                                                                RichText::new("running")
-                                                                    .size(10.0)
-                                                                    .color(colors.accent),
-                                                            );
-                                                        }
-                                                    },
+                                            let right_status = if let Some(ms) = tool.duration_ms {
+                                                Some((
+                                                    format_task_duration(Duration::from_millis(ms)),
+                                                    colors.dim,
+                                                ))
+                                            } else if !tool.finished {
+                                                Some(("running".to_owned(), colors.accent))
+                                            } else {
+                                                None
+                                            };
+                                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                                egui::vec2(row_w, 18.0),
+                                                Sense::hover(),
+                                            );
+                                            if !ui.is_rect_visible(row_rect) {
+                                                continue;
+                                            }
+                                            let mut right_reserved = 0.0_f32;
+                                            if let Some((status_str, status_color)) = right_status {
+                                                let galley = ui.painter().layout_no_wrap(
+                                                    status_str,
+                                                    FontId::proportional(10.0),
+                                                    status_color,
                                                 );
-                                            });
+                                                right_reserved = galley.size().x + 8.0;
+                                                let pos = egui::pos2(
+                                                    row_rect.right() - galley.size().x,
+                                                    row_rect.center().y - galley.size().y * 0.5,
+                                                );
+                                                ui.painter().galley(pos, galley, status_color);
+                                            }
+                                            let label_max_w = (row_w - right_reserved).max(24.0);
+                                            let mut job = egui::text::LayoutJob::single_section(
+                                                short_label,
+                                                egui::TextFormat {
+                                                    font_id: FontId::monospace(10.5),
+                                                    color: text_color,
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            job.wrap = egui::text::TextWrapping {
+                                                max_width: label_max_w,
+                                                max_rows: 1,
+                                                break_anywhere: true,
+                                                overflow_character: Some('…'),
+                                            };
+                                            let galley = ui.fonts(|f| f.layout_job(job));
+                                            let pos = egui::pos2(
+                                                row_rect.left(),
+                                                row_rect.center().y - galley.size().y * 0.5,
+                                            );
+                                            ui.painter().galley(pos, galley, text_color);
+                                            row_resp.on_hover_text(full_label);
                                         }
                                     });
                             }
                             ui.add_space(10.0);
 
-                            latest_text = chat
+                            let prose_parts: Vec<&str> = chat
+                                .state
+                                .messages
+                                .iter()
+                                .filter(|m| m.role == "assistant")
+                                .map(|m| m.text.trim())
+                                .filter(|t| !t.is_empty())
+                                .collect();
+                            if !prose_parts.is_empty() {
+                                latest_text = Some(prose_parts.join("\n\n"));
+                            }
+                            latest_thinking = chat
                                 .state
                                 .messages
                                 .iter()
                                 .rev()
-                                .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
-                                .map(|m| m.text.trim().to_owned());
+                                .filter(|m| m.role == "assistant")
+                                .map(|m| m.thinking.trim())
+                                .find(|t| !t.is_empty())
+                                .map(latest_thinking_excerpt);
+                            active_tool_desc = chat
+                                .state
+                                .messages
+                                .iter()
+                                .flat_map(|m| &m.tools)
+                                .rev()
+                                .find(|t| !t.finished)
+                                .map(|t| format_agent_tool_label(t, node, &self.prefs.cwd, true));
                             state_error = chat
                                 .state
                                 .error
@@ -1616,7 +1751,9 @@ impl Pui {
                                 .corner_radius(7.0)
                                 .inner_margin(egui::Margin::symmetric(10, 7))
                                 .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                                    let banner_w = (inner_width - 22.0).max(60.0);
+                                    ui.set_width(banner_w);
+                                    ui.set_max_width(banner_w);
                                     if let Some(err) = error_notice.as_deref() {
                                         ui.add(
                                             egui::Label::new(
@@ -1654,6 +1791,49 @@ impl Pui {
                             ui.add_space(10.0);
                         }
 
+                        // Live reasoning / active-step card while running so the user always sees
+                        // what the subagent is investigating even before its final prose turn.
+                        if agent.running
+                            && (latest_thinking.is_some() || active_tool_desc.is_some())
+                        {
+                            egui::Frame::new()
+                                .fill(colors.surface)
+                                .stroke(Stroke::new(1.0_f32, colors.border))
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::symmetric(12, 9))
+                                .show(ui, |ui| {
+                                    let card_w = (inner_width - 26.0).max(60.0);
+                                    ui.set_width(card_w);
+                                    ui.set_max_width(card_w);
+                                    let header = if let Some(active) = active_tool_desc.as_deref() {
+                                        format!("Running · {active}")
+                                    } else {
+                                        "Thinking…".to_owned()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(header).size(11.0).color(colors.accent),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if let Some(thinking) = latest_thinking.as_deref() {
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(thinking)
+                                                    .size(11.5)
+                                                    .color(colors.muted),
+                                            )
+                                            .selectable(true)
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            if reply_text.is_some() {
+                                ui.add_space(10.0);
+                            }
+                        }
+
                         // Assistant response rendered with Pui's Markdown renderer, or clean
                         // Claude-style empty/terminal fallback.
                         if let Some(text) = reply_text.as_deref() {
@@ -1675,9 +1855,20 @@ impl Pui {
                                     .size(12.0)
                                     .color(colors.muted),
                             );
-                        } else if agent.running && tool_total > 0 && !agent.status.trim().is_empty()
-                        {
-                            ui.label(RichText::new(&agent.status).size(12.0).color(colors.muted));
+                        } else if agent.running {
+                            if latest_thinking.is_none() && active_tool_desc.is_none() {
+                                if tool_total > 0 && !agent.status.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new(&agent.status).size(12.0).color(colors.muted),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("No activity yet")
+                                            .size(12.0)
+                                            .color(colors.dim),
+                                    );
+                                }
+                            }
                         } else {
                             ui.label(
                                 RichText::new("No activity yet")

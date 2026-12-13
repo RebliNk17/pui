@@ -69,7 +69,7 @@ fn denial_badge_style(
             Stroke::new(1.0_f32, colors.amber.gamma_multiply(0.45)),
             colors.amber,
         ),
-        DenialKind::PolicyRule => (
+        DenialKind::PolicyRule | DenialKind::Guard => (
             colors.surface,
             Stroke::new(1.0_f32, colors.border),
             colors.muted,
@@ -84,7 +84,9 @@ fn denial_reason_callout(ui: &mut egui::Ui, kind: DenialKind, reason: &str) {
             colors.amber.gamma_multiply(0.08),
             Stroke::new(1.0_f32, colors.amber.gamma_multiply(0.28)),
         ),
-        DenialKind::PolicyRule => (colors.surface, Stroke::new(1.0_f32, colors.border)),
+        DenialKind::PolicyRule | DenialKind::Guard => {
+            (colors.surface, Stroke::new(1.0_f32, colors.border))
+        }
     };
     egui::Frame::new()
         .fill(fill)
@@ -155,7 +157,7 @@ fn row_with_view(
         Some(DenialKind::AutoMode | DenialKind::Sandbox | DenialKind::ClassifierUnavailable) => {
             colors.amber
         }
-        Some(DenialKind::PolicyRule) => colors.muted,
+        Some(DenialKind::PolicyRule | DenialKind::Guard) => colors.muted,
         None if tool.failed => colors.red,
         None if command && tool.finished => colors.green,
         None => colors.dim,

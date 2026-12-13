@@ -11,8 +11,8 @@ const model=(id,provider,input,output)=>({id,provider,cost:{input,output},input:
 const cwd=await mkdtemp(join(tmpdir(),'pui-permissions-'));
 await mkdir(join(cwd,'src'));await writeFile(join(cwd,'src','file'),'test');
 function host(mode, {decision='ask',fail=false,approve=false,readonly=false,response,scope={}}={}) {
-  const events=new Map(),prompts=[],calls=[],entries=[],statuses=[];
-  const pi={on:(n,f)=>events.set(n,f),appendEntry:(...a)=>entries.push(a)};
+  const events=new Map(),prompts=[],calls=[],entries=[],statuses=[],usages=[];
+  const pi={on:(n,f)=>events.set(n,f),appendEntry:(...a)=>entries.push(a),appendUsage:r=>usages.push(r)};
   const ctx={
     cwd, hasUI:true, model:model('main','current',5,10),
     modelRegistry:{
@@ -29,7 +29,7 @@ function host(mode, {decision='ask',fail=false,approve=false,readonly=false,resp
   };
   const control=installPermissions(pi,{permission:mode,readonly,...scope});
   events.get('before_agent_start')({messageType:'user',prompt:'Update src/file to fix the requested bug',systemPrompt:'base'});
-  return {events,prompts,calls,entries,statuses,ctx,control,gate:(toolName,input={})=>events.get('tool_call')({toolName,input},ctx)};
+  return {events,prompts,calls,entries,statuses,usages,ctx,control,gate:(toolName,input={})=>events.get('tool_call')({toolName,input},ctx)};
 }
 test('unmanaged agent launches are rejected before approvals, classification or bypass', async () => {
   const commands = [
@@ -67,7 +67,12 @@ test('unmanaged agent launches are rejected before approvals, classification or 
 });
 test('agent guard leaves managed tools, ordinary development and CLI discovery alone', async () => {
   const h = host('bypassPermissions');
-  for (const command of ['pi --help', 'pi --version', 'pi auth check', 'pi --list-models', 'command -v pi', 'npm test', 'cargo test', 'python3 -c "import math; print(math.pi)"', 'rg "pi --print" README.md']) {
+  for (const command of [
+    'pi --help', 'pi --version', 'pi auth check', 'pi --list-models', 'command -v pi', 'npm test', 'cargo test',
+    'python3 -c "import math; print(math.pi)"', 'rg "pi --print" README.md',
+    '(cd packaging/runtime && npm install --package-lock-only)\n/opt/homebrew/bin/python3 -c \'import importlib.util; spec = importlib.util.spec_from_file_location("bundle", "scripts/bundle-runtime-macos.py"); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); mod.inventory(node_modules, notices, "pi")\'',
+    'python3 -c \'mod.inventory(\n  node_modules,\n  "pi"\n)\'',
+  ]) {
     assert.equal(await h.gate('bash', {command}), undefined, command);
   }
   assert.equal(await h.gate('pui_spawn_agent', {name:'reader',task:'Inspect',access:'read-only'}), undefined);
@@ -355,6 +360,7 @@ test('Auto actually calls cheapest classifier and records separate cost',async()
   assert.equal(h.calls.length,1);assert.equal(h.calls[0].m.id,'cheap');assert.equal(h.calls[0].c.tools,undefined);
   assert.equal(h.entries[0][0],'pui-permission-check');assert.equal(h.prompts.length,0);
   assert.equal(JSON.parse(h.statuses.at(-1)[1]).classifierCost,0.001);
+  assert.equal(h.usages.length,1);assert.equal(h.usages[0].kind,'classifier');assert.equal(h.usages[0].model,'cheap');
 });
 test('Auto denial, uncertainty, errors and malformed decisions continue without any approval',async()=>{
   for(const options of [{decision:'deny'},{decision:'ask'},{decision:'invalid'},{fail:true}]){

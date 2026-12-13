@@ -111,6 +111,7 @@ pub enum DenialKind {
     ClassifierUnavailable,
     Sandbox,
     PolicyRule,
+    Guard,
 }
 
 impl DenialKind {
@@ -120,6 +121,7 @@ impl DenialKind {
             Self::ClassifierUnavailable => "Classifier unavailable",
             Self::Sandbox => "Blocked by sandbox",
             Self::PolicyRule => "Blocked by mode",
+            Self::Guard => "Blocked by guard",
         }
     }
 }
@@ -164,7 +166,7 @@ pub struct Tool {
     pub denial_reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
     pub name: String,
@@ -172,6 +174,10 @@ pub struct Model {
     pub context_window: u64,
     pub input_cost: f64,
     pub output_cost: f64,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub rank: Option<i64>,
 }
 
 impl Model {
@@ -183,6 +189,11 @@ impl Model {
             context_window: value["contextWindow"].as_u64().unwrap_or_default(),
             input_cost: value["cost"]["input"].as_f64().unwrap_or_default(),
             output_cost: value["cost"]["output"].as_f64().unwrap_or_default(),
+            label: value["label"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            rank: value["rank"].as_i64(),
         }
     }
 }

@@ -41,11 +41,12 @@ const APIS: [(&str, &str); 5] = [
     ("google-vertex", "Google Vertex AI (/v1)"),
 ];
 
-const BUILTIN_KEY_PROVIDERS: [(&str, &str); 6] = [
+const BUILTIN_KEY_PROVIDERS: [(&str, &str); 7] = [
     ("google", "Google Gemini (GEMINI_API_KEY)"),
     ("anthropic", "Anthropic (Claude API Key)"),
     ("openai", "OpenAI"),
     ("openrouter", "OpenRouter"),
+    ("radius", "Radius (RADIUS_API_KEY)"),
     ("deepseek", "DeepSeek"),
     ("xai", "xAI (Grok)"),
 ];
@@ -2754,8 +2755,16 @@ impl Pui {
             page::row(
                 ui,
                 "Sign in with subscription",
-                "Claude Pro/Max, ChatGPT Plus/Pro, or Google Antigravity via OAuth.",
+                "Claude Pro/Max, ChatGPT Plus/Pro, Google AI Ultra, Antigravity, or Radius via OAuth.",
                 |ui| {
+                    if ui.button("Radius…").clicked() {
+                        self.settings_view.providers.add_account(ui.ctx(), "radius");
+                    }
+                    if ui.button("AI Ultra…").clicked() {
+                        self.settings_view
+                            .providers
+                            .add_account(ui.ctx(), "google-ai-ultra");
+                    }
                     if ui.button("Antigravity…").clicked() {
                         self.settings_view
                             .providers
@@ -2824,7 +2833,7 @@ impl Pui {
             page::row(
                 ui,
                 "Terminal sign-in (All Pi providers)",
-                "Claude, ChatGPT and Antigravity sign in under Accounts. For other OAuth providers (GitHub Copilot, Radius), run Pi's interactive /login in your terminal.",
+                "Claude, ChatGPT, Google AI Ultra, Antigravity, Radius and Copilot sign in under Accounts. For other interactive providers, run Pi's /login in your terminal.",
                 |ui| {
                     let command = if crate::runtime::active_bundle().is_some() {
                         format!(
