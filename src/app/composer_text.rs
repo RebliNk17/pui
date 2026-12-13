@@ -563,6 +563,7 @@ impl Pui {
             && !self.kanban.open
             && !self.automation.open
             && !self.search_open
+            && !self.quick_entry.is_open()
             && !self.model_picker_open
             && !self.effort_picker_open
             && !self.menu.about

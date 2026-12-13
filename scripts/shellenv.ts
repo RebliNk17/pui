@@ -68,7 +68,7 @@ function canonicalizePath(target: string): string {
 export function buildSeatbeltProfile(
   workspace: string,
   mode: SandboxMode,
-  options: { tmpdir?: string; home?: string } = {},
+  options: { tmpdir?: string; home?: string; allowedSshKey?: string } = {},
 ): string | null {
   if (mode === "off") return null;
   const canonWorkspace = canonicalizePath(workspace);
@@ -101,6 +101,19 @@ export function buildSeatbeltProfile(
       lines.push(`  (literal "${escapeSeatbeltString(canonicalizePath(join(canonHome, file)))}")`);
     }
     lines.push(")");
+
+    if (options.allowedSshKey && typeof options.allowedSshKey === "string") {
+      const canonSshDir = canonicalizePath(join(canonHome, ".ssh"));
+      const canonKey = canonicalizePath(options.allowedSshKey);
+      if (canonKey.startsWith(`${canonSshDir}/`) && canonKey.length > canonSshDir.length + 1) {
+        lines.push("(allow file-read*");
+        lines.push(`  (literal "${escapeSeatbeltString(canonKey)}")`);
+        lines.push(`  (literal "${escapeSeatbeltString(`${canonKey}.pub`)}")`);
+        lines.push(`  (literal "${escapeSeatbeltString(canonicalizePath(join(canonSshDir, "known_hosts")))}")`);
+        lines.push(`  (literal "${escapeSeatbeltString(canonicalizePath(join(canonSshDir, "config")))}")`);
+        lines.push(")");
+      }
+    }
   }
 
   if (mode === "strict") {
@@ -120,7 +133,7 @@ export function wrapCommandWithSeatbelt(
   command: string,
   workspace: string,
   mode: SandboxMode,
-  options: { tmpdir?: string; home?: string } = {},
+  options: { tmpdir?: string; home?: string; allowedSshKey?: string } = {},
 ): string {
   const profile = buildSeatbeltProfile(workspace, mode, options);
   if (!profile) return command;
@@ -141,7 +154,10 @@ export function installShellEnv(
   create: typeof createBashToolDefinition = createBashToolDefinition,
   options: { settings?: any; platform?: string } = {},
 ) {
-  const vars = shellProviderEnv(process.env.PUI_SHELL_PROVIDER_ENV);
+  const rawVars = shellProviderEnv(process.env.PUI_SHELL_PROVIDER_ENV);
+  const pinnedSshKey = rawVars.PUI_GIT_SSH_KEY_PATH;
+  delete rawVars.PUI_GIT_SSH_KEY_PATH;
+  const vars = rawVars;
   // Not part of Pi's own environment, and never echoed to commands as JSON.
   delete process.env.PUI_SHELL_PROVIDER_ENV;
 
@@ -156,7 +172,10 @@ export function installShellEnv(
       if (merged[name] === undefined || merged[name] === "") merged[name] = value;
     }
     const mode = sandboxModeFromSettings(currentSettings, platform);
-    const wrappedCommand = mode === "off" ? command : wrapCommandWithSeatbelt(command, cwd, mode);
+    const wrappedCommand =
+      mode === "off"
+        ? command
+        : wrapCommandWithSeatbelt(command, cwd, mode, { allowedSshKey: pinnedSshKey });
     return { command: wrappedCommand, cwd, env: merged };
   };
 

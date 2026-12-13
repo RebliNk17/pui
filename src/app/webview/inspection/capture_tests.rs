@@ -231,3 +231,31 @@ fn child_frame_navigation_between_review_and_add_invalidates_frozen_facts() {
     assert!(browser::token(&h.ctx).is_none());
     assert_eq!(h.app.outgoing_text(), "Keep 世界");
 }
+
+#[test]
+fn captured_context_block_includes_component_and_source_location_when_present() {
+    let mut h = Harness::new();
+    let facts: Facts = serde_json::from_value(serde_json::json!({
+        "tag": "section",
+        "text": "Billing summary",
+        "text_note": "bounded descendants",
+        "generated_selector": "section.billing",
+        "selector_note": "unique snapshot only",
+        "rect": [10, 20, 300, 120],
+        "display": "block",
+        "visibility": "visible",
+        "position": "relative",
+        "color": "rgb(20, 20, 20)",
+        "font_size": "14px",
+        "component_name": "BillingCard",
+        "source_location": "src/billing/BillingCard.tsx:18:4"
+    }))
+    .unwrap();
+    h.state.facts = Some(("section.billing".into(), facts));
+    h.frame(vec![], false, false);
+    h.click("Review for chat…", false);
+    assert!(h.editor.capture.is_some());
+    h.click("Add to draft", false);
+    let draft = h.app.outgoing_text();
+    assert!(draft.contains("Component: BillingCard (src/billing/BillingCard.tsx:18:4)"));
+}

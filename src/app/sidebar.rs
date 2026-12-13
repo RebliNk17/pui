@@ -82,7 +82,9 @@ enum Action {
     Restore(PathBuf),
     Delete(deletion::Target),
     Open(usize),
+    SplitSession(usize),
     Agent(String),
+    SplitAgent(String),
     NewChat(PathBuf),
     Task(String, Option<String>),
     Saved(PathBuf, PathBuf),
@@ -461,6 +463,12 @@ impl Pui {
         if let Some(action) = action {
             match action {
                 Action::Agent(id) => self.view_agent(&id),
+                Action::SplitAgent(id) => {
+                    self.open_agent_in_split(&id);
+                }
+                Action::SplitSession(index) if !self.demo => {
+                    self.open_session_in_split(self.sessions[index].clone());
+                }
                 Action::NewChat(folder) => self.start_chat_in(folder),
                 Action::Delete(target) => self.request_delete(target),
                 Action::Task(task, run) => {
@@ -835,6 +843,39 @@ impl Pui {
                             }
                             let mut contents = |ui: &mut egui::Ui| {
                                 theme::menu_controls(ui);
+                                if let sidebar_tree::Target::Agent(agent_id) = &branch.target {
+                                    let can_split = split_view::split_view_supported(ui.ctx())
+                                        && agent_id != &self.agents.active;
+                                    if ui
+                                        .add_enabled(
+                                            can_split,
+                                            egui::Button::new("Open in split view"),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Requires window width ≥ 900px and a non-primary session",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(Action::SplitAgent(agent_id.clone()));
+                                        ui.close();
+                                    }
+                                } else if let sidebar_tree::Target::Session(idx) = &branch.target {
+                                    let can_split = split_view::split_view_supported(ui.ctx())
+                                        && !selected;
+                                    if ui
+                                        .add_enabled(
+                                            can_split,
+                                            egui::Button::new("Open in split view"),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Requires window width ≥ 900px and a non-primary session",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(Action::SplitSession(*idx));
+                                        ui.close();
+                                    }
+                                }
                                 if let Some(path) = &branch.path {
                                     let prefs_path = self.chat_prefs_path(path);
                                     let meta = self.prefs.chats.entry(prefs_path).or_default();
@@ -1350,6 +1391,15 @@ impl Pui {
             theme::menu_controls(ui);
             ui.set_min_width(200.0);
             let shortcut = menu_keys::read(ui);
+            let can_split = split_view::split_view_supported(ui.ctx()) && !selected;
+            if ui
+                .add_enabled(can_split, egui::Button::new("Open in split view"))
+                .on_disabled_hover_text("Requires window width ≥ 900px and a non-primary session")
+                .clicked()
+            {
+                action = Some(Action::SplitSession(index));
+                ui.close();
+            }
             if menu_keys::button(ui, "Rename", egui::Key::R, shortcut) {
                 action = Some(Action::Rename(path.clone()));
                 ui.close();

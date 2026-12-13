@@ -347,7 +347,10 @@ impl Changes {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().interact_size.y = 24.0;
-                ui.add_enabled_ui(available(ui.ctx()), |ui| navigation.show(ui, source));
+                ui.add_enabled_ui(available(ui.ctx()), |ui| {
+                    navigation.show(ui, source);
+                    navigation.ask_side_chat_button(ui, path, source, recorded);
+                });
             });
             navigation.layout_width(ui.available_width());
             let id = numbered_diff_target(

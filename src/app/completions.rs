@@ -20,6 +20,10 @@ const LOCAL: &[(&str, &str)] = &[
     ("settings", "Open Pui settings"),
     ("compact", "Compact context; optional instructions"),
     (
+        "ultrareview",
+        "Launch parallel multi-agent deep code review of current branch/changes",
+    ),
+    (
         "reload",
         "Reload resources in this chat; keeps history and draft",
     ),
@@ -516,6 +520,10 @@ impl Pui {
         }
         if name == "btw" {
             self.start_docked_side_chat(&args);
+            return true;
+        }
+        if name == "ultrareview" {
+            self.submit_ultrareview(&args);
             return true;
         }
         if name != "compact" && !args.is_empty() {

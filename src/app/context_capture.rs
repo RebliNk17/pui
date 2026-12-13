@@ -114,6 +114,60 @@ pub(super) fn queue_ask(ctx: &egui::Context, label: &str, source: &str, ask: Opt
     }
 }
 
+pub(in crate::app) fn append_card_to_draft(
+    chips: &mut Draft,
+    draft: &str,
+    label: &str,
+    source: &str,
+) -> Result<(), &'static str> {
+    chips.append(
+        draft,
+        Snippet {
+            label: label
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(512)
+                .collect(),
+            text: source.to_owned(),
+            ask: None,
+        },
+    )
+}
+
+pub(in crate::app) fn append_question_to_draft(
+    chips: &mut Draft,
+    draft: &mut String,
+    question: &str,
+) {
+    chips.append_question(draft, question);
+}
+
+/// Queue a review context card along with a non-auto-sending draft prompt in the main composer.
+pub(in crate::app) fn queue_review_feedback(
+    ctx: &egui::Context,
+    root: &std::path::Path,
+    session: &str,
+    label: &str,
+    source: &str,
+    feedback_prompt: &str,
+) {
+    queue_ask(
+        ctx,
+        label,
+        source,
+        Some(Ask {
+            question: feedback_prompt.to_owned(),
+            send: false,
+        }),
+    );
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new("pui-review-capture-owner"),
+            (root.to_path_buf(), session.to_owned()),
+        )
+    });
+}
+
 /// Local-review batching retains exact draft ownership across the deferred collection step.
 /// This is still the same bounded context queue, never a send/execute/approval action.
 pub(in crate::app) fn queue_review(
@@ -187,6 +241,7 @@ impl Pui {
     }
     /// Replace the draft with an earlier message, turning its reply quotes back into cards.
     pub(in crate::app) fn restore_draft_text(&mut self, text: &str) {
+        self.context_chips.discard_staged_review();
         self.context_chips.clear();
         self.context_chips.clear_quotes();
         self.draft = self.context_chips.adopt_quotes(text);
@@ -207,6 +262,8 @@ impl Pui {
         browser::collect(self);
         source::finish(&self.ctx);
         self.collect_queued_context_capture();
+        self.collect_side_chat_diff_request();
+        self.finish_composer_review_comments();
     }
     /// Drain only this transcript's queued excerpt; global file/selection
     /// lifecycle collection runs once after every pane has rendered.

@@ -174,10 +174,8 @@ impl Pui {
         if is_dormant {
             let id = self.agents.active.clone();
             let _ = self.wake_idle_agent(&id);
-        } else if self.client.is_none() {
-            if !self.resume_agent() {
-                self.connect(&ctx, self.state.session_file.as_ref().map(PathBuf::from));
-            }
+        } else if self.client.is_none() && !self.resume_agent() {
+            self.connect(&ctx, self.state.session_file.as_ref().map(PathBuf::from));
         }
         self.ctx.request_repaint();
     }

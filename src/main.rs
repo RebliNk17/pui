@@ -7,6 +7,7 @@ mod chromium;
 mod cli_link;
 mod context;
 mod file_watch;
+mod git_env;
 mod hex;
 mod history;
 mod icons;

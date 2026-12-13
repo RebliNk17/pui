@@ -65,6 +65,7 @@ test('Ultracode does not silently change model thinking or spawn a team', async 
   h.commands.get('pui-ultracode').handler('on', h.ctx);
   assert.match((await h.events.get('before_agent_start')({systemPrompt:'base'})).systemPrompt, /LOWEST useful number/);
   assert.match(h.ULTRACODE_GUIDANCE, /including zero/);
+  assert.match(h.ULTRACODE_GUIDANCE, /without calling pui_wait_agents/);
   assert.equal(h.requests.length, 0);
   assert.equal(h.messages.length, 0);
 });

@@ -169,3 +169,15 @@ test('wrapped Seatbelt command enforces workspace boundary on macOS', { skip: pr
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('pinned Environment SSH key is readable inside Seatbelt while sibling ~/.ssh keys remain blocked', () => {
+  const home = '/Users/alice';
+  const profile = buildSeatbeltProfile('/Users/alice/repo', 'standard', {
+    home,
+    tmpdir: '/tmp',
+    allowedSshKey: '/Users/alice/.ssh/id_ed25519_personal',
+  });
+  assert.match(profile, /\(deny file-read\*[\s\S]*\(subpath "\/Users\/alice\/\.ssh"\)/);
+  assert.match(profile, /\(allow file-read\*[\s\S]*\(literal "\/Users\/alice\/\.ssh\/id_ed25519_personal"\)/);
+  assert.doesNotMatch(profile, /id_ed25519_work/);
+});

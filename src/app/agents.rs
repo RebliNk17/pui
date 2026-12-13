@@ -77,6 +77,7 @@ pub(super) struct Chat {
     pub(super) state: State,
     pub(super) new_chat: bool,
     pub(super) history_pending: Option<rewind::Pending>,
+    pub(super) undo_rewind: Option<rewind::UndoRewind>,
     history_drafts: Vec<run_status::WaitingMessage>,
     completion_run: notifications::CompletionRun,
     attention_observed: attention::Observed,
@@ -85,15 +86,15 @@ pub(super) struct Chat {
     loading: bool,
     pub(super) pending: Option<PathBuf>,
     preview_opens: Vec<String>,
-    preview: Option<Receiver<Result<crate::history::Preview, String>>>,
-    partial: bool,
+    pub(super) preview: Option<Receiver<Result<crate::history::Preview, String>>>,
+    pub(super) partial: bool,
     pub(super) draft: String,
     pub(super) context_chips: context_capture::Draft,
     recall: composer_history::Recall,
     completions: completions::View,
     images: attachments::DraftImages,
     image_picker: Option<Receiver<Vec<PathBuf>>>,
-    deliveries: Vec<run_status::Delivery>,
+    pub(super) deliveries: Vec<run_status::Delivery>,
     interrupt: Option<run_status::Interrupt>,
     transcript: Transcript,
     ultra: bool,
@@ -106,6 +107,9 @@ pub(super) struct Chat {
     pending_dialog: Option<String>,
 }
 impl Chat {
+    pub(super) fn autosend_ready(&self) -> bool {
+        self.connected && self.ready && !self.loading && self.state.ready()
+    }
     pub(super) fn composer_snapshot(
         &self,
     ) -> (
@@ -201,7 +205,7 @@ pub(super) struct Agents {
     pub(super) parked: BTreeMap<String, Chat>,
     recent_roots: std::collections::VecDeque<String>,
     pub active: String,
-    next: u64,
+    pub(super) next: u64,
     pub close_prompt: bool,
     pub exiting: bool,
     pub background: bool,
@@ -632,6 +636,8 @@ impl Pui {
         self.forget_unsaved_sections(ids);
         self.attention.forget_agents(ids);
         self.pr_pane.forget_agents(ids);
+        self.parallel_attempts.forget_agents(ids);
+        self.split_view.forget_agents(ids);
         self.agents
             .permission_changes
             .retain(|id, _| !ids.contains(id));
@@ -724,6 +730,7 @@ impl Pui {
             state: std::mem::take(&mut self.state),
             new_chat: std::mem::take(&mut self.new_chat),
             history_pending: self.history_pending.take(),
+            undo_rewind: self.undo_rewind.take(),
             history_drafts: std::mem::take(&mut self.history_drafts),
             completion_run: std::mem::take(&mut self.completion_run),
             attention_observed: std::mem::take(&mut self.attention_observed),
@@ -757,6 +764,7 @@ impl Pui {
         self.state = chat.state;
         self.new_chat = chat.new_chat;
         self.history_pending = chat.history_pending;
+        self.undo_rewind = chat.undo_rewind;
         self.history_drafts = chat.history_drafts;
         self.completion_run = chat.completion_run;
         self.attention_observed = chat.attention_observed;
@@ -1124,6 +1132,7 @@ impl Pui {
             return false;
         };
         if self.is_side_chat_companion(id)
+            || self.split_view.is_pinned(id)
             || node.parent.is_some()
             || !node.children.is_empty()
             || node.setup_pending()
@@ -1377,28 +1386,6 @@ impl Pui {
         let capped: String = shown.chars().take(550).collect();
         format!("Linked sessions now: {capped}")
     }
-    fn has_active_sibling_side_session(&self, parent: &str, exclude: Option<&str>) -> bool {
-        self.agents.nodes.values().any(|n| {
-            n.parent.as_deref() == Some(parent)
-                && !n.background
-                && n.workflow_id.is_none()
-                && !n.stopped
-                && n.failure.is_none()
-                && exclude.is_none_or(|ex| n.id != ex)
-                && (n.setup.is_some()
-                    || (!n.settled
-                        && matches!(
-                            n.status.as_str(),
-                            "Working…"
-                                | "Connecting"
-                                | "Queued"
-                                | "Preparing worktree"
-                                | "Retrying provider…"
-                                | "Compacting context…"
-                                | "Waiting for input"
-                        )))
-        })
-    }
     fn parent_session_path(&self, source: &str) -> Option<PathBuf> {
         if let Some(path) = self.agents.nodes.get(source).and_then(|n| n.path.clone()) {
             return Some(path);
@@ -1411,6 +1398,22 @@ impl Pui {
             .get(source)
             .and_then(|c| c.state.session_file.as_ref().map(PathBuf::from))
     }
+    fn parent_ready_for_side_report(&self, parent: &str) -> bool {
+        if self.agent_mail_pending(parent) {
+            return false;
+        }
+        if self.agents.idle.dormant.contains(parent) {
+            return true;
+        }
+        if parent == self.agents.active {
+            self.client.is_some() && self.state.ready()
+        } else {
+            self.agents
+                .parked
+                .get(parent)
+                .is_some_and(|c| c.client.is_some() && c.state.ready())
+        }
+    }
     pub(super) fn flush_pending_side_reports(&mut self) {
         let parents: Vec<String> = self.agents.pending_side_reports.keys().cloned().collect();
         for parent in parents {
@@ -1421,7 +1424,7 @@ impl Pui {
             if self.agents.waits.iter().any(|w| w.source == parent) {
                 continue;
             }
-            if self.has_active_sibling_side_session(&parent, None) {
+            if !self.parent_ready_for_side_report(&parent) {
                 continue;
             }
             let Some(reports) = self.agents.pending_side_reports.remove(&parent) else {
@@ -1904,11 +1907,11 @@ impl Pui {
                     "context": context_label,
                     "family_notes_dir": notes_dir,
                     "note": if background {
-                        "Running in Background tasks (not in sidebar). One concise result is sent on completion; use pui_wait_agents or pui_background_tasks as needed."
+                        "Running in Background tasks (not in sidebar). Do not block this turn on pui_wait_agents; finish your reply so the chat stays interactive — Pui automatically wakes and notifies this chat as each subagent finishes."
                     } else if is_handoff {
-                        "Handed off to a sidebar child session. Continue handling the user's new request here; consolidated updates arrive when side sessions settle."
+                        "Handed off to a sidebar child session. Continue handling the user's new request here; Pui automatically notifies this chat as side sessions settle."
                     } else {
-                        "Use pui_agents for status, explicit messages for clarification; one concise result is sent on completion."
+                        "Running in the background as a sidebar child session. Do not block this turn on pui_wait_agents; finish your reply so the chat stays interactive — Pui automatically wakes and notifies this chat as each subagent finishes."
                     }
                 });
                 if is_handoff {
@@ -2058,6 +2061,7 @@ impl Pui {
                     }
                 }
             }
+            self.flush_pending_side_reports();
         }
     }
     pub(super) fn agent_mail_pending(&self, id: &str) -> bool {
@@ -2591,7 +2595,7 @@ impl Pui {
             node.result = Some(result.clone());
             node.report_summary = Some(report_summary);
         }
-        if is_workflow {
+        if is_workflow || self.parallel_attempts.owns_child(&id) {
             let node = self.agents.nodes.get_mut(&id).unwrap();
             node.reported = true;
             node.needs_report = false;
@@ -2648,7 +2652,7 @@ impl Pui {
             self.agents.mail.insert(key, (parent, vec![id]));
         }
     }
-    fn start_waiting_agents(&mut self) {
+    pub(super) fn start_waiting_agents(&mut self) {
         if self.restoring_code() {
             return;
         }

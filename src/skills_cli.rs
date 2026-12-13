@@ -1727,7 +1727,9 @@ fn assert_not_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
-fn read_settings_object(file: &Path) -> Result<(Option<Vec<u8>>, Map<String, Value>), String> {
+type RawSettingsObject = (Option<Vec<u8>>, Map<String, Value>);
+
+fn read_settings_object(file: &Path) -> Result<RawSettingsObject, String> {
     if !file.exists() {
         return Ok((None, Map::new()));
     }

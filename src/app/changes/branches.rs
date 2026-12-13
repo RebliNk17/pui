@@ -82,10 +82,14 @@ pub(super) struct Branches {
     tab_key: Option<bool>, // false branches, true history
     switch_control: Option<egui::Id>,
     switch_key: Option<egui::Id>,
+    request_open: bool,
     #[cfg(test)]
     requests: usize,
 }
 impl Branches {
+    pub(super) fn request_open_popup(&mut self) {
+        self.request_open = true;
+    }
     pub(super) fn cancel(&mut self) {
         *self = Self::default(); // drops delivery, signals active child; no background retry
     }
@@ -574,8 +578,9 @@ impl Changes {
                 });
             return;
         }
-        if response.clicked() && owner.is_some() {
-            if branch.open {
+        let requested_open = std::mem::take(&mut branch.request_open);
+        if (response.clicked() || (requested_open && !branch.open)) && owner.is_some() {
+            if branch.open && !requested_open {
                 branch.close(&ctx, true);
             } else {
                 // Pointer-open plus an approval/send chord in the same frame

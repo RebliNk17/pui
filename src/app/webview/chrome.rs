@@ -161,6 +161,112 @@ pub(in crate::app) fn label_button(
     response
 }
 
+/// Quiet fixed-height pill control for the Browser dev-server & auto-verify header.
+pub(in crate::app) fn pill_button(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    label: &str,
+    tip: &str,
+    active: bool,
+    status_dot: Option<Color32>,
+    max_width: f32,
+) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let font = FontId::proportional(11.0);
+    let text_color = if !ui.is_enabled() {
+        colors.dim.gamma_multiply(0.55)
+    } else if active {
+        colors.accent
+    } else {
+        colors.text
+    };
+    let dot_w = if status_dot.is_some() { 11.0 } else { 0.0 };
+    let icon_w = if icon.is_some() { 15.0 } else { 0.0 };
+    let pad_x = 14.0;
+    let label_budget = (max_width - dot_w - icon_w - pad_x).max(0.0);
+    let galley = if !label.is_empty() && label_budget >= 16.0 {
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, text_color);
+        job.wrap.max_width = label_budget;
+        job.wrap.max_rows = 1;
+        Some(ui.painter().layout_job(job))
+    } else {
+        None
+    };
+    let text_w = galley.as_ref().map_or(0.0, |g| g.size().x);
+    let width = if galley.is_none() && icon.is_some() && status_dot.is_none() {
+        26.0
+    } else {
+        (pad_x + dot_w + icon_w + text_w).clamp(26.0, max_width.max(26.0))
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+    let hovered = response.hovered() && ui.is_enabled();
+    let fill = if active {
+        colors.accent_bg
+    } else if hovered {
+        colors.hover
+    } else {
+        colors.surface
+    };
+    let stroke_color = if active {
+        colors.accent.gamma_multiply(0.65)
+    } else {
+        colors.border
+    };
+    ui.painter().rect_filled(rect, 6, fill);
+    ui.painter().rect_stroke(
+        rect,
+        6,
+        Stroke::new(1.0, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut cursor_x = rect.left() + 7.0;
+    if let Some(dot_color) = status_dot {
+        ui.painter()
+            .circle_filled(egui::pos2(cursor_x + 3.0, rect.center().y), 3.2, dot_color);
+        cursor_x += dot_w;
+    }
+    if let Some(ic) = icon {
+        let icon_rect = if galley.is_none() && status_dot.is_none() {
+            egui::Rect::from_center_size(rect.center(), Vec2::splat(14.0))
+        } else {
+            egui::Rect::from_center_size(
+                egui::pos2(cursor_x + 6.0, rect.center().y),
+                Vec2::splat(13.0),
+            )
+        };
+        icons::draw(
+            ui,
+            icon_rect,
+            ic,
+            if !ui.is_enabled() {
+                colors.dim.gamma_multiply(0.5)
+            } else if active {
+                colors.accent
+            } else {
+                colors.muted
+            },
+        );
+        cursor_x += icon_w;
+    }
+    if let Some(galley) = galley {
+        ui.painter().galley(
+            egui::pos2(cursor_x, rect.center().y - galley.size().y / 2.0),
+            galley,
+            text_color,
+        );
+    }
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(egui::Id::new(("browser-control", tip)), rect);
+    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
+    response
+        .on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 pub(in crate::app) fn divider(ui: &mut egui::Ui) {
     let colors = theme::palette(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 24.0), Sense::hover());

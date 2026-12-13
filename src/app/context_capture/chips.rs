@@ -71,9 +71,18 @@ pub(in crate::app) struct SavedCard {
     text: String,
 }
 
+#[derive(Clone)]
+struct StagedReview {
+    ids: Vec<u64>,
+    label: String,
+    text: String,
+}
+
 #[derive(Default)]
 pub(in crate::app) struct Draft {
     quotes: Vec<Quote>,
+    staged_review: Option<StagedReview>,
+    resolved_on_send: Vec<u64>,
 }
 impl Draft {
     pub(in crate::app) fn saved_cards(&self) -> Vec<SavedCard> {
@@ -105,11 +114,32 @@ impl Draft {
         self.quotes.iter().map(|q| q.label.clone()).collect()
     }
     pub(in crate::app) fn has_quotes(&self) -> bool {
-        !self.quotes.is_empty()
+        !self.quotes.is_empty() || self.staged_review.is_some()
+    }
+    pub(in crate::app) fn discard_staged_review(&mut self) {
+        self.staged_review = None;
     }
     /// Drop all cards (after sending, or when the composer is reset for another chat).
     pub(in crate::app) fn clear_quotes(&mut self) {
         self.quotes.clear();
+        if let Some(staged) = self.staged_review.take() {
+            self.resolved_on_send = staged.ids;
+        }
+    }
+    pub(in crate::app) fn push_card(
+        &mut self,
+        draft_len: usize,
+        label: String,
+        text: String,
+    ) -> Result<(), &'static str> {
+        self.add_with_draft(
+            draft_len,
+            Snippet {
+                label,
+                text,
+                ask: None,
+            },
+        )
     }
     /// The typed draft was replaced or edited. Cards are independent of that text, so
     /// this intentionally keeps them; call [`Self::clear_quotes`] to discard captures.
@@ -157,7 +187,11 @@ impl Draft {
     /// Message text sent to Pi: the typed draft, then each capture as a `[Context: …]`
     /// block (the same format captures always used). Sent bubbles show blocks on top.
     pub(in crate::app) fn compose(&self, draft: &str) -> String {
-        if self.quotes.is_empty() {
+        let has_review = self
+            .staged_review
+            .as_ref()
+            .is_some_and(|s| !s.text.is_empty());
+        if self.quotes.is_empty() && !has_review {
             return draft.to_owned();
         }
         let mut out = draft.trim().to_owned();
@@ -168,6 +202,15 @@ impl Draft {
             out.push_str(&format!(
                 "[Context: {}]\n{}\n[/Context]",
                 quote.label, quote.text
+            ));
+        }
+        if let Some(staged) = self.staged_review.as_ref().filter(|s| !s.text.is_empty()) {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!(
+                "[Context: {}]\n{}\n[/Context]",
+                staged.label, staged.text
             ));
         }
         out
@@ -224,6 +267,13 @@ impl Pui {
     /// become a "Pasted text" card. Runs before approvals/composer so these inputs are
     /// owned here and never reach anything else.
     pub(in crate::app) fn context_chip_inputs(&mut self, ctx: &egui::Context) {
+        if !self.side_chat.rendering {
+            self.changes.sync_session_reads(
+                &self.prefs.cwd,
+                &self.state.messages,
+                self.state.outputs_revision,
+            );
+        }
         if ctx.memory(|m| m.has_focus(composer_text::widget_id(ctx, "composer"))) {
             let pastes: Vec<String> = ctx.input_mut(|i| {
                 let mut long = Vec::new();
@@ -262,7 +312,9 @@ impl Pui {
     }
     /// Context cards above the composer: icon + source, preview, × to remove.
     pub(in crate::app) fn context_chips(&mut self, ui: &mut egui::Ui) {
-        if self.context_chips.quotes.is_empty() {
+        self.context_chips.staged_review = None;
+        let show_quotes = !self.context_chips.quotes.is_empty();
+        if !show_quotes && self.side_chat.rendering {
             return;
         }
         let ctx = ui.ctx().clone();
@@ -391,7 +443,438 @@ impl Pui {
             self.context_chips.quotes.retain(|q| q.id != id);
             self.focus_composer = true;
         }
-        ui.add_space(2.0);
+        let rendered_reviews = if !self.side_chat.rendering {
+            self.render_review_comment_chips(ui)
+        } else {
+            false
+        };
+        if show_quotes || rendered_reviews {
+            ui.add_space(2.0);
+        }
+    }
+
+    pub(in crate::app) fn finish_composer_review_comments(&mut self) {
+        self.context_chips.staged_review = None;
+        let resolved = std::mem::take(&mut self.context_chips.resolved_on_send);
+        if !resolved.is_empty() {
+            let owner = self.review_comment_owner();
+            let cwd = self.prefs.cwd.clone();
+            self.changes
+                .review_comments
+                .resolve_many(&cwd, &owner, &resolved);
+        }
+    }
+
+    fn stage_review_comments_for_submit(&mut self, cwd: &std::path::Path, owner: &str) {
+        self.context_chips.staged_review = None;
+        if self.side_chat.rendering || !self.changes.review_comments.enabled_for_send() {
+            return;
+        }
+        let Ok((ids, batch_text)) = self.changes.review_comments.batch_for_owner(cwd, owner) else {
+            return;
+        };
+        let already_in_quotes = self
+            .context_chips
+            .quotes
+            .iter()
+            .any(|q| q.label.starts_with("Local review comments"));
+        if already_in_quotes {
+            self.context_chips.staged_review = Some(StagedReview {
+                ids,
+                label: String::new(),
+                text: String::new(),
+            });
+            return;
+        }
+        let quotes_total: usize = self
+            .context_chips
+            .quotes
+            .iter()
+            .map(|q| q.text.len() + q.label.len())
+            .sum();
+        let label = String::from("Local review comments (original snapshots)");
+        if self.draft.len() + quotes_total + batch_text.len() + label.len() + 64 <= MAX_DRAFT_BYTES
+        {
+            self.context_chips.staged_review = Some(StagedReview {
+                ids,
+                label,
+                text: batch_text,
+            });
+        }
+    }
+
+    fn open_and_edit_review_comment(&mut self, ctx: &egui::Context, id: u64) {
+        let owner = self.review_comment_owner();
+        let cwd = self.prefs.cwd.clone();
+        let Some((path, recorded, root)) = self
+            .changes
+            .review_comments
+            .comment_target(&cwd, &owner, id)
+        else {
+            return;
+        };
+        self.changes.review_comments.prepare_for_comment_jump(
+            &cwd,
+            &owner,
+            self.output_revision,
+            root,
+            id,
+        );
+
+        let already_open = self
+            .changes
+            .review
+            .as_ref()
+            .is_some_and(|doc| doc.0 == path && doc.3 == recorded);
+        if already_open {
+            self.inspector_panel = true;
+            self.pr_pane.close();
+            self.files.close();
+            self.background_tasks.open = false;
+            self.settings_open = false;
+            self.kanban.open = false;
+            self.automation.open = false;
+            self.focus_composer = false;
+            if let Some(doc) = self.changes.review.as_mut()
+                && self
+                    .changes
+                    .review_comments
+                    .take_pending_focus_comment()
+                    .is_some()
+            {
+                self.changes
+                    .review_comments
+                    .focus_and_edit_in_document(id, ctx, doc);
+            }
+            return;
+        }
+
+        if recorded {
+            if self.output_revision != self.state.outputs_revision {
+                self.outputs = activity::recorded_files(&self.state.messages);
+                self.output_revision = self.state.outputs_revision;
+            }
+            let diff = self
+                .outputs
+                .iter()
+                .find(|f| f.path == path)
+                .map(|f| f.diff.clone())
+                .unwrap_or_default();
+            self.open_diff_review((path, diff).into(), true);
+            if let Some(doc) = self.changes.review.as_mut()
+                && self
+                    .changes
+                    .review_comments
+                    .take_pending_focus_comment()
+                    .is_some()
+            {
+                self.changes
+                    .review_comments
+                    .focus_and_edit_in_document(id, ctx, doc);
+            }
+        } else if let Some(cached) = self.changes.cached_git_diff(&path).map(str::to_owned) {
+            self.open_diff_review((path, cached).into(), false);
+            if let Some(doc) = self.changes.review.as_mut()
+                && self
+                    .changes
+                    .review_comments
+                    .take_pending_focus_comment()
+                    .is_some()
+            {
+                self.changes
+                    .review_comments
+                    .focus_and_edit_in_document(id, ctx, doc);
+            }
+        } else if let Some(file) = self
+            .workspace
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .cloned()
+        {
+            self.diff_rx = Some(changes::git_files::start(ctx, &self.workspace, file));
+            self.inspector_panel = true;
+            self.pr_pane.close();
+            self.files.close();
+            self.background_tasks.open = false;
+            self.settings_open = false;
+            self.kanban.open = false;
+            self.automation.open = false;
+            self.focus_composer = false;
+        } else {
+            self.open_diff_review((path, String::new()).into(), false);
+            if let Some(doc) = self.changes.review.as_mut()
+                && self
+                    .changes
+                    .review_comments
+                    .take_pending_focus_comment()
+                    .is_some()
+            {
+                self.changes
+                    .review_comments
+                    .focus_and_edit_in_document(id, ctx, doc);
+            }
+        }
+    }
+
+    fn render_review_comment_chips(&mut self, ui: &mut egui::Ui) -> bool {
+        let owner = self.review_comment_owner();
+        let cwd = self.prefs.cwd.clone();
+        let chips = self.changes.review_comments.unresolved_chips(&cwd, &owner);
+        if chips.is_empty() {
+            return false;
+        }
+        let ctx = ui.ctx().clone();
+        let colors = theme::palette(&ctx);
+        let enabled_send = self.changes.review_comments.enabled_for_send();
+        let batch_check = self.changes.review_comments.batch_for_owner(&cwd, &owner);
+
+        let mut toggle_send = false;
+        let mut jump_edit_id = None;
+        let mut resolve_id = None;
+
+        let stripe_color = if enabled_send {
+            colors.accent
+        } else {
+            colors.dim
+        };
+        let frame = egui::Frame::new()
+            .fill(colors.accent_bg.gamma_multiply(if enabled_send { 0.48 } else { 0.25 }))
+            .stroke(Stroke::new(
+                1.0,
+                stripe_color.gamma_multiply(if enabled_send { 0.28 } else { 0.18 }),
+            ))
+            .corner_radius(10)
+            .inner_margin(egui::Margin {
+                left: 12,
+                right: 8,
+                top: 6,
+                bottom: 6,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
+
+                // Header row with count & auto-send toggle
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(11.0, 11.0), Sense::hover());
+                    icons::draw(ui, icon_rect, Icon::Edit, stripe_color);
+                    let heading = if chips.len() == 1 {
+                        "Review comment".to_owned()
+                    } else {
+                        format!("Review comments · {}", chips.len())
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(heading).size(10.5).strong().color(colors.muted),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let toggle_label = if enabled_send {
+                            "Send with message"
+                        } else {
+                            "Paused"
+                        };
+                        let toggle_resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(toggle_label).size(10.0).color(if enabled_send {
+                                        colors.accent
+                                    } else {
+                                        colors.dim
+                                    }),
+                                )
+                                .selected(enabled_send)
+                                .frame(false),
+                            )
+                            .on_hover_text(if enabled_send {
+                                "Unresolved inline review comments will be included with your next message and marked resolved. Click to pause."
+                            } else {
+                                "Inline review comments are paused and won't be sent with your message. Click to re-enable."
+                            });
+                        #[cfg(test)]
+                        ctx.data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::new("composer-review-send-toggle"),
+                                toggle_resp.rect,
+                            );
+                        });
+                        if toggle_resp.clicked() {
+                            toggle_send = true;
+                        }
+                    });
+                });
+
+                if let Err(err) = &batch_check {
+                    ui.add(
+                        egui::Label::new(RichText::new(*err).size(10.5).color(colors.amber))
+                            .wrap(),
+                    );
+                }
+
+                // Individual compact review-comment pills
+                egui::ScrollArea::vertical()
+                    .id_salt("composer-review-comment-chips")
+                    .max_height(84.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for chip in &chips {
+                            let chip_id = egui::Id::new("composer-review-chip").with(chip.id);
+                            let row_w = ui.available_width().max(48.0);
+                            let (_, row_rect) =
+                                ui.allocate_space(egui::vec2(row_w, 22.0));
+                            let remove_rect = egui::Rect::from_center_size(
+                                egui::pos2(row_rect.right() - 11.0, row_rect.center().y),
+                                egui::vec2(20.0, 20.0),
+                            );
+                            let body_rect = egui::Rect::from_min_max(
+                                row_rect.min,
+                                egui::pos2(
+                                    (remove_rect.left() - 2.0).max(row_rect.left() + 20.0),
+                                    row_rect.max.y,
+                                ),
+                            );
+                            let body_resp = ui
+                                .interact(body_rect, chip_id, Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "{}{}\n{}\n\nClick to jump & edit in Changes",
+                                    chip.location,
+                                    if chip.stale {
+                                        " · STALE snapshot"
+                                    } else {
+                                        ""
+                                    },
+                                    chip.full_text
+                                ));
+                            let remove_resp = ui
+                                .interact(
+                                    remove_rect,
+                                    chip_id.with("remove"),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Resolve review comment");
+
+                            if body_resp.hovered() {
+                                ui.painter().rect_filled(row_rect, 5, colors.hover);
+                            } else {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    5,
+                                    colors.surface.gamma_multiply(0.65),
+                                );
+                            }
+                            if remove_resp.hovered() {
+                                ui.painter().rect_filled(remove_rect, 5, colors.hover);
+                            }
+                            icons::draw(
+                                ui,
+                                egui::Rect::from_center_size(
+                                    remove_rect.center(),
+                                    egui::vec2(10.0, 10.0),
+                                ),
+                                Icon::Close,
+                                if remove_resp.hovered() {
+                                    colors.text
+                                } else {
+                                    colors.dim
+                                },
+                            );
+
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(
+                                &chip.location,
+                                0.0,
+                                egui::TextFormat::simple(
+                                    FontId::monospace(11.0),
+                                    if enabled_send {
+                                        colors.text
+                                    } else {
+                                        colors.muted
+                                    },
+                                ),
+                            );
+                            if chip.stale {
+                                job.append(
+                                    " · stale",
+                                    0.0,
+                                    egui::TextFormat::simple(
+                                        FontId::proportional(10.5),
+                                        colors.amber,
+                                    ),
+                                );
+                            }
+                            job.append(
+                                &format!(" · {}", chip.preview),
+                                0.0,
+                                egui::TextFormat::simple(
+                                    FontId::proportional(11.0),
+                                    colors.muted,
+                                ),
+                            );
+                            job.wrap.max_width = (body_rect.width() - 12.0).max(12.0);
+                            job.wrap.max_rows = 1;
+                            job.wrap.break_anywhere = true;
+                            let galley = ui.painter().layout_job(job);
+                            ui.painter().with_clip_rect(body_rect).galley(
+                                egui::pos2(
+                                    body_rect.left() + 6.0,
+                                    body_rect.center().y - galley.size().y / 2.0,
+                                ),
+                                galley,
+                                colors.text,
+                            );
+
+                            #[cfg(test)]
+                            ctx.data_mut(|d| {
+                                d.insert_temp(chip_id, body_rect);
+                                d.insert_temp(chip_id.with("remove-rect"), remove_rect);
+                            });
+
+                            if remove_resp.clicked() {
+                                resolve_id = Some(chip.id);
+                            } else if body_resp.clicked() {
+                                jump_edit_id = Some(chip.id);
+                            }
+                        }
+                    });
+            });
+        let rect = frame.response.rect;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(
+                rect.left_top() + egui::vec2(0.5, 0.5),
+                egui::vec2(3.0, rect.height() - 1.0),
+            ),
+            egui::CornerRadius {
+                nw: 10,
+                sw: 10,
+                ne: 0,
+                se: 0,
+            },
+            stripe_color,
+        );
+
+        if toggle_send {
+            self.changes
+                .review_comments
+                .set_enabled_for_send(!enabled_send);
+        }
+        if let Some(id) = resolve_id {
+            self.changes
+                .review_comments
+                .resolve_for_owner(&cwd, &owner, id);
+            self.focus_composer = true;
+        }
+        if let Some(id) = jump_edit_id {
+            self.open_and_edit_review_comment(&ctx, id);
+        }
+        self.stage_review_comments_for_submit(&cwd, &owner);
+        true
     }
 }
 

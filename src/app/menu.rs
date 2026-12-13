@@ -256,6 +256,7 @@ impl Pui {
             }
             Find => self.open_chat_find(),
             Search => self.open_search(),
+            QuickEntry => self.open_quick_entry(ctx),
             QuickOpen => self.open_quick_files(),
             DarkTheme | LightTheme => {
                 self.prefs.theme = if command == DarkTheme {
@@ -595,6 +596,7 @@ mod tests {
         );
         for command in [
             Command::NewChat,
+            Command::QuickEntry,
             Command::OpenProject,
             Command::LightTheme,
             Command::DarkTheme,

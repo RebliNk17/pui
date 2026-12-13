@@ -1420,8 +1420,10 @@ mod tests {
 
     #[test]
     fn unavailable_browser_returns_explicit_error_without_hanging() {
-        let mut browser = BrowserView::default();
-        browser.unavailable = true;
+        let mut browser = BrowserView {
+            unavailable: true,
+            ..Default::default()
+        };
         let err = browser
             .start_automation_read(
                 "agent-1",

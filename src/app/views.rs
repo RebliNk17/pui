@@ -37,8 +37,14 @@ impl Pui {
                         self.attention_button(ui);
                     }
                     let narrow = ui.available_width() < 520.0;
-                    let width =
-                        (ui.available_width() - if narrow { 68.0 } else { 298.0 }).max(40.0);
+                    let right_reserve = if narrow {
+                        68.0
+                    } else if split_view::split_view_supported(ctx) {
+                        332.0
+                    } else {
+                        298.0
+                    };
+                    let width = (ui.available_width() - right_reserve).max(40.0);
                     self.navigation_header(ui, width);
                     if narrow {
                         self.compact_view_menu(ui);
@@ -57,6 +63,7 @@ impl Pui {
                             );
                         }
                         notifications_button = Some(self.notifications_button(ui));
+                        self.split_view_toolbar_button(ui);
                         let response =
                             icons::button(ui, Icon::Terminal, "Terminal · current project");
                         #[cfg(test)]
@@ -248,6 +255,7 @@ impl Pui {
         if let Some(button) = notifications_button {
             self.notifications_popup(&button);
         }
+        self.split_view_picker_popup(ctx);
     }
 
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
@@ -986,8 +994,17 @@ impl Pui {
                             ui.add_space(padding);
                             ui.vertical(|ui| {
                                 ui.set_width(width);
+                                if !self.state.messages.is_empty()
+                                    || !self.state.pending_messages.is_empty()
+                                {
+                                    self.parallel_attempts_card(ui, ctx);
+                                    if self.has_active_parallel_group() {
+                                        ui.add_space(6.0);
+                                    }
+                                }
                                 self.turn_ux_strip(ui, ctx);
                                 self.composer(ui, ctx);
+                                self.finish_composer_review_comments();
                             });
                         });
                     });
@@ -1054,7 +1071,12 @@ impl Pui {
                                 ui.add_space(pad);
                                 ui.vertical(|ui| {
                                     ui.set_width((width - pad * 2.0).max(180.0));
-                                    self.welcome(ui);
+                                    if self.has_active_parallel_group() {
+                                        ui.add_space(20.0);
+                                        self.parallel_attempts_card(ui, ctx);
+                                    } else {
+                                        self.welcome(ui);
+                                    }
                                 });
                             });
                         });

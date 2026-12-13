@@ -19,7 +19,7 @@ const MAX_EVENT_CHECKS: usize = 20;
 const MAX_COMMENT_BODY_CHARS: usize = 400;
 const MAX_EVENT_MESSAGE_CHARS: usize = 8000;
 
-const GH_PR_JSON_FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,headRefName,baseRefName,reviewDecision,statusCheckRollup,reviews,comments,updatedAt";
+const GH_PR_JSON_FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,autoMergeRequest,headRefName,baseRefName,reviewDecision,statusCheckRollup,reviews,comments,updatedAt";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrState {
@@ -137,6 +137,8 @@ pub struct PrDetail {
     pub base_branch: String,
     pub mergeable: String,
     pub merge_state_status: String,
+    pub auto_merge_enabled: bool,
+    pub auto_merge_method: Option<String>,
     pub review_decision: String,
     pub checks: Vec<PrCheck>,
     pub comments: Vec<PrComment>,
@@ -179,6 +181,8 @@ impl PrDetail {
             "base_branch": self.base_branch,
             "mergeable": self.mergeable,
             "merge_state_status": self.merge_state_status,
+            "auto_merge_enabled": self.auto_merge_enabled,
+            "auto_merge_method": self.auto_merge_method,
             "has_conflict": self.has_conflict(),
             "review_decision": self.review_decision,
             "checks_summary": {
@@ -215,6 +219,10 @@ pub struct BoundPr {
     pub number: u64,
     pub cwd: PathBuf,
     pub auto_fix: bool,
+    pub auto_archive_on_close: bool,
+    pub auto_archived_at: Option<SystemTime>,
+    pub auto_archive_note: Option<String>,
+    pub auto_merge_updating: bool,
     pub detail: Option<PrDetail>,
     pub loading: bool,
     pub last_poll: Option<Instant>,
@@ -223,8 +231,17 @@ pub struct BoundPr {
     pub last_event_at: Option<SystemTime>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct AutoMergeConfirmation {
+    pub agent_id: String,
+    pub repo: String,
+    pub number: u64,
+    pub head_branch: String,
+    pub base_branch: String,
+}
+
 enum FetchOutcome {
-    Detail(PrDetail),
+    Detail(Box<PrDetail>),
     Error(String),
 }
 
@@ -249,11 +266,14 @@ pub(super) struct PrPane {
     pub(super) open: bool,
     pub(super) expanded: bool,
     pub(super) bindings: BTreeMap<String, BoundPr>,
+    pub(super) confirm_auto_merge: Option<AutoMergeConfirmation>,
     url_input: String,
     input_error: Option<String>,
     comments_open: bool,
     in_flight: BTreeMap<String, InFlightFetch>,
+    in_flight_merge: BTreeMap<String, Receiver<Result<bool, String>>>,
     pending_rpcs: Vec<PendingStatusRpc>,
+    confirm_rendered_pass: Option<u64>,
 }
 
 impl Default for PrPane {
@@ -262,11 +282,14 @@ impl Default for PrPane {
             open: false,
             expanded: false,
             bindings: BTreeMap::new(),
+            confirm_auto_merge: None,
             url_input: String::new(),
             input_error: None,
             comments_open: true,
             in_flight: BTreeMap::new(),
+            in_flight_merge: BTreeMap::new(),
             pending_rpcs: Vec::new(),
+            confirm_rendered_pass: None,
         }
     }
 }
@@ -277,9 +300,14 @@ impl PrPane {
         self.expanded = false;
     }
 
+    pub(super) fn confirming(&self) -> bool {
+        self.confirm_auto_merge.is_some()
+    }
+
     pub(super) fn has_active_autofix(&self, agent_id: &str) -> bool {
         self.bindings.get(agent_id).is_some_and(|b| {
-            b.auto_fix && !b.detail.as_ref().is_some_and(|d| d.state.is_terminal())
+            (b.auto_fix || b.auto_archive_on_close)
+                && !b.detail.as_ref().is_some_and(|d| d.state.is_terminal())
         })
     }
 
@@ -292,7 +320,15 @@ impl PrPane {
     pub(super) fn forget_agents(&mut self, ids: &std::collections::BTreeSet<String>) {
         self.bindings.retain(|id, _| !ids.contains(id));
         self.in_flight.retain(|id, _| !ids.contains(id));
+        self.in_flight_merge.retain(|id, _| !ids.contains(id));
         self.pending_rpcs.retain(|rpc| !ids.contains(&rpc.source));
+        if self
+            .confirm_auto_merge
+            .as_ref()
+            .is_some_and(|c| ids.contains(&c.agent_id))
+        {
+            self.confirm_auto_merge = None;
+        }
     }
 }
 
@@ -673,6 +709,13 @@ pub fn parse_pr_detail_json(raw: &Value, fallback: Option<&crate::pulls::Pull>) 
             .as_str()
             .unwrap_or_default()
             .to_owned(),
+        auto_merge_enabled: raw.get("autoMergeRequest").is_some_and(|v| !v.is_null()),
+        auto_merge_method: raw
+            .get("autoMergeRequest")
+            .and_then(|v| v.get("mergeMethod"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         review_decision: raw["reviewDecision"]
             .as_str()
             .unwrap_or_default()
@@ -694,6 +737,7 @@ fn fetch_pr_detail(target_url: Option<&str>, cwd: &std::path::Path) -> Result<Pr
     }
     if cwd.is_dir() {
         command.current_dir(cwd);
+        crate::git_env::apply_to_command(&mut command, cwd);
     }
     command.arg("pr").arg("view");
     if let Some(url) = target_url {
@@ -794,10 +838,124 @@ fn spawn_pr_fetch(
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let outcome = match fetch_pr_detail(target_url.as_deref(), &cwd) {
-            Ok(detail) => FetchOutcome::Detail(detail),
+            Ok(detail) => FetchOutcome::Detail(Box::new(detail)),
             Err(err) => FetchOutcome::Error(err),
         };
         let _ = tx.send(outcome);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+pub fn build_gh_auto_merge_args(number: u64, repo: &str, enable: bool) -> Vec<String> {
+    let mut args = vec!["pr".to_owned(), "merge".to_owned(), number.to_string()];
+    if enable {
+        args.push("--auto".to_owned());
+        args.push("--squash".to_owned());
+    } else {
+        args.push("--disable-auto".to_owned());
+    }
+    if !repo.trim().is_empty() {
+        args.push("--repo".to_owned());
+        args.push(repo.trim().to_owned());
+    }
+    args
+}
+
+/// Runs non-interactive `gh pr merge <num> --auto --squash` or `--disable-auto` off the UI thread.
+fn run_gh_auto_merge(
+    number: u64,
+    repo: &str,
+    enable: bool,
+    cwd: &std::path::Path,
+) -> Result<bool, String> {
+    let args = build_gh_auto_merge_args(number, repo, enable);
+    let mut command = Command::new("gh");
+    if let Some(path) = crate::rpc::child_path() {
+        command.env("PATH", path);
+    }
+    if cwd.is_dir() {
+        command.current_dir(cwd);
+    }
+    command.args(&args);
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| {
+            "Install and authenticate GitHub CLI (gh) to configure auto-merge.".to_owned()
+        })?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "GitHub CLI stdout unavailable.".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "GitHub CLI stderr unavailable.".to_owned())?;
+
+    let out_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.take(MAX_STDOUT_BYTES).read_to_end(&mut bytes);
+        bytes
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.take(MAX_STDERR_BYTES).read_to_end(&mut bytes);
+        bytes
+    });
+
+    let start = Instant::now();
+    let (success, timed_out) = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|_| "Failed waiting for GitHub CLI.".to_owned())?
+        {
+            break (status.success(), false);
+        }
+        if start.elapsed() > GH_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            break (false, true);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let _ = out_reader.join();
+    let stderr_bytes = err_reader.join().unwrap_or_default();
+
+    if timed_out {
+        return Err("Timed out updating GitHub auto-merge (15s).".into());
+    }
+    if !success {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let first_line = stderr_text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or_default();
+        if first_line.is_empty() {
+            return Err("Could not update GitHub auto-merge; verify repository settings and `gh auth status`.".into());
+        }
+        return Err(truncate_chars(first_line, 240));
+    }
+    Ok(enable)
+}
+
+fn spawn_pr_auto_merge(
+    ctx: &egui::Context,
+    number: u64,
+    repo: String,
+    enable: bool,
+    cwd: PathBuf,
+) -> Receiver<Result<bool, String>> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(run_gh_auto_merge(number, &repo, enable, &cwd));
         ctx.request_repaint();
     });
     rx
@@ -812,6 +970,8 @@ enum PaneAction {
     BindUrl(String),
     Unbind,
     ToggleAutoFix(bool),
+    RequestAutoMerge(bool),
+    ToggleAutoArchive(bool),
     OpenExternal(String),
 }
 
@@ -855,6 +1015,10 @@ impl Pui {
                 number: parsed.number,
                 cwd: cwd.clone(),
                 auto_fix: false,
+                auto_archive_on_close: false,
+                auto_archived_at: None,
+                auto_archive_note: None,
+                auto_merge_updating: false,
                 detail: None,
                 loading: false,
                 last_poll: None,
@@ -903,26 +1067,158 @@ impl Pui {
     }
 
     /// Processes a freshly fetched `PrDetail` for `agent_id`: updates cached detail,
-    /// disables Auto-fix when Merged/Closed, and delivers one structured wake prompt
-    /// if Auto-fix is ON and a new actionable fingerprint appeared.
-    pub(in crate::app) fn apply_pr_detail_update(&mut self, agent_id: &str, detail: PrDetail) {
-        let auto_fix_enabled = if let Some(binding) = self.pr_pane.bindings.get_mut(agent_id) {
+    /// disables Auto-fix when Merged/Closed, auto-archives the bound chat when opted in,
+    /// and delivers one structured wake prompt if Auto-fix is ON and a new actionable
+    /// fingerprint appeared.
+    pub(in crate::app) fn apply_pr_detail_update(&mut self, agent_id: &str, mut detail: PrDetail) {
+        let (auto_fix_enabled, archive_trigger) = if let Some(binding) =
+            self.pr_pane.bindings.get_mut(agent_id)
+        {
             binding.url = detail.url.clone();
             binding.repo = detail.repo.clone();
             binding.number = detail.number;
             binding.loading = false;
             binding.last_poll = Some(Instant::now());
-            if detail.state.is_terminal() {
+            let is_terminal = detail.state.is_terminal();
+            if is_terminal {
                 binding.auto_fix = false;
+                detail.auto_merge_enabled = false;
             }
+            let should_archive =
+                is_terminal && binding.auto_archive_on_close && binding.auto_archived_at.is_none();
+            let trigger = should_archive.then_some((detail.number, detail.state));
             binding.detail = Some(detail);
-            binding.auto_fix
+            (binding.auto_fix, trigger)
         } else {
             return;
         };
 
+        if let Some((number, state)) = archive_trigger {
+            self.auto_archive_chat_for_pr(agent_id, number, state);
+        }
+
         if auto_fix_enabled {
             self.maybe_notify_pr_autofix(agent_id);
+        }
+    }
+
+    fn auto_archive_chat_for_pr(&mut self, agent_id: &str, pr_number: u64, state: PrState) {
+        let session_path = if agent_id == self.agents.active {
+            self.state.session_file.as_deref().map(PathBuf::from)
+        } else {
+            self.agents
+                .parked
+                .get(agent_id)
+                .and_then(|c| c.state.session_file.as_deref().map(PathBuf::from))
+        }
+        .or_else(|| self.agents.nodes.get(agent_id).and_then(|n| n.path.clone()));
+
+        let Some(path) = session_path else {
+            if let Some(b) = self.pr_pane.bindings.get_mut(agent_id) {
+                b.auto_archived_at = Some(SystemTime::now());
+                b.auto_archive_note = Some(format!(
+                    "PR #{pr_number} {} — save this chat first to archive it.",
+                    state.label().to_lowercase()
+                ));
+            }
+            return;
+        };
+
+        let key = self.chat_prefs_path(&path);
+        self.prefs.chats.entry(key).or_default().archived = true;
+        let note = format!(
+            "Chat archived automatically — PR #{pr_number} {}.",
+            state.label().to_lowercase()
+        );
+        if let Some(b) = self.pr_pane.bindings.get_mut(agent_id) {
+            b.auto_archived_at = Some(SystemTime::now());
+            b.auto_archive_note = Some(note.clone());
+        }
+        if agent_id == self.agents.active {
+            self.state.notice = Some(note);
+        } else if let Some(chat) = self.agents.parked.get_mut(agent_id) {
+            chat.state.notice = Some(note);
+        }
+    }
+
+    pub(in crate::app) fn execute_pr_auto_merge(&mut self, agent_id: &str, enable: bool) {
+        let Some(binding) = self.pr_pane.bindings.get_mut(agent_id) else {
+            return;
+        };
+        if binding
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.state.is_terminal())
+        {
+            return;
+        }
+        if self.demo || cfg!(test) {
+            binding.auto_merge_updating = false;
+            if let Some(detail) = binding.detail.as_mut() {
+                detail.auto_merge_enabled = enable;
+                detail.auto_merge_method = enable.then(|| "SQUASH".to_owned());
+                detail.error = None;
+            }
+            return;
+        }
+        if self.pr_pane.in_flight_merge.contains_key(agent_id) {
+            return;
+        }
+        let number = binding.number;
+        let repo = binding.repo.clone();
+        let cwd = binding.cwd.clone();
+        binding.auto_merge_updating = true;
+        let rx = spawn_pr_auto_merge(&self.ctx, number, repo, enable, cwd);
+        self.pr_pane.in_flight_merge.insert(agent_id.to_owned(), rx);
+    }
+
+    pub(in crate::app) fn pr_pane_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pr_pane.confirm_auto_merge.clone() else {
+            self.pr_pane.confirm_rendered_pass = None;
+            return;
+        };
+        let pass = ctx.cumulative_pass_nr();
+        if self.pr_pane.confirm_rendered_pass == Some(pass) {
+            return;
+        }
+        self.pr_pane.confirm_rendered_pass = Some(pass);
+
+        let args = build_gh_auto_merge_args(pending.number, &pending.repo, true);
+        let cmd_preview = format!("gh {}", args.join(" "));
+        let branch_line = if !pending.head_branch.is_empty() && !pending.base_branch.is_empty() {
+            format!(
+                "PR #{} ({}) · {} → {}\n",
+                pending.number, pending.repo, pending.head_branch, pending.base_branch
+            )
+        } else {
+            format!("PR #{} ({})\n", pending.number, pending.repo)
+        };
+        let note_text = format!(
+            "{branch_line}Runs `{cmd_preview}`. GitHub will squash-merge automatically once all required status checks and branch protection reviews pass."
+        );
+
+        let choice = confirmations::Dialog::new(
+            "pr-auto-merge-confirm",
+            "Enable GitHub auto-merge?",
+            "Configure GitHub to squash and merge this pull request automatically once checks and approvals succeed.",
+            "Cancel",
+            "Enable auto-merge",
+        )
+        .destructive(false)
+        .width(410.0)
+        .show(ctx, |ui| {
+            confirmations::note(ui, &note_text);
+        });
+
+        match choice {
+            Some(confirmations::Choice::Confirm) => {
+                self.pr_pane.confirm_auto_merge = None;
+                self.execute_pr_auto_merge(&pending.agent_id, true);
+            }
+            Some(confirmations::Choice::Cancel) => {
+                self.pr_pane.confirm_auto_merge = None;
+            }
+            None => {}
         }
     }
 
@@ -967,6 +1263,51 @@ impl Pui {
     }
 
     pub(in crate::app) fn poll_pr_pane(&mut self) {
+        // 0. Drain completed auto-merge toggle updates.
+        let merge_agents: Vec<String> = self.pr_pane.in_flight_merge.keys().cloned().collect();
+        let mut merge_done = Vec::new();
+        for agent_id in merge_agents {
+            let outcome =
+                self.pr_pane
+                    .in_flight_merge
+                    .get(&agent_id)
+                    .and_then(|rx| match rx.try_recv() {
+                        Ok(res) => Some(res),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            Some(Err("GitHub auto-merge worker ended unexpectedly.".into()))
+                        }
+                        Err(mpsc::TryRecvError::Empty) => None,
+                    });
+            if let Some(outcome) = outcome {
+                self.pr_pane.in_flight_merge.remove(&agent_id);
+                merge_done.push((agent_id, outcome));
+            }
+        }
+        for (agent_id, outcome) in merge_done {
+            let mut refresh_target = None;
+            if let Some(binding) = self.pr_pane.bindings.get_mut(&agent_id) {
+                binding.auto_merge_updating = false;
+                match outcome {
+                    Ok(enabled) => {
+                        if let Some(detail) = binding.detail.as_mut() {
+                            detail.auto_merge_enabled = enabled;
+                            detail.auto_merge_method = enabled.then(|| "SQUASH".to_owned());
+                            detail.error = None;
+                        }
+                        refresh_target = Some((binding.url.clone(), binding.cwd.clone()));
+                    }
+                    Err(err) => {
+                        if let Some(detail) = binding.detail.as_mut() {
+                            detail.error = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some((url, cwd)) = refresh_target {
+                self.start_pr_fetch_for_agent(&agent_id, Some(url), cwd, false);
+            }
+        }
+
         // 1. Drain completed background fetches.
         let ready_agents: Vec<String> = self.pr_pane.in_flight.keys().cloned().collect();
         let mut completed: Vec<(String, InFlightFetch, FetchOutcome)> = Vec::new();
@@ -992,6 +1333,7 @@ impl Pui {
         for (agent_id, flight, outcome) in completed {
             match outcome {
                 FetchOutcome::Detail(detail) => {
+                    let detail = *detail;
                     if !self.pr_pane.bindings.contains_key(&agent_id) {
                         self.pr_pane.bindings.insert(
                             agent_id.clone(),
@@ -1001,6 +1343,10 @@ impl Pui {
                                 number: detail.number,
                                 cwd: flight.cwd.clone(),
                                 auto_fix: false,
+                                auto_archive_on_close: false,
+                                auto_archived_at: None,
+                                auto_archive_note: None,
+                                auto_merge_updating: false,
                                 detail: None,
                                 loading: false,
                                 last_poll: None,
@@ -1047,6 +1393,7 @@ impl Pui {
                     Ok(outcome) => {
                         let response_val = match outcome {
                             FetchOutcome::Detail(detail) => {
+                                let detail = *detail;
                                 let auto_fix = if rpc.adhoc_url.is_none() {
                                     if !self.pr_pane.bindings.contains_key(&rpc.source) {
                                         let cwd = self
@@ -1063,6 +1410,10 @@ impl Pui {
                                                 number: detail.number,
                                                 cwd,
                                                 auto_fix: false,
+                                                auto_archive_on_close: false,
+                                                auto_archived_at: None,
+                                                auto_archive_note: None,
+                                                auto_merge_updating: false,
                                                 detail: None,
                                                 loading: false,
                                                 last_poll: None,
@@ -1086,7 +1437,7 @@ impl Pui {
                                 json!({
                                     "bound": self.pr_pane.bindings.contains_key(&rpc.source),
                                     "auto_fix": auto_fix,
-                                    "github_auto_merge": false,
+                                    "github_auto_merge": detail.auto_merge_enabled,
                                     "pr": detail.to_json(),
                                 })
                             }
@@ -1118,10 +1469,13 @@ impl Pui {
         let mut to_poll: Vec<(String, String, PathBuf)> = Vec::new();
         let mut next_delay: Option<Duration> = None;
         for (agent_id, binding) in &self.pr_pane.bindings {
-            if !binding.auto_fix {
+            if !binding.auto_fix && !binding.auto_archive_on_close {
                 continue;
             }
-            if self.agents.nodes.get(agent_id).is_some_and(|n| n.stopped) {
+            if binding.auto_fix
+                && self.agents.nodes.get(agent_id).is_some_and(|n| n.stopped)
+                && !binding.auto_archive_on_close
+            {
                 continue;
             }
             if binding
@@ -1264,7 +1618,8 @@ impl Pui {
                             "repo": binding.repo,
                             "number": binding.number,
                             "auto_fix": binding.auto_fix,
-                            "github_auto_merge": false,
+                            "auto_archive_on_close": binding.auto_archive_on_close,
+                            "github_auto_merge": binding.detail.as_ref().is_some_and(|d| d.auto_merge_enabled),
                             "loading": binding.loading,
                             "pr": binding.detail.as_ref().map(PrDetail::to_json),
                         }));
@@ -1287,7 +1642,8 @@ impl Pui {
                         "repo": binding.repo,
                         "number": binding.number,
                         "auto_fix": binding.auto_fix,
-                        "github_auto_merge": false,
+                        "auto_archive_on_close": binding.auto_archive_on_close,
+                        "github_auto_merge": binding.detail.as_ref().is_some_and(|d| d.auto_merge_enabled),
                         "loading": binding.loading,
                         "last_event_summary": binding.last_event_summary,
                         "pr": binding.detail.as_ref().map(PrDetail::to_json),
@@ -1415,6 +1771,7 @@ impl Pui {
             }
         }
         self.apply_pr_pane_action(ctx, action);
+        self.pr_pane_confirmation(ctx);
         expanded
     }
 
@@ -1461,6 +1818,15 @@ impl Pui {
                 let active = self.agents.active.clone();
                 self.pr_pane.bindings.remove(&active);
                 self.pr_pane.in_flight.remove(&active);
+                self.pr_pane.in_flight_merge.remove(&active);
+                if self
+                    .pr_pane
+                    .confirm_auto_merge
+                    .as_ref()
+                    .is_some_and(|c| c.agent_id == active)
+                {
+                    self.pr_pane.confirm_auto_merge = None;
+                }
                 self.pr_pane.input_error = None;
             }
             PaneAction::ToggleAutoFix(enabled) => {
@@ -1480,6 +1846,57 @@ impl Pui {
                             self.start_pr_fetch_for_agent(&active, Some(url), cwd, false);
                         }
                     }
+                }
+            }
+            PaneAction::RequestAutoMerge(enable) => {
+                let active = self.agents.active.clone();
+                if let Some(binding) = self.pr_pane.bindings.get(&active) {
+                    let terminal = binding
+                        .detail
+                        .as_ref()
+                        .is_some_and(|d| d.state.is_terminal());
+                    if !terminal {
+                        if enable {
+                            self.pr_pane.confirm_auto_merge = Some(AutoMergeConfirmation {
+                                agent_id: active,
+                                repo: binding.repo.clone(),
+                                number: binding.number,
+                                head_branch: binding
+                                    .detail
+                                    .as_ref()
+                                    .map(|d| d.head_branch.clone())
+                                    .unwrap_or_default(),
+                                base_branch: binding
+                                    .detail
+                                    .as_ref()
+                                    .map(|d| d.base_branch.clone())
+                                    .unwrap_or_default(),
+                            });
+                        } else {
+                            self.execute_pr_auto_merge(&active, false);
+                        }
+                    }
+                }
+            }
+            PaneAction::ToggleAutoArchive(enabled) => {
+                let active = self.agents.active.clone();
+                let mut immediate_archive = None;
+                if let Some(binding) = self.pr_pane.bindings.get_mut(&active) {
+                    binding.auto_archive_on_close = enabled;
+                    if enabled
+                        && binding.auto_archived_at.is_none()
+                        && let Some(d) = binding.detail.as_ref()
+                        && d.state.is_terminal()
+                    {
+                        immediate_archive = Some((d.number, d.state));
+                    } else if enabled && !self.demo && !cfg!(test) {
+                        let url = binding.url.clone();
+                        let cwd = binding.cwd.clone();
+                        self.start_pr_fetch_for_agent(&active, Some(url), cwd, false);
+                    }
+                }
+                if let Some((num, state)) = immediate_archive {
+                    self.auto_archive_chat_for_pr(&active, num, state);
                 }
             }
             PaneAction::OpenExternal(url) => {
@@ -1741,6 +2158,112 @@ impl Pui {
                                 );
                                 if auto_fix != bound.auto_fix {
                                     action = PaneAction::ToggleAutoFix(auto_fix);
+                                }
+
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+
+                                // Auto-merge status & confirmation-gated toggle row
+                                let auto_merge_on =
+                                    detail.is_some_and(|d| d.auto_merge_enabled);
+                                let mut auto_merge_toggle = auto_merge_on;
+                                let merge_can_interact =
+                                    !is_terminal && !bound.auto_merge_updating;
+                                let merge_row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(merge_row_w, 34.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(merge_row_w);
+                                        ui.add_enabled_ui(merge_can_interact, |ui| {
+                                            settings::toggle_switch(
+                                                ui,
+                                                &mut auto_merge_toggle,
+                                                "Auto-merge",
+                                            );
+                                        });
+                                        ui.add_space(8.0);
+                                        let left_w = ui.available_width().max(40.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(left_w, 34.0),
+                                            Layout::top_down(Align::LEFT),
+                                            |ui| {
+                                                ui.set_max_width(left_w);
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    ui.label(
+                                                        RichText::new("Auto-merge")
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(colors.text),
+                                                    );
+                                                    if bound.auto_merge_updating {
+                                                        pill_badge(
+                                                            ui,
+                                                            "Updating…",
+                                                            colors.accent,
+                                                            colors.accent_bg,
+                                                        );
+                                                    } else if auto_merge_on {
+                                                        let method = detail
+                                                            .and_then(|d| {
+                                                                d.auto_merge_method.as_deref()
+                                                            })
+                                                            .map(humanize_enum)
+                                                            .unwrap_or_else(|| "Squash".into());
+                                                        pill_badge(
+                                                            ui,
+                                                            &format!("Enabled · {method}"),
+                                                            colors.green,
+                                                            colors.green.gamma_multiply(0.14),
+                                                        );
+                                                    }
+                                                });
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(if is_terminal {
+                                                            "Pull request is already closed or merged."
+                                                        } else {
+                                                            "Squash and merge automatically when checks and approvals pass"
+                                                        })
+                                                        .size(10.5)
+                                                        .color(colors.muted),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                                if auto_merge_toggle != auto_merge_on {
+                                    action = PaneAction::RequestAutoMerge(auto_merge_toggle);
+                                }
+
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+
+                                // Auto-archive chat when PR merges/closes checkbox
+                                let mut auto_archive = bound.auto_archive_on_close;
+                                if prompt_ui::compact_toggle_row(
+                                    ui,
+                                    &mut auto_archive,
+                                    "Auto-archive chat when PR merges/closes",
+                                )
+                                .changed()
+                                {
+                                    action = PaneAction::ToggleAutoArchive(auto_archive);
+                                }
+                                if let Some(note) = &bound.auto_archive_note {
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(note).size(10.5).color(colors.muted),
+                                        )
+                                        .wrap(),
+                                    );
                                 }
                             });
 
@@ -2110,6 +2633,8 @@ impl Pui {
             base_branch: "main".into(),
             mergeable: "MERGEABLE".into(),
             merge_state_status: "UNSTABLE".into(),
+            auto_merge_enabled: false,
+            auto_merge_method: None,
             review_decision: "CHANGES_REQUESTED".into(),
             checks: vec![
                 PrCheck {
@@ -2176,6 +2701,10 @@ impl Pui {
                 number: detail.number,
                 cwd: self.prefs.cwd.clone(),
                 auto_fix: true,
+                auto_archive_on_close: false,
+                auto_archived_at: None,
+                auto_archive_note: None,
+                auto_merge_updating: false,
                 detail: Some(detail),
                 loading: false,
                 last_poll: Some(Instant::now()),
@@ -2786,6 +3315,231 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn auto_merge_requires_explicit_confirmation_and_autofix_never_enables_it_silently() {
+        for mode in [theme::Theme::Dark, theme::Theme::Light] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            mode.apply(&ctx);
+            let mut app = test_app(&ctx);
+            let agent = app.agents.active.clone();
+
+            app.pr_control(
+                &agent,
+                &json!({"action": "pr_bind", "url": "https://github.com/acme/pui/pull/42"}),
+            )
+            .unwrap();
+            let mut detail = parse_pr_detail_json(&sample_pr_json(), None);
+            detail.mergeable = "MERGEABLE".into();
+            detail.merge_state_status = "CLEAN".into();
+            app.apply_pr_detail_update(&agent, detail);
+
+            // Auto-fix never silently enables auto-merge.
+            app.pr_control(&agent, &json!({"action": "pr_autofix", "enabled": true}))
+                .unwrap();
+            assert!(
+                !app.pr_pane.bindings[&agent]
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .auto_merge_enabled
+            );
+
+            // Requesting auto-merge opens confirmation dialog without enabling it yet.
+            app.apply_pr_pane_action(&ctx, PaneAction::RequestAutoMerge(true));
+            assert!(app.pr_pane.confirming());
+            assert!(
+                !app.pr_pane.bindings[&agent]
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .auto_merge_enabled
+            );
+
+            // Escape cancels the confirmation without enabling auto-merge.
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.pr_pane_panel(ctx);
+                },
+            );
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 720.0),
+                    )),
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.pr_pane_panel(ctx);
+                },
+            );
+            assert!(!app.pr_pane.confirming());
+            assert!(
+                !app.pr_pane.bindings[&agent]
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .auto_merge_enabled
+            );
+
+            // Request again and click "Enable auto-merge" button in the Quiet Mac confirmation dialog.
+            app.apply_pr_pane_action(&ctx, PaneAction::RequestAutoMerge(true));
+            assert!(app.pr_pane.confirming());
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.pr_pane_panel(ctx);
+                },
+            );
+            fn find_text(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == needle => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| find_text(s, needle)),
+                    _ => None,
+                }
+            }
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| find_text(&s.shape, "Enable auto-merge"))
+                .expect("Enable auto-merge button rendered");
+            for pressed in [true, false] {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(900.0, 720.0),
+                        )),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.pr_pane_panel(ctx);
+                    },
+                );
+            }
+            assert!(!app.pr_pane.confirming());
+            assert!(
+                app.pr_pane.bindings[&agent]
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .auto_merge_enabled
+            );
+
+            // Disabling auto-merge turns it off cleanly.
+            app.apply_pr_pane_action(&ctx, PaneAction::RequestAutoMerge(false));
+            assert!(
+                !app.pr_pane.bindings[&agent]
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .auto_merge_enabled
+            );
+        }
+
+        // Verify exact gh CLI arguments for enable and disable.
+        assert_eq!(
+            build_gh_auto_merge_args(42, "acme/pui", true),
+            vec![
+                "pr", "merge", "42", "--auto", "--squash", "--repo", "acme/pui"
+            ]
+        );
+        assert_eq!(
+            build_gh_auto_merge_args(42, "acme/pui", false),
+            vec!["pr", "merge", "42", "--disable-auto", "--repo", "acme/pui"]
+        );
+
+        // Verify JSON parsing of autoMergeRequest.
+        let mut raw = sample_pr_json();
+        raw["autoMergeRequest"] =
+            json!({"mergeMethod": "SQUASH", "enabledAt": "2026-04-12T12:00:00Z"});
+        let parsed = parse_pr_detail_json(&raw, None);
+        assert!(parsed.auto_merge_enabled);
+        assert_eq!(parsed.auto_merge_method.as_deref(), Some("SQUASH"));
+    }
+
+    #[test]
+    fn auto_archive_on_close_marks_bound_chat_archived_when_pr_merges_or_closes() {
+        for terminal_state in [PrState::Merged, PrState::Closed] {
+            let ctx = egui::Context::default();
+            let mut app = test_app(&ctx);
+            let session_path = PathBuf::from(format!(
+                "/fixture/pr-archive-{}.jsonl",
+                terminal_state.label()
+            ));
+            app.state.session_file = Some(session_path.display().to_string());
+            let agent = app.agents.active.clone();
+            app.agents.nodes.get_mut(&agent).unwrap().path = Some(session_path.clone());
+
+            app.pr_control(
+                &agent,
+                &json!({"action": "pr_bind", "url": "https://github.com/acme/pui/pull/99"}),
+            )
+            .unwrap();
+            let open_detail = parse_pr_detail_json(&sample_pr_json(), None);
+            app.apply_pr_detail_update(&agent, open_detail.clone());
+
+            // Enable auto_archive_on_close while PR is still open -> not archived yet.
+            app.apply_pr_pane_action(&ctx, PaneAction::ToggleAutoArchive(true));
+            assert!(app.pr_pane.bindings[&agent].auto_archive_on_close);
+            assert!(
+                !app.chat_prefs(&session_path)
+                    .is_some_and(|prefs| prefs.archived)
+            );
+
+            // Polling observes Merged or Closed -> chat is automatically archived with quiet note.
+            let mut closed_detail = open_detail;
+            closed_detail.number = 99;
+            closed_detail.state = terminal_state;
+            app.apply_pr_detail_update(&agent, closed_detail);
+
+            assert!(
+                app.chat_prefs(&session_path)
+                    .is_some_and(|prefs| prefs.archived),
+                "bound chat must be archived when PR transitions to {terminal_state:?}"
+            );
+            assert!(
+                app.state
+                    .notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Chat archived automatically") && n.contains("#99"))
+            );
+            assert!(app.pr_pane.bindings[&agent].auto_archived_at.is_some());
         }
     }
 }

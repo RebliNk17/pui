@@ -595,7 +595,7 @@ fn has_heredoc(line: &str) -> bool {
 
 /// Single-line shell commands from assistant replies get a one-click Run action.
 pub fn is_runnable_shell_block(lang: &str, code: &str) -> Option<String> {
-    let token = lang.trim().split_whitespace().next().unwrap_or("");
+    let token = lang.split_whitespace().next().unwrap_or("");
     if !matches!(
         token.to_ascii_lowercase().as_str(),
         "bash" | "sh" | "zsh" | "shell"

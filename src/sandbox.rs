@@ -108,11 +108,22 @@ const SENSITIVE_HOME_FILES: &[&str] = &[".netrc", ".git-credentials"];
 
 /// Generate a macOS Seatbelt (`.sb`) profile for `workspace` under `mode` with explicit
 /// `tmpdir` and `home` directories (used by both production and hermetic tests).
+#[allow(dead_code)]
 pub fn build_profile(
     workspace: &Path,
     mode: Mode,
     tmpdir: Option<&Path>,
     home: Option<&Path>,
+) -> Option<String> {
+    build_profile_with_ssh_key(workspace, mode, tmpdir, home, None)
+}
+
+pub fn build_profile_with_ssh_key(
+    workspace: &Path,
+    mode: Mode,
+    tmpdir: Option<&Path>,
+    home: Option<&Path>,
+    allowed_ssh_key: Option<&Path>,
 ) -> Option<String> {
     if !mode.is_active() {
         return None;
@@ -151,6 +162,24 @@ pub fn build_profile(
             out.push_str(&format!("  (literal \"{}\")\n", sb_path(&target)));
         }
         out.push_str(")\n");
+
+        if let Some(ssh_key) = allowed_ssh_key {
+            let canon_ssh_dir = canonicalize_path(&canon_home.join(".ssh"));
+            let canon_key = canonicalize_path(ssh_key);
+            if canon_key.starts_with(&canon_ssh_dir) && canon_key != canon_ssh_dir {
+                let mut pub_key = canon_key.as_os_str().to_os_string();
+                pub_key.push(".pub");
+                let pub_path = PathBuf::from(pub_key);
+                let known_hosts = canonicalize_path(&canon_ssh_dir.join("known_hosts"));
+                let ssh_config = canonicalize_path(&canon_ssh_dir.join("config"));
+                out.push_str("(allow file-read*\n");
+                out.push_str(&format!("  (literal \"{}\")\n", sb_path(&canon_key)));
+                out.push_str(&format!("  (literal \"{}\")\n", sb_path(&pub_path)));
+                out.push_str(&format!("  (literal \"{}\")\n", sb_path(&known_hosts)));
+                out.push_str(&format!("  (literal \"{}\")\n", sb_path(&ssh_config)));
+                out.push_str(")\n");
+            }
+        }
     }
 
     if mode == Mode::Strict {
@@ -170,7 +199,14 @@ pub fn build_profile(
 pub fn profile(workspace: &Path, mode: Mode) -> Option<String> {
     let tmp = std::env::temp_dir();
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    build_profile(workspace, mode, Some(&tmp), home.as_deref())
+    let ssh_key = crate::git_env::account_for_path(workspace).and_then(|a| a.ssh_key_path);
+    build_profile_with_ssh_key(
+        workspace,
+        mode,
+        Some(&tmp),
+        home.as_deref(),
+        ssh_key.as_deref(),
+    )
 }
 
 /// Construct a shell `Command` running `command`, wrapped in macOS `sandbox-exec -p`

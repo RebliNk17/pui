@@ -171,10 +171,12 @@ fn hash_visual(html: &str, height: Option<u32>) -> u64 {
 }
 
 fn quantize_width(width: f32) -> u32 {
-    // Quantize to 16pt increments so tiny window resizes don't thrash captures.
+    // Quantize to 64pt buckets so minor chat/panel width adjustments don't thrash captures.
     let clamped = width.clamp(220.0, 960.0);
-    ((clamped / 16.0).round() as u32 * 16).max(220)
+    ((clamped / 64.0).round() as u32 * 64).clamp(220, 960)
 }
+
+const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(350);
 
 enum VisualEntry {
     Pending,
@@ -362,6 +364,7 @@ pub fn paint_workflow_cell_grid(
 
 pub struct InlineVisualHost {
     cache: HashMap<VisualKey, CachedVisual>,
+    resize_debounce: HashMap<(u64, bool), (u32, std::time::Instant)>,
     page_textures: HashMap<String, (u64, TextureHandle)>,
     pub page_snapshots: PageSnapshots,
     pub workflow_cards: HashMap<String, WorkflowCardSnapshot>,
@@ -381,6 +384,7 @@ impl Default for InlineVisualHost {
         let (svg_tx, svg_rx) = mpsc::channel();
         Self {
             cache: HashMap::new(),
+            resize_debounce: HashMap::new(),
             page_textures: HashMap::new(),
             page_snapshots: PageSnapshots::default(),
             workflow_cards: HashMap::new(),
@@ -507,7 +511,22 @@ impl InlineVisualHost {
                     image,
                     TextureOptions::LINEAR,
                 )),
-                Err(error) => VisualEntry::Failed(error),
+                Err(error) => {
+                    // Never clobber a visual that already has a valid rendered texture
+                    // at another width: simply drop the failed resize entry so the
+                    // existing rendered texture continues displaying cleanly.
+                    let has_ready_fallback = self.cache.iter().any(|(k, v)| {
+                        k.content_hash == key.content_hash
+                            && k.dark == key.dark
+                            && matches!(v.entry, VisualEntry::Ready(_))
+                    });
+                    if has_ready_fallback {
+                        self.cache.remove(&key);
+                        changed = true;
+                        continue;
+                    }
+                    VisualEntry::Failed(error)
+                }
             };
             self.cache.insert(
                 key,
@@ -560,6 +579,83 @@ impl InlineVisualHost {
         self.page_textures
             .insert(target.to_owned(), (revision, tex.clone()));
         Some(tex)
+    }
+
+    /// Find the closest already-rendered texture for the same visual + theme so
+    /// chat width changes scale smoothly without flashing "Rendering visual…".
+    fn best_ready_texture(
+        &mut self,
+        content_hash: u64,
+        target_width: u32,
+        dark: bool,
+    ) -> Option<(egui::TextureId, Vec2)> {
+        let best_key = self
+            .cache
+            .iter()
+            .filter(|(k, v)| {
+                k.content_hash == content_hash
+                    && k.dark == dark
+                    && matches!(v.entry, VisualEntry::Ready(_))
+            })
+            .min_by_key(|(k, _)| k.width.abs_diff(target_width))
+            .map(|(k, _)| k.clone())?;
+        let entry = self.cache.get_mut(&best_key)?;
+        entry.used = self.tick;
+        match &entry.entry {
+            VisualEntry::Ready(tex) => Some((tex.id(), tex.size_vec2())),
+            _ => None,
+        }
+    }
+
+    fn should_request_width(
+        &mut self,
+        ctx: &egui::Context,
+        content_hash: u64,
+        width: u32,
+        dark: bool,
+        has_fallback: bool,
+    ) -> bool {
+        if !has_fallback {
+            self.resize_debounce.remove(&(content_hash, dark));
+            return true;
+        }
+        let key = VisualKey {
+            content_hash,
+            width,
+            dark,
+        };
+        if self.cache.contains_key(&key) {
+            self.resize_debounce.remove(&(content_hash, dark));
+            return true;
+        }
+        // While dragging a panel splitter (primary button held), scale the existing
+        // texture continuously and wait until dragging stops before re-capturing.
+        if ctx.input(|i| i.pointer.primary_down()) {
+            self.resize_debounce
+                .insert((content_hash, dark), (width, std::time::Instant::now()));
+            ctx.request_repaint_after(RESIZE_SETTLE);
+            return false;
+        }
+        let now = std::time::Instant::now();
+        match self.resize_debounce.get_mut(&(content_hash, dark)) {
+            Some((prev_w, since)) if *prev_w == width => {
+                if now.duration_since(*since) >= RESIZE_SETTLE {
+                    self.resize_debounce.remove(&(content_hash, dark));
+                    true
+                } else {
+                    ctx.request_repaint_after(
+                        RESIZE_SETTLE.saturating_sub(now.duration_since(*since)),
+                    );
+                    false
+                }
+            }
+            _ => {
+                self.resize_debounce
+                    .insert((content_hash, dark), (width, now));
+                ctx.request_repaint_after(RESIZE_SETTLE);
+                false
+            }
+        }
     }
 
     fn request(
@@ -718,10 +814,11 @@ impl InlineVisualHost {
             && ui.ui_contains_pointer()
             && !egui::Popup::is_any_open(&ctx);
         let (width, height) = (rect.width().round() as i32, rect.height().round() as i32);
-        let current = self
-            .live
-            .as_ref()
-            .is_some_and(|live| live.tool_id == tool_id && live.visual.key == osr_key);
+        let current = self.live.as_ref().is_some_and(|live| {
+            live.tool_id == tool_id
+                && live.visual.key.content_hash == osr_key.content_hash
+                && live.visual.key.dark == dark
+        });
         if inside && !current {
             self.live = None;
             let html = prepare_visual_html(&visual.html, dark);
@@ -1047,13 +1144,35 @@ impl InlineVisualHost {
                             });
                     } else {
                         let inner_width = ui.available_width().max(160.0);
-                        let key = self.request(ui, visual, quantize_width(inner_width), dark);
-                        let entry = self.cache.get(&key).map(|c| match &c.entry {
+                        let q_width = quantize_width(inner_width);
+                        let content_hash = hash_visual(&visual.html, visual.height);
+                        let fallback_ready = self.best_ready_texture(content_hash, q_width, dark);
+                        let key = if self.should_request_width(
+                            ui.ctx(),
+                            content_hash,
+                            q_width,
+                            dark,
+                            fallback_ready.is_some(),
+                        ) {
+                            self.request(ui, visual, q_width, dark)
+                        } else {
+                            VisualKey {
+                                content_hash,
+                                width: q_width,
+                                dark,
+                            }
+                        };
+                        let exact_entry = self.cache.get(&key).map(|c| match &c.entry {
                             VisualEntry::Ready(tex) => (Some((tex.id(), tex.size_vec2())), None),
                             VisualEntry::Failed(err) => (None, Some(err.clone())),
                             VisualEntry::Pending => (None, None),
                         });
-                        match entry {
+                        let resolved = match exact_entry {
+                            Some((Some(tex), _)) => Some((Some(tex), None)),
+                            _ if fallback_ready.is_some() => Some((fallback_ready, None)),
+                            other => other,
+                        };
+                        match resolved {
                             Some((Some((tex_id, tex_size)), _)) => {
                                 let ppp = ui.ctx().pixels_per_point().max(1.0);
                                 let logical = tex_size / ppp;
@@ -1078,6 +1197,9 @@ impl InlineVisualHost {
                                     ui.label(RichText::new(error).size(11.5).color(colors.muted));
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
+                                        if ui.button("Retry").clicked() {
+                                            self.cache.remove(&key);
+                                        }
                                         if ui.button("Open in Browser").clicked() {
                                             expand = true;
                                         }
@@ -1177,6 +1299,43 @@ mod tests {
             snapshots.snapshot("http://127.0.0.1:8765/").unwrap().0,
             rev,
             "cache replacement cannot reuse a texture revision after disposal"
+        );
+    }
+
+    #[test]
+    fn width_resize_keeps_existing_rendered_texture_and_debounces_recapture() {
+        let ctx = egui::Context::default();
+        let mut host = InlineVisualHost::default();
+        let html = "<div>Dashboard</div>";
+        let content_hash = hash_visual(html, Some(300));
+        let tex = ctx.load_texture(
+            "test-visual-832",
+            ColorImage::filled([832, 300], egui::Color32::from_rgb(30, 40, 50)),
+            TextureOptions::LINEAR,
+        );
+        host.cache.insert(
+            VisualKey {
+                content_hash,
+                width: 832,
+                dark: true,
+            },
+            CachedVisual {
+                entry: VisualEntry::Ready(tex.clone()),
+                used: 1,
+            },
+        );
+
+        // Narrowing chat pane to 576pt still finds the 832pt texture immediately
+        // and defers spawning a new capture during resize.
+        assert!(host.best_ready_texture(content_hash, 576, true).is_some());
+        assert!(!host.should_request_width(&ctx, content_hash, 576, true, true));
+        assert!(
+            !host.cache.contains_key(&VisualKey {
+                content_hash,
+                width: 576,
+                dark: true,
+            }),
+            "must not immediately insert a Pending width entry while resizing"
         );
     }
 }

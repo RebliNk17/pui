@@ -376,11 +376,13 @@ fn sibling_messaging_succeeds_in_same_family_blocks_readonly_task_and_rejects_ot
 }
 
 #[test]
-fn batched_side_sessions_event_holds_while_sibling_works_and_delivers_once_when_all_settle() {
+fn side_sessions_event_notifies_idle_parent_immediately_as_each_subagent_finishes() {
     let ctx = egui::Context::default();
     let mut app = make_app(&ctx);
     let (parent_client, _, parent_commands) = rpc::Client::stub_with_commands();
     app.client = Some(parent_client);
+    app.connected = true;
+    app.state.pending = false;
     let parent = app.agents.active.clone();
 
     let child_a = app
@@ -406,7 +408,8 @@ fn batched_side_sessions_event_holds_while_sibling_works_and_delivers_once_when_
     app.agents.nodes.get_mut(&child_a).unwrap().status = "Working…".into();
     app.agents.nodes.get_mut(&child_b).unwrap().status = "Working…".into();
 
-    // Child A finishes while Child B is still Working… -> report is HELD, parent NOT interrupted!
+    // Child A finishes while Child B is still Working… and parent is idle ->
+    // parent is notified IMMEDIATELY for Child A (listing Beta as still Working…).
     app.view_agent(&child_a);
     app.connected = true;
     app.state.pending = false;
@@ -419,19 +422,37 @@ fn batched_side_sessions_event_holds_while_sibling_works_and_delivers_once_when_
     app.agents.nodes.get_mut(&child_a).unwrap().status = "Idle".into();
     app.report_agent_result();
 
+    let first_wake = parent_commands
+        .recv_timeout(Duration::from_secs(2))
+        .expect("idle parent must be notified immediately when Alpha finishes");
+    let first_body = first_wake["message"].as_str().unwrap();
     assert!(
-        parent_commands.try_recv().is_err(),
-        "parent must not be interrupted while sibling Beta is still working"
+        first_body.contains("Side sessions update · Alpha audit settled"),
+        "{first_body}"
     );
-    assert_eq!(app.agents.pending_side_reports[&parent].len(), 1);
+    assert!(first_body.contains("<side-sessions-event>"), "{first_body}");
     assert!(
-        app.agents.nodes[&child_a]
-            .report_summary
-            .as_deref()
-            .is_some_and(|s| s.contains("Alpha findings verified."))
+        first_body.contains(&format!("[Alpha audit](#agent/{child_a})")),
+        "{first_body}"
     );
+    assert!(
+        first_body.contains("Alpha findings verified."),
+        "{first_body}"
+    );
+    assert!(
+        first_body.contains(&format!("Beta audit ({child_b}) [Working…]")),
+        "{first_body}"
+    );
+    assert!(app.agents.pending_side_reports.is_empty());
 
-    // Child B now settles -> ONE consolidated `<side-sessions-event>` delivered for BOTH!
+    // Ack Alpha's delivery and let parent settle back to idle.
+    let key_a = app.agents.mail.keys().next().unwrap().clone();
+    app.agent_mail_response(&json!({"id": key_a, "success": true}));
+    assert!(app.agents.nodes[&child_a].reported);
+    app.view_agent(&parent);
+    app.state.pending = false;
+
+    // Child B now settles -> parent receives Beta's `<side-sessions-event>` immediately too!
     app.view_agent(&child_b);
     app.connected = true;
     app.state.pending = false;
@@ -444,36 +465,26 @@ fn batched_side_sessions_event_holds_while_sibling_works_and_delivers_once_when_
     app.agents.nodes.get_mut(&child_b).unwrap().status = "Idle".into();
     app.report_agent_result();
 
-    let consolidated = parent_commands
+    let second_wake = parent_commands
         .recv_timeout(Duration::from_secs(2))
-        .expect("consolidated side-sessions-event must deliver once all siblings settle");
+        .expect("idle parent must be notified immediately when Beta finishes");
+    let second_body = second_wake["message"].as_str().unwrap();
     assert!(
-        parent_commands.try_recv().is_err(),
-        "must deliver exactly ONE consolidated wake"
-    );
-    let body = consolidated["message"].as_str().unwrap();
-    assert!(
-        body.contains("Side sessions update · 2 side sessions settled"),
-        "{body}"
-    );
-    assert!(body.contains("<side-sessions-event>"), "{body}");
-    assert!(
-        body.contains(&format!("[Alpha audit](#agent/{child_a})")),
-        "{body}"
+        second_body.contains("Side sessions update · Beta audit settled"),
+        "{second_body}"
     );
     assert!(
-        body.contains(&format!("[Beta audit](#agent/{child_b})")),
-        "{body}"
+        second_body.contains(&format!("[Beta audit](#agent/{child_b})")),
+        "{second_body}"
     );
-    assert!(body.contains("Alpha findings verified."), "{body}");
-    assert!(body.contains("Beta findings verified."), "{body}");
-    assert!(body.contains("Linked sessions now:"), "{body}");
+    assert!(
+        second_body.contains("Beta findings verified."),
+        "{second_body}"
+    );
     assert!(app.agents.pending_side_reports.is_empty());
 
-    // Ack marks BOTH children reported.
-    let key = app.agents.mail.keys().next().unwrap().clone();
-    app.agent_mail_response(&json!({"id": key, "success": true}));
-    assert!(app.agents.nodes[&child_a].reported);
+    let key_b = app.agents.mail.keys().next().unwrap().clone();
+    app.agent_mail_response(&json!({"id": key_b, "success": true}));
     assert!(app.agents.nodes[&child_b].reported);
     app.shutdown_agents();
 }
@@ -484,6 +495,8 @@ fn explicit_pui_wait_agents_clears_held_side_reports_without_duplicating_event()
     let mut app = make_app(&ctx);
     let (parent_client, _, parent_commands) = rpc::Client::stub_with_commands();
     app.client = Some(parent_client);
+    // Parent is mid-turn while Child A settles early, so report is held safely.
+    app.state.pending = true;
     let parent = app.agents.active.clone();
 
     let child_a = tests::spawn(&mut app, &parent);
@@ -491,7 +504,7 @@ fn explicit_pui_wait_agents_clears_held_side_reports_without_duplicating_event()
     app.start_waiting_agents();
     app.agents.nodes.get_mut(&child_b).unwrap().status = "Working…".into();
 
-    // Child A settles early and is held while Child B works.
+    // Child A settles early while parent is mid-turn -> held in pending_side_reports.
     app.view_agent(&child_a);
     app.connected = true;
     app.state.pending = false;

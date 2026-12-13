@@ -573,11 +573,10 @@ fn cmd_add(
     let effective_transport = match transport {
         Some(t) => t,
         None => {
-            if url_flag.is_some() {
-                Transport::Http
-            } else if tail.len() == 1
-                && !after_double_dash
-                && (tail[0].starts_with("http://") || tail[0].starts_with("https://"))
+            if url_flag.is_some()
+                || (tail.len() == 1
+                    && !after_double_dash
+                    && (tail[0].starts_with("http://") || tail[0].starts_with("https://")))
             {
                 Transport::Http
             } else {
@@ -1613,12 +1612,12 @@ fn validate_oauth(name: &str, oauth: &Value) -> Result<(), String> {
             }
         }
     }
-    if let Some(cname) = obj.get("clientName") {
-        if !cname.as_str().is_some_and(|s| !s.trim().is_empty()) {
-            return Err(format!(
-                "Server \"{name}\": oauth.clientName must be a non-empty string."
-            ));
-        }
+    if let Some(cname) = obj.get("clientName")
+        && cname.as_str().is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(format!(
+            "Server \"{name}\": oauth.clientName must be a non-empty string."
+        ));
     }
     let callback_port = if let Some(port) = obj.get("callbackPort") {
         let Some(n) = port.as_u64().filter(|&p| (1..=65535).contains(&p)) else {
@@ -1698,7 +1697,9 @@ fn assert_not_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
-fn read_config_object(file: &Path) -> Result<(Option<Vec<u8>>, Map<String, Value>), String> {
+type RawConfigObject = (Option<Vec<u8>>, Map<String, Value>);
+
+fn read_config_object(file: &Path) -> Result<RawConfigObject, String> {
     if !file.exists() {
         return Ok((None, Map::new()));
     }

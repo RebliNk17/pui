@@ -127,6 +127,8 @@ pub(super) struct Settings {
     pub auto_deny_rules: Vec<String>,
     #[serde(default = "default_auto_fallback_prompt")]
     pub auto_fallback_prompt: bool,
+    #[serde(default)]
+    pub status_line_command: String,
     /// Runtime-only: the models the picker shows (configured providers minus
     /// hidden models). Auto's classifier never selects anything outside it.
     #[serde(skip)]
@@ -179,6 +181,7 @@ impl Default for Settings {
             auto_allow_rules: Vec::new(),
             auto_deny_rules: Vec::new(),
             auto_fallback_prompt: true,
+            status_line_command: String::new(),
             model_scope: None,
         }
     }
@@ -202,6 +205,21 @@ impl Settings {
     pub(super) fn normalize_auto_rules(&mut self) {
         self.auto_allow_rules = normalized_auto_rules(&self.auto_allow_rules);
         self.auto_deny_rules = normalized_auto_rules(&self.auto_deny_rules);
+    }
+
+    pub(super) fn normalized_status_line_command(&self) -> String {
+        self.status_line_command
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(512)
+            .collect()
+    }
+
+    pub(super) fn normalize_status_line_command(&mut self) {
+        self.status_line_command = self.normalized_status_line_command();
     }
 
     pub(super) fn sandbox_mode(&self) -> crate::sandbox::Mode {

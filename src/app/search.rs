@@ -260,6 +260,9 @@ impl Pui {
         if self.search_blocked() {
             return;
         }
+        if self.quick_entry.is_open() {
+            self.quick_entry.close(&self.ctx);
+        }
         self.search_open = true;
         // Claim keyboard ownership before composer/terminal render this frame.
         self.ctx

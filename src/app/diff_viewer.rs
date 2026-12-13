@@ -151,6 +151,7 @@ pub(super) fn contents_with_review(
                 if !empty {
                     ui.add_space(8.0);
                     navigation.show(ui, diff);
+                    navigation.ask_side_chat_button(ui, path, diff, *recorded);
                 }
             });
             if let Some(warning) = files.and_then(|files| files.warning.as_ref()) {

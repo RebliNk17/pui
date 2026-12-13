@@ -734,8 +734,7 @@ mod tests {
                             .find(|(text, _, _)| text == &label_text)
                             .unwrap_or_else(|| {
                                 panic!(
-                                    "missing tool label {:?} (theme={theme:?}, width={width})",
-                                    label_text
+                                    "missing tool label {label_text:?} (theme={theme:?}, width={width})"
                                 )
                             });
 

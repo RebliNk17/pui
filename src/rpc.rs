@@ -360,9 +360,18 @@ fn run(
     if let Some(data) = dirs::data_local_dir() {
         command.env("PUI_CHECKPOINT_DIR", data.join("pui/checkpoints-v1"));
     }
-    if let Some(vars) = crate::runtime::shell_provider_env() {
+    let mut shell_vars: serde_json::Map<String, Value> = crate::runtime::shell_provider_env()
+        .and_then(|raw| serde_json::from_str::<serde_json::Map<String, Value>>(&raw).ok())
+        .unwrap_or_default();
+    for (k, v) in crate::git_env::env_for_path_blocking(cwd) {
+        shell_vars.insert(k, Value::String(v));
+    }
+    if !shell_vars.is_empty() {
         // Withheld from Pi's provider discovery; restored for agent shell commands.
-        command.env("PUI_SHELL_PROVIDER_ENV", vars);
+        command.env(
+            "PUI_SHELL_PROVIDER_ENV",
+            Value::Object(shell_vars).to_string(),
+        );
     } else {
         command.env_remove("PUI_SHELL_PROVIDER_ENV");
     }

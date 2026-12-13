@@ -71,6 +71,7 @@ pub(super) fn command(root: &Path) -> Command {
     ] {
         command.env_remove(variable);
     }
+    crate::git_env::apply_to_command(&mut command, root);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

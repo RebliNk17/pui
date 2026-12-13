@@ -167,49 +167,7 @@ impl Pui {
                 self.draft_images = images;
             }
         } else {
-            ui.label(theme::small(ui, "Project"));
-            let current = self.prefs.cwd.clone();
-            let mut selection = None;
-            let mut browse = false;
-            let projects = self.chat_projects();
-            ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-                (selection, browse) = self.project_picker.show(
-                    ui,
-                    &self.agents.active,
-                    &current,
-                    width,
-                    projects,
-                    self.chat_folder_rx.is_none(),
-                );
-            });
-            ui.add(
-                egui::Label::new(theme::small(ui, current.display().to_string()))
-                    .wrap()
-                    .selectable(true),
-            );
-            ui.add_space(6.0);
-            if ui
-                .add_enabled(
-                    self.chat_folder_rx.is_none(),
-                    egui::Button::new("Open folder…").frame(false),
-                )
-                .clicked()
-            {
-                browse = true;
-            }
-            if self.chat_folder_rx.is_some() {
-                ui.label(theme::small(
-                    ui,
-                    "Choose a folder in the file picker, or cancel to keep this project.",
-                ));
-            }
-            if let Some(project) = selection {
-                self.select_chat_project(project);
-            }
-            if browse {
-                self.choose_chat_folder(self.prefs.cwd.clone());
-            }
+            self.show_new_chat_environment_selector(ui, width);
         }
 
         // Unified Environment selector (Local computer vs Cloud host) right inside New Chat!
@@ -381,11 +339,15 @@ impl Pui {
         // the native picker was open. Cancellation is completely non-mutating.
         if self.new_chat && target.as_deref() == Some(&self.agents.active) {
             if let Some(folder) = result {
-                self.select_chat_project(folder);
+                if let Some(env_id) = self.prefs.active_environment_id.clone() {
+                    self.select_environment_folder(&env_id, folder);
+                } else {
+                    self.select_chat_project(folder);
+                }
             }
         }
     }
-    fn select_chat_project(&mut self, folder: PathBuf) {
+    pub(super) fn select_chat_project(&mut self, folder: PathBuf) {
         if !self.new_chat || !self.state.ready() || !self.deliveries.is_empty() {
             return;
         }
@@ -457,6 +419,7 @@ impl Pui {
         self.inspector_panel = false;
         self.close_model_popovers();
         self.bypass_pending = None;
+        self.undo_rewind = None;
         self.state = State::default();
         self.draft.clear();
         self.context_chips.clear();
@@ -678,7 +641,7 @@ mod tests {
         };
         let text = labels(&mut app);
         assert!(app.loading_chat);
-        assert!(text.iter().any(|(s, _)| s == "Project"));
+        assert!(text.iter().any(|(s, _)| s == "Environment"));
         assert!(app.chat_folder_rx.is_none());
         let selected = sessions::project_name(&app.prefs.cwd);
         click(

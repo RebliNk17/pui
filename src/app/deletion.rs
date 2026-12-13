@@ -705,6 +705,7 @@ impl Pui {
             self.interrupt = None;
             self.deliveries.clear();
             self.history_pending = None;
+            self.undo_rewind = None;
             self.history_view = Default::default();
             self.history_drafts.clear();
             self.completion_run = Default::default();

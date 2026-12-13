@@ -538,3 +538,260 @@ fn response_footer_copy_and_fork_remain_distinct_from_user_inline_actions() {
         "assistant"
     );
 }
+
+#[test]
+fn undo_rewind_restores_session_jsonl_files_and_draft_via_inline_banner() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let root = std::env::temp_dir().join(format!("pui-undo-rewind-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let canonical_root = std::fs::canonicalize(&root).unwrap();
+    let session_path = canonical_root.join("session.jsonl");
+    let pre_jsonl = b"{\"id\":\"user-entry\",\"type\":\"message\",\"role\":\"user\"}\n{\"id\":\"response-entry\",\"type\":\"message\",\"role\":\"assistant\"}\n";
+    std::fs::write(&session_path, pre_jsonl).unwrap();
+
+    let lib_rs = canonical_root.join("src/lib.rs");
+    let gen_rs = canonical_root.join("src/generated.rs");
+    std::fs::write(&lib_rs, b"pub fn version() -> u32 { 2 }\n").unwrap();
+    std::fs::write(&gen_rs, b"// created before rewind\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&lib_rs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    app.prefs.cwd = canonical_root.clone();
+    app.state.session_file = Some(session_path.display().to_string());
+    app.state.history_points[0].code_reason = None;
+    app.state.history_points[0].file_changes = Some(2);
+    app.workspace = Workspace {
+        root: canonical_root.clone(),
+        branch: "main".into(),
+        is_git: true,
+        files: vec![
+            workspace::FileChange {
+                path: "src/lib.rs".into(),
+                status: " M".into(),
+                added: "1".into(),
+                removed: "1".into(),
+            },
+            workspace::FileChange {
+                path: "src/generated.rs".into(),
+                status: "??".into(),
+                added: "1".into(),
+                removed: "0".into(),
+            },
+        ],
+        error: None,
+    };
+    app.draft = "Unsent follow-up before rewind".into();
+
+    app.transcript.message_action = Some((0, MessageAction::Rewind));
+    app.history_action();
+    let mut req = app.history_view.request.clone().unwrap();
+    req.mode = Mode::Both;
+    app.begin_history(req);
+    let pending_id = app.history_pending.as_ref().unwrap().id.clone();
+
+    // Simulate Pi rewinding both the session JSONL and workspace files.
+    let rewound_jsonl =
+        b"{\"id\":\"rewind-leaf\",\"type\":\"custom\",\"customType\":\"pui-rewind\"}\n";
+    std::fs::write(&session_path, rewound_jsonl).unwrap();
+    std::fs::write(&lib_rs, b"pub fn version() -> u32 { 1 }\n").unwrap();
+    std::fs::remove_file(&gen_rs).unwrap();
+    app.state.messages.truncate(0);
+
+    assert!(app.history_event(&result(&pending_id, json!({"success": true, "files": 2}))));
+    // Simulate Pi delivering the post-rewind History reload so the chat is idle.
+    app.loading_chat = false;
+    assert!(app.undo_rewind.is_some());
+    assert_eq!(app.draft, "Original prompt");
+    assert_eq!(app.history_drafts.len(), 1);
+
+    // Render composer and click "Undo rewind" in the inline banner.
+    let render = |app: &mut Pui, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.composer(ui, ctx));
+            },
+        )
+    };
+    let output = render(&mut app, vec![]);
+    let mut labels = Vec::new();
+    for s in &output.shapes {
+        text(&s.shape, &mut labels);
+    }
+    assert!(
+        labels
+            .iter()
+            .any(|(t, _)| t == "Rewound conversation/files")
+    );
+    assert!(labels.iter().any(|(t, _)| t == "Dismiss"));
+    let undo_btn = labels
+        .iter()
+        .find(|(t, _)| t == "Undo rewind")
+        .expect("Undo rewind button")
+        .1
+        .center();
+
+    for pressed in [true, false] {
+        render(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(undo_btn),
+                egui::Event::PointerButton {
+                    pos: undo_btn,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+
+    assert!(app.undo_rewind.is_none());
+    assert!(app.state.error.is_none());
+    assert_eq!(std::fs::read(&session_path).unwrap(), pre_jsonl);
+    assert_eq!(
+        std::fs::read_to_string(&lib_rs).unwrap(),
+        "pub fn version() -> u32 { 2 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&gen_rs).unwrap(),
+        "// created before rewind\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let restored_mode = std::fs::metadata(&lib_rs).unwrap().permissions().mode() & 0o777;
+        assert_eq!(restored_mode, 0o755);
+    }
+    assert_eq!(app.draft, "Unsent follow-up before rewind");
+    assert!(app.history_drafts.is_empty());
+    assert_eq!(app.state.messages.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&canonical_root);
+}
+
+#[test]
+fn undo_rewind_refuses_if_files_modified_externally_and_clears_on_next_message() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let root =
+        std::env::temp_dir().join(format!("pui-undo-rewind-conflict-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let canonical_root = std::fs::canonicalize(&root).unwrap();
+    let tracked = canonical_root.join("tracked.txt");
+    std::fs::write(&tracked, b"before rewind\n").unwrap();
+
+    app.prefs.cwd = canonical_root.clone();
+    app.state.history_points[0].code_reason = None;
+    app.state.history_points[0].file_changes = Some(1);
+    app.workspace = Workspace {
+        root: canonical_root.clone(),
+        branch: "main".into(),
+        is_git: true,
+        files: vec![workspace::FileChange {
+            path: "tracked.txt".into(),
+            status: " M".into(),
+            added: "1".into(),
+            removed: "0".into(),
+        }],
+        error: None,
+    };
+
+    app.transcript.message_action = Some((0, MessageAction::Rewind));
+    app.history_action();
+    let mut req = app.history_view.request.clone().unwrap();
+    req.mode = Mode::Code;
+    app.begin_history(req);
+    let pending_id = app.history_pending.as_ref().unwrap().id.clone();
+
+    // Simulate Pi restoring the file to its checkpointed content.
+    std::fs::write(&tracked, b"restored checkpoint\n").unwrap();
+    assert!(app.history_event(&result(&pending_id, json!({"success": true, "files": 1}))));
+    assert!(app.undo_rewind.is_some());
+
+    // External writer modifies the file after rewind: undo must refuse!
+    std::fs::write(&tracked, b"external user edit\n").unwrap();
+    assert!(!app.apply_undo_rewind());
+    assert!(
+        app.state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("modified externally"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tracked).unwrap(),
+        "external user edit\n"
+    );
+
+    // Sending a new message automatically clears `undo_rewind`.
+    app.state.error = None;
+    app.draft = "Next prompt after rewind".into();
+    app.submit(&ctx);
+    assert!(app.undo_rewind.is_none());
+    assert_eq!(app.deliveries.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&canonical_root);
+}
+
+#[test]
+fn undo_rewind_respects_session_and_file_size_bounds() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let root = std::env::temp_dir().join(format!("pui-undo-bounds-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let canonical_root = std::fs::canonicalize(&root).unwrap();
+
+    // > 8 MiB session JSONL skips undo capture safely.
+    let huge_session = canonical_root.join("huge.jsonl");
+    std::fs::write(&huge_session, vec![b'a'; 8 * 1024 * 1024 + 1]).unwrap();
+    app.prefs.cwd = canonical_root.clone();
+    app.state.session_file = Some(huge_session.display().to_string());
+    app.transcript.message_action = Some((0, MessageAction::Rewind));
+    app.history_action();
+    let pending_id = app.history_pending.as_ref().unwrap().id.clone();
+    assert!(app.history_event(&result(&pending_id, json!({"success": true, "files": 0}))));
+    assert!(app.undo_rewind.is_none());
+
+    // > 4 MiB workspace file skips file undo capture safely.
+    let small_session = canonical_root.join("small.jsonl");
+    std::fs::write(&small_session, b"{\"id\":\"user-entry\"}\n").unwrap();
+    let huge_file = canonical_root.join("big.bin");
+    std::fs::write(&huge_file, vec![0_u8; 4 * 1024 * 1024 + 1]).unwrap();
+    app.loading_chat = false;
+    app.state.session_file = Some(small_session.display().to_string());
+    app.state.history_points[0].code_reason = None;
+    app.state.history_points[0].file_changes = Some(1);
+    app.workspace = Workspace {
+        root: canonical_root.clone(),
+        branch: "main".into(),
+        is_git: true,
+        files: vec![workspace::FileChange {
+            path: "big.bin".into(),
+            status: " M".into(),
+            added: "0".into(),
+            removed: "0".into(),
+        }],
+        error: None,
+    };
+    app.transcript.message_action = Some((0, MessageAction::Rewind));
+    app.history_action();
+    let mut req = app.history_view.request.clone().unwrap();
+    req.mode = Mode::Code;
+    app.begin_history(req);
+    let pending_id = app.history_pending.as_ref().unwrap().id.clone();
+    assert!(app.history_event(&result(&pending_id, json!({"success": true, "files": 1}))));
+    assert!(app.undo_rewind.is_none());
+
+    let _ = std::fs::remove_dir_all(&canonical_root);
+}

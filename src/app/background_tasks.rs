@@ -4,7 +4,7 @@ use super::*;
 use std::{
     collections::BTreeSet,
     io::Read,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -304,6 +304,7 @@ fn spawn_shell_thread(
         if let Some(path) = crate::rpc::child_path() {
             cmd.env("PATH", path);
         }
+        crate::git_env::apply_to_command(&mut cmd, &cwd);
         let mut child = match cmd
             .current_dir(&cwd)
             .stdin(Stdio::null())

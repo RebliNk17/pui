@@ -10,6 +10,7 @@ pub(super) const NATIVE_EDGE_INSET: f32 = 2.0;
 pub(super) mod automation;
 pub(super) mod chrome;
 mod console;
+pub(super) mod dev_server;
 mod history;
 mod inspection;
 mod privacy;
@@ -167,11 +168,281 @@ pub(super) struct BrowserView {
     inspection: Option<inspection::Editor>,
     screenshot: Option<screenshot::Editor>,
     automation: automation::Manager,
+    dev_server: dev_server::Manager,
+    auto_verify: dev_server::AutoVerifyTracker,
     unavailable: bool,
     #[cfg(test)]
     test_pages: std::collections::BTreeMap<String, PageState>,
 }
 impl BrowserView {
+    pub(super) fn sync_dev_workspace(&mut self, root: &std::path::Path) {
+        self.dev_server.sync_workspace(root);
+    }
+    pub(super) fn poll_dev_server(&mut self) -> Option<String> {
+        self.dev_server.poll()
+    }
+    pub(super) fn stop_dev_server(&mut self) {
+        self.dev_server.stop();
+    }
+    pub(super) fn auto_verify(&self) -> bool {
+        self.auto_verify.enabled
+    }
+    pub(super) fn set_auto_verify(&mut self, enabled: bool) {
+        self.auto_verify.enabled = enabled;
+        if !enabled {
+            self.auto_verify.reset();
+        }
+    }
+    pub(super) fn on_user_turn_submitted(&mut self, messages: &[protocol::Message]) {
+        self.auto_verify.on_user_submit(messages);
+    }
+    pub(super) fn on_agent_turn_start(&mut self, messages: &[protocol::Message]) {
+        self.auto_verify.on_turn_start(messages);
+    }
+    pub(super) fn on_agent_turn_settled(&mut self, key: &str, messages: &[protocol::Message]) {
+        let state = self.state(key);
+        let url = if state.location.is_empty() {
+            key.to_owned()
+        } else {
+            state.location.clone()
+        };
+        let err_count = state.console.iter().filter(|line| line.error).count();
+        if self.auto_verify.on_settled(key, &url, messages, err_count) {
+            self.active = key.to_owned();
+            self.action(Action::Reload);
+        }
+    }
+    pub(super) fn auto_verify_pending(&self) -> bool {
+        self.auto_verify.has_pending()
+    }
+    pub(super) fn poll_auto_verify(&mut self) -> Option<String> {
+        if !self.auto_verify.has_pending() {
+            return None;
+        }
+        let mut tracker = std::mem::take(&mut self.auto_verify);
+        let ready = tracker.poll_ready(|key| {
+            let state = self.state(key);
+            let errors: Vec<String> = state
+                .console
+                .iter()
+                .filter(|line| line.error)
+                .map(|line| line.text().to_owned())
+                .collect();
+            (state.loading, state.error, errors)
+        });
+        self.auto_verify = tracker;
+        ready
+    }
+    #[cfg(test)]
+    pub(super) fn auto_verify_reload_count(&self) -> u64 {
+        self.auto_verify.reload_count()
+    }
+    pub(super) fn show_dev_logs(&mut self, ui: &mut egui::Ui) {
+        dev_server::show_logs_drawer(ui, &mut self.dev_server);
+    }
+    pub(super) fn dev_header(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let colors = theme::palette(ui.ctx());
+        let ctx = ui.ctx().clone();
+        let mut error_out = None;
+        let avail = ui.available_width();
+        let very_narrow = avail < 230.0;
+        let narrow = avail < 350.0;
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let selector_label = if very_narrow {
+                String::new()
+            } else if let Some(cfg) = self.dev_server.selected_config() {
+                if narrow {
+                    cfg.name.clone()
+                } else {
+                    cfg.badge_label()
+                }
+            } else {
+                "No server".into()
+            };
+            let selector_max = if very_narrow {
+                26.0
+            } else {
+                (avail * 0.34).clamp(64.0, 156.0)
+            };
+            let selector = chrome::pill_button(
+                ui,
+                Some(Icon::Sliders),
+                &selector_label,
+                "Select dev server",
+                false,
+                None,
+                selector_max,
+            );
+            egui::Popup::from_toggle_button_response(&selector)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .frame(prompt_ui::popup(&ctx))
+                .width((ctx.screen_rect().width() - 40.0).clamp(140.0, 290.0))
+                .show(|ui| {
+                    theme::menu_controls(ui);
+                    privacy::guard_keys(ui.ctx());
+                    prompt_ui::compact_heading(ui, "Dev servers");
+                    if self.dev_server.configs().is_empty() {
+                        ui.add(
+                            egui::Label::new(theme::small(
+                                ui,
+                                "Add .pui/launch.json, .claude/launch.json, or scripts.dev in package.json.",
+                            ))
+                            .wrap(),
+                        );
+                    } else {
+                        let current = self.dev_server.selected_index();
+                        let snapshot = self.dev_server.configs().to_vec();
+                        for (idx, cfg) in snapshot.iter().enumerate() {
+                            let label = format!("{} ({})", cfg.badge_label(), cfg.source.label());
+                            let kind = if idx == current {
+                                prompt_ui::Button::Primary
+                            } else {
+                                prompt_ui::Button::Secondary
+                            };
+                            if prompt_ui::button(ui, &label, kind, true)
+                                .on_hover_text(cfg.command_summary())
+                                .clicked()
+                            {
+                                self.dev_server.select(idx);
+                            }
+                        }
+                        if self
+                            .dev_server
+                            .selected_config()
+                            .is_some_and(|c| c.source == dev_server::ConfigSource::PackageJson)
+                        {
+                            ui.separator();
+                            if prompt_ui::button(
+                                ui,
+                                "Save to .pui/launch.json",
+                                prompt_ui::Button::Secondary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                if let Err(err) = self.dev_server.save_selected_to_pui_launch() {
+                                    error_out = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(notice) = self.dev_server.notice() {
+                        ui.add(egui::Label::new(theme::small(ui, notice)).wrap());
+                    }
+                    ui.separator();
+                    let mut logs_open = self.dev_server.logs_open;
+                    if prompt_ui::compact_toggle_row(ui, &mut logs_open, "Show server logs")
+                        .changed()
+                    {
+                        self.dev_server.logs_open = logs_open;
+                    }
+                    if prompt_ui::button(
+                        ui,
+                        "Reload launch configs",
+                        prompt_ui::Button::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.dev_server.reload_configs();
+                    }
+                });
+
+            let running = self.dev_server.is_running();
+            let has_config = self.dev_server.selected_config().is_some();
+            let status_dot = match self.dev_server.status() {
+                dev_server::RunStatus::Running { url: Some(_), .. } => Some(colors.green),
+                dev_server::RunStatus::Running { .. } | dev_server::RunStatus::Starting { .. } => {
+                    Some(colors.amber)
+                }
+                dev_server::RunStatus::Exited { code: Some(c), .. } if *c != 0 => Some(colors.red),
+                dev_server::RunStatus::Exited { error: Some(_), .. } => Some(colors.red),
+                _ => None,
+            };
+            let run_label = if very_narrow {
+                ""
+            } else if running {
+                "Stop"
+            } else {
+                "Start"
+            };
+            let run_tip = if running {
+                "Stop dev server"
+            } else {
+                "Start dev server"
+            };
+            if ui
+                .add_enabled_ui(running || has_config, |ui| {
+                    chrome::pill_button(
+                        ui,
+                        Some(if running { Icon::Stop } else { Icon::Play }),
+                        run_label,
+                        run_tip,
+                        running,
+                        status_dot,
+                        if very_narrow { 26.0 } else { 78.0 },
+                    )
+                })
+                .inner
+                .clicked()
+            {
+                if running {
+                    self.dev_server.stop();
+                } else if let Err(err) = self.dev_server.start_selected(&ctx) {
+                    error_out = Some(err);
+                }
+            }
+
+            if !very_narrow {
+                let logs_label = if narrow { "" } else { "Logs" };
+                if chrome::pill_button(
+                    ui,
+                    Some(Icon::Terminal),
+                    logs_label,
+                    "Toggle server logs",
+                    self.dev_server.logs_open,
+                    None,
+                    if narrow { 26.0 } else { 66.0 },
+                )
+                .clicked()
+                {
+                    self.dev_server.logs_open = !self.dev_server.logs_open;
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let verify_label = if very_narrow {
+                    ""
+                } else if narrow {
+                    "Verify"
+                } else {
+                    "Auto-verify"
+                };
+                if chrome::pill_button(
+                    ui,
+                    Some(Icon::Check),
+                    verify_label,
+                    "Auto-verify changes",
+                    self.auto_verify.enabled,
+                    None,
+                    if very_narrow {
+                        26.0
+                    } else if narrow {
+                        68.0
+                    } else {
+                        104.0
+                    },
+                )
+                .clicked()
+                {
+                    let next = !self.auto_verify.enabled;
+                    self.set_auto_verify(next);
+                }
+            });
+        });
+        error_out
+    }
     pub(super) fn set_snapshots(&mut self, snapshots: crate::inline_visual::PageSnapshots) {
         #[cfg(target_os = "macos")]
         self.engine.set_snapshots(snapshots);
@@ -212,6 +483,8 @@ impl BrowserView {
         self.viewport_editor = None;
         self.inspection = None;
         self.screenshot = None;
+        self.dev_server.stop();
+        self.auto_verify.reset();
         self.unavailable = false;
     }
     pub(super) fn close(&mut self, key: &str) {
@@ -819,6 +1092,7 @@ impl BrowserView {
         if toggle_pause {
             console::pause::toggle(&mut options.console_paused, &state.console, ui.ctx());
         }
+        dev_server::show_logs_drawer(ui, &mut self.dev_server);
         // Native views composite above egui: reserve bottom status space without shifting the page top.
         let mut available = ui
             .available_rect_before_wrap()
@@ -1321,5 +1595,123 @@ mod tests {
         options.height = 0;
         assert_eq!(options.dimensions(), Some((240, 3840)));
         assert!(!options.mobile());
+    }
+
+    #[test]
+    fn dev_header_and_logs_drawer_stay_in_bounds_across_themes_widths_and_zooms() {
+        for mode in [theme::Theme::Light, theme::Theme::Dark] {
+            for width in [260.0, 360.0, 720.0] {
+                for zoom in [0.8, 1.0, 1.6] {
+                    let ctx = egui::Context::default();
+                    theme::install(&ctx);
+                    mode.apply(&ctx);
+                    ctx.set_zoom_factor(zoom);
+                    let mut browser = BrowserView::default();
+                    browser.dev_server.logs_open = true;
+                    let mut native_rect = egui::Rect::NOTHING;
+                    for _ in 0..2 {
+                        let _ = ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    Vec2::new(width, 700.0),
+                                )),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                egui::TopBottomPanel::top("test-dev-header")
+                                    .exact_height(32.0)
+                                    .show(ctx, |ui| {
+                                        let _ = browser.dev_header(ui);
+                                    });
+                                egui::CentralPanel::default().show(ctx, |ui| {
+                                    native_rect = browser.viewport_with_state(
+                                        ui,
+                                        "http://localhost:5173",
+                                        PageState::default(),
+                                    );
+                                });
+                            },
+                        );
+                    }
+                    for tip in [
+                        "Select dev server",
+                        "Start dev server",
+                        "Auto-verify changes",
+                        "Hide server logs",
+                    ] {
+                        let rect = ctx
+                            .data(|d| {
+                                d.get_temp::<egui::Rect>(egui::Id::new(("browser-control", tip)))
+                            })
+                            .unwrap();
+                        assert!(
+                            ctx.screen_rect().contains_rect(rect),
+                            "{mode:?} {width} {zoom} {tip}: {rect:?} vs {:?}",
+                            ctx.screen_rect()
+                        );
+                    }
+                    let logs_close = ctx
+                        .data(|d| {
+                            d.get_temp::<egui::Rect>(egui::Id::new((
+                                "browser-control",
+                                "Hide server logs",
+                            )))
+                        })
+                        .unwrap();
+                    assert!(
+                        native_rect.bottom() < logs_close.top(),
+                        "native page overlaps server logs drawer: {native_rect:?} / {logs_close:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pui_auto_verify_reloads_localhost_preview_and_queues_bounded_verification_turn() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::files::tests::app(&ctx);
+        app.demo = false;
+        app.connected = true;
+        app.ultracode_ready = true;
+        let (client, events, commands) = rpc::Client::stub_with_records();
+        app.client = Some(client);
+
+        let url = "http://localhost:5173/dashboard";
+        let _ = app.files.seed_browser_capture(url);
+        app.files.web_mut().set_auto_verify(true);
+        app.files.on_user_turn_submitted(&app.state.messages);
+
+        // Simulate agent turn making a workspace file edit and settling cleanly.
+        let mut tool = protocol::Tool {
+            name: "edit".into(),
+            finished: true,
+            ..Default::default()
+        };
+        tool.set_args(
+            &serde_json::json!({"path": "src/Dashboard.tsx", "oldText": "old", "newText": "new"}),
+        );
+        app.state.messages.push(protocol::Message {
+            tools: vec![tool],
+            ..Default::default()
+        });
+        events
+            .send(rpc::Event::Record(
+                serde_json::json!({"type": "agent_settled", "aborted": false}),
+            ))
+            .unwrap();
+        crate::app::files::tests::frame(&ctx, &mut app, vec![]);
+
+        assert_eq!(app.files.web().auto_verify_reload_count(), 1);
+        let sent: Vec<serde_json::Value> = commands.try_iter().collect();
+        let verify_cmd = sent
+            .iter()
+            .find(|cmd| cmd["type"] == "prompt")
+            .expect("expected auto-verify prompt RPC command");
+        let text = verify_cmd["message"].as_str().unwrap();
+        assert!(text.contains("[Auto-verify]"));
+        assert!(text.contains(url));
+        assert!(text.contains("src/Dashboard.tsx"));
     }
 }

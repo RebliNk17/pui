@@ -59,7 +59,7 @@ impl Page {
     fn keywords(self) -> &'static str {
         match self {
             Self::General => {
-                "steer queue messages enter context compact tokens worker concurrency updates auto check download install"
+                "steer queue messages enter context compact tokens worker concurrency worktrees stale cleanup updates auto check download install"
             }
             Self::Appearance => {
                 "layout sidebar inspector scale zoom reset dark light theme color styles midnight ivory forest sage plum rose classic neutral"
@@ -125,6 +125,16 @@ pub(in crate::app) fn search_entries() -> Vec<SearchEntry> {
             "steer queue delivery enter",
         ),
         (
+            "Status line command",
+            "General",
+            "composer rail statusline custom shell command git status",
+        ),
+        (
+            "Quick Entry launcher",
+            "Keyboard shortcuts",
+            "quick entry launcher floating prompt option space command shift k",
+        ),
+        (
             "Model context window",
             "Models",
             "context window max tokens limit override vision reasoning fallback pricing edit model",
@@ -148,6 +158,11 @@ pub(in crate::app) fn search_entries() -> Vec<SearchEntry> {
             "Worker concurrency ceiling",
             "General",
             "agents subagents parallel limit",
+        ),
+        (
+            "Isolated Git worktrees",
+            "General",
+            "git worktrees stale cleanup prune disk usage",
         ),
         (
             "Automatically check for updates",
@@ -749,7 +764,8 @@ impl Pui {
         let alerts_before = self.prefs.notifications;
         let theme_before = (self.prefs.theme, self.prefs.color_styles);
 
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        if !self.worktree_cleanup.any_dialog_open()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             && (self.settings_view.page != Page::Resources
                 || !self.settings_view.resources.escape())
             && !self.settings_view.providers.escape()
@@ -886,6 +902,7 @@ impl Pui {
         self.propagate_settings(&before);
         self.settings_view.providers.show_modals(ctx);
         self.show_model_editor_dialog(ctx);
+        self.show_worktree_cleanup_dialog(ctx);
     }
 
     fn escape_model_editor(&mut self) -> bool {
@@ -1107,7 +1124,78 @@ impl Pui {
                 |ui| {
                     ui.add(egui::DragValue::new(&mut self.prefs.agent_concurrency).range(1..=16));
                 },
-            )
+            );
+            separator(ui);
+            row(
+                ui,
+                "Isolated Git worktrees",
+                "Inspect disk usage and safely prune clean, inactive Pui worktrees.",
+                |ui| {
+                    if prompt_ui::button(
+                        ui,
+                        "Manage Worktrees…",
+                        prompt_ui::Button::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.open_worktree_cleanup();
+                    }
+                },
+            );
+            separator(ui);
+            row(
+                ui,
+                "Environments & Git accounts",
+                "Group multiple workspace folders under one pinned Git account (author, SSH key, and gh/glab login).",
+                |ui| {
+                    let ctx = ui.ctx().clone();
+                    ui.horizontal(|ui| {
+                        if prompt_ui::button(
+                            ui,
+                            "Git Accounts…",
+                            prompt_ui::Button::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.open_git_accounts_dialog(&ctx);
+                        }
+                        if prompt_ui::button(
+                            ui,
+                            "New Environment…",
+                            prompt_ui::Button::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.open_new_environment_dialog(&ctx);
+                        }
+                    });
+                },
+            );
+        });
+        section(
+            ui,
+            "Composer status rail",
+            "Optional shell command run with a 2s timeout on workspace and turn settle; shows the first line above the composer.",
+        );
+        card(ui, |ui| {
+            row(
+                ui,
+                "Status line command",
+                "Leave blank to disable. Runs in the active workspace folder.",
+                |ui| {
+                    let width = 220.0_f32.min(ui.available_width().max(80.0));
+                    ui.add_sized(
+                        [width, theme::CONTROL_HEIGHT],
+                        theme::text_field(
+                            &mut self.prefs.settings.status_line_command,
+                            "Off (optional command)",
+                        ),
+                    );
+                },
+            );
         });
         self.settings_pi_folder(ui);
         section(ui, "Updates", "");
@@ -1294,6 +1382,7 @@ impl Pui {
             for (index, (title, keys)) in [
                 ("Open settings", vec![cmd, ","]),
                 ("Search chats, messages and settings", vec![cmd, "K"]),
+                ("Quick Entry launcher", vec![cmd, "Shift", "K"]),
                 ("Quick Open workspace file (:line)", vec![cmd, "P"]),
                 ("Toggle sidebar", vec![cmd, "B"]),
                 ("Toggle inspector", vec![cmd, "I"]),
