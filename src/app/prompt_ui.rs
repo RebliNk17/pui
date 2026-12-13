@@ -87,12 +87,7 @@ pub(super) fn compact_toggle_row(
     ui.painter()
         .circle_filled(egui::pos2(x, rect.center().y), 6.5, colors.text);
     if response.has_focus() {
-        ui.painter().rect_stroke(
-            target,
-            5,
-            Stroke::new(1.0, colors.accent),
-            egui::StrokeKind::Inside,
-        );
+        ui.painter().rect_filled(target, 5, colors.hover);
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, title)
@@ -251,16 +246,8 @@ pub(super) fn icon_action(
         ui.add_enabled_ui(enabled, |ui| {
             let colors = theme::palette(ui.ctx());
             let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-            if response.hovered() && ui.is_enabled() {
+            if (response.hovered() || response.has_focus()) && ui.is_enabled() {
                 ui.painter().rect_filled(rect, 5, colors.hover);
-            }
-            if response.has_focus() {
-                ui.painter().rect_stroke(
-                    rect.shrink(0.5),
-                    5,
-                    Stroke::new(1.0, colors.accent),
-                    egui::StrokeKind::Inside,
-                );
             }
             icons::draw(
                 ui,

@@ -1317,24 +1317,19 @@ fn assistant_with_media(
     let mut fork = false;
     let first = &messages[0];
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         let model_name = if first.model.is_empty() {
             model
         } else {
             &first.model
         };
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(23.0), Sense::hover());
         if crate::icons::has_provider_logo(model_name) {
-            ui.painter().rect_filled(rect, 7, colors.surface);
-            crate::icons::draw_provider(ui, rect.shrink(4.0), model_name);
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            crate::icons::draw_provider(ui, rect, model_name);
         } else {
-            ui.painter().rect_filled(rect, 7, colors.accent_bg);
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "pi",
-                FontId::new(15.0, egui::FontFamily::Name("pi-serif".into())),
-                colors.accent,
-            );
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            ui.painter()
+                .circle_filled(rect.center(), 3.0, colors.accent.gamma_multiply(0.85));
         }
         let effort = if first.effort.is_empty() {
             thinking
@@ -1352,10 +1347,10 @@ fn assistant_with_media(
                 }
             ))
             .size(11.0)
-            .color(colors.muted),
+            .color(colors.dim),
         );
     });
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     let mut changed = false;
     let mut pending: Vec<&crate::protocol::Tool> = Vec::new();
     let mut group_index = 0;
@@ -1861,40 +1856,22 @@ fn activity(
         }
     }
     egui::Frame::new()
-        .fill(if open {
-            colors.surface.gamma_multiply(0.55)
-        } else {
-            egui::Color32::TRANSPARENT
-        })
-        .stroke(if open {
-            Stroke::new(1.0, colors.border)
-        } else {
-            Stroke::NONE
-        })
-        .corner_radius(10)
-        .inner_margin(if open {
-            egui::Margin::symmetric(12, 8)
-        } else {
-            egui::Margin::ZERO
-        })
+        .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             if open {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.spacing_mut().interact_size.y = 22.0;
             }
-            let (rect, _) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), if open { 24.0 } else { 27.0 }),
-                Sense::hover(),
-            );
-            // Reserve space on the right for chevron, optional failed count, and up to 4 compact image thumbnails.
-            let right_reserved_base = if summary.failed > 0 { 92.0 } else { 24.0 };
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+            let failed_w = if summary.failed > 0 { 62.0 } else { 0.0 };
             let thumb_w = 38.0_f32;
             let thumb_h = 22.0_f32;
             let thumb_gap = 4.0_f32;
             let max_thumbs = if run_images.is_empty() {
                 0
             } else {
-                let avail_for_thumbs = (rect.width() - right_reserved_base - 140.0).max(0.0);
+                let avail_for_thumbs = (rect.width() - failed_w - 160.0).max(0.0);
                 ((avail_for_thumbs / (thumb_w + thumb_gap)).floor() as usize).min(4)
             };
             let shown_thumbs = run_images.len().min(max_thumbs);
@@ -1908,7 +1885,7 @@ fn activity(
             } else {
                 0.0
             };
-            let thumbs_right = rect.right() - right_reserved_base;
+            let thumbs_right = rect.right() - 4.0;
             let thumbs_left = (thumbs_right - thumbs_total_w).max(rect.left() + 28.0);
             let toggle_left_rect = Rect::from_min_max(
                 rect.min,
@@ -1925,33 +1902,26 @@ fn activity(
                 .interact(toggle_left_rect, id.with("header"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(summary.label());
-            if !open && toggle_left.hovered() {
+            if toggle_left.hovered() {
                 ui.painter().rect_filled(
-                    rect.expand2(egui::vec2(6.0, 1.0)),
-                    7,
-                    colors.hover.gamma_multiply(0.55),
+                    rect.expand2(egui::vec2(4.0, 1.0)),
+                    6,
+                    colors.hover.gamma_multiply(0.45),
                 );
             }
-            let toggle_right = if shown_thumbs > 0 {
-                Some(
-                    ui.interact(
-                        Rect::from_min_max(egui::pos2(thumbs_right, rect.top()), rect.max),
-                        id.with("header-chevron"),
-                        Sense::click(),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand),
-                )
-            } else {
-                None
-            };
-            icons::draw(
+            // Claude Code-style compact left chevron (no loud purple Spark icon).
+            icons::chevron(
                 ui,
                 Rect::from_center_size(
-                    rect.left_center() + egui::vec2(8.0, 0.0),
-                    Vec2::splat(16.0),
+                    rect.left_center() + egui::vec2(6.0, 0.0),
+                    Vec2::splat(11.0),
                 ),
-                Icon::Spark,
-                colors.accent,
+                open,
+                if toggle_left.hovered() {
+                    colors.text
+                } else {
+                    colors.dim
+                },
             );
             let label = summary.label();
             let mut job = egui::text::LayoutJob::default();
@@ -1961,8 +1931,8 @@ fn activity(
                         " · ",
                         0.0,
                         egui::TextFormat {
-                            font_id: FontId::proportional(12.0),
-                            color: colors.muted,
+                            font_id: FontId::proportional(12.5),
+                            color: colors.dim,
                             ..Default::default()
                         },
                     );
@@ -1976,7 +1946,7 @@ fn activity(
                         part,
                         0.0,
                         egui::TextFormat {
-                            font_id: FontId::new(12.0, egui::FontFamily::Name("body-bold".into())),
+                            font_id: FontId::new(12.5, egui::FontFamily::Name("body-bold".into())),
                             color: if amber_blocked {
                                 colors.amber
                             } else {
@@ -1991,7 +1961,7 @@ fn activity(
                         verb,
                         0.0,
                         egui::TextFormat {
-                            font_id: FontId::proportional(12.0),
+                            font_id: FontId::proportional(12.5),
                             color: colors.muted,
                             ..Default::default()
                         },
@@ -2002,37 +1972,50 @@ fn activity(
                             0.0,
                             egui::TextFormat {
                                 font_id: FontId::new(
-                                    12.0,
+                                    12.5,
                                     egui::FontFamily::Name("body-bold".into()),
                                 ),
-                                color: colors.muted,
+                                color: colors.text.gamma_multiply(0.88),
                                 ..Default::default()
                             },
                         );
                     }
                 }
             }
+            let summary_x = 18.0;
             let summary_max_w =
-                (rect.width() - right_reserved_base - thumbs_total_w - 30.0).max(20.0);
+                (rect.width() - failed_w - thumbs_total_w - summary_x - 8.0).max(20.0);
             job.wrap.max_width = summary_max_w;
             job.wrap.max_rows = 1;
             job.wrap.break_anywhere = true;
             job.wrap.overflow_character = Some('…');
             let galley = ui.painter().layout_job(job);
+            let galley_w = galley.size().x;
             let summary_clip = Rect::from_min_max(
-                rect.min + egui::vec2(25.0, 0.0),
+                rect.min + egui::vec2(summary_x, 0.0),
                 egui::pos2(
-                    (rect.left() + 25.0 + summary_max_w).min(rect.right()),
+                    (rect.left() + summary_x + summary_max_w).min(rect.right()),
                     rect.max.y,
                 ),
             );
             ui.painter()
                 .with_clip_rect(summary_clip.intersect(ui.clip_rect()))
                 .galley(
-                    rect.left_center() + egui::vec2(25.0, -galley.size().y / 2.0),
+                    rect.left_center() + egui::vec2(summary_x, -galley.size().y / 2.0),
                     galley,
                     colors.muted,
                 );
+            if summary.failed > 0 {
+                let fail_x = (rect.left() + summary_x + galley_w + 10.0)
+                    .min(rect.right() - thumbs_total_w - 48.0);
+                ui.painter().text(
+                    egui::pos2(fail_x, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{} failed", summary.failed),
+                    FontId::proportional(11.0),
+                    colors.red,
+                );
+            }
             if shown_thumbs > 0 {
                 let mut cursor_x = thumbs_right - extra_w;
                 if extra_thumbs > 0 {
@@ -2063,49 +2046,49 @@ fn activity(
                     }
                 }
             }
-            if summary.failed > 0 {
-                ui.painter().text(
-                    rect.right_center() - egui::vec2(25.0, 0.0),
-                    egui::Align2::RIGHT_CENTER,
-                    format!("{} failed", summary.failed),
-                    FontId::proportional(10.0),
-                    colors.red,
-                );
-            }
-            icons::chevron(
-                ui,
-                Rect::from_center_size(
-                    rect.right_center() - egui::vec2(7.0, 0.0),
-                    Vec2::splat(12.0),
-                ),
-                open,
-                colors.dim,
-            );
-            if toggle_left.clicked() || toggle_right.is_some_and(|r| r.clicked()) {
+            if toggle_left.clicked() {
                 open = !open;
                 ui.ctx().data_mut(|d| d.insert_temp(id, open));
             }
             if open {
-                ui.add(egui::Separator::default().spacing(1.0));
-                let show_id = id.with("all");
-                let mut all = ui
-                    .ctx()
-                    .data(|d| d.get_temp::<bool>(show_id))
-                    .unwrap_or(false);
-                let earlier = items.len().saturating_sub(5);
-                if running && earlier > 0 && earlier_actions(ui, show_id, earlier, &mut all) {
-                    ui.ctx().data_mut(|d| d.insert_temp(show_id, all));
-                    earlier_changed = true;
-                }
-                let hidden = if running && !all { earlier } else { 0 };
-                for (i, item) in items.iter().enumerate().skip(hidden) {
-                    ui.push_id(i, |ui| {
-                        crate::tool_view::row_with_gallery(ui, item, gallery)
+                ui.add_space(2.0);
+                let timeline_top = ui.cursor().top();
+                let timeline_x = rect.left() + 6.0;
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 16,
+                        right: 0,
+                        top: 2,
+                        bottom: 2,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width((rect.width() - 16.0).max(40.0));
+                        let show_id = id.with("all");
+                        let mut all = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<bool>(show_id))
+                            .unwrap_or(false);
+                        let earlier = items.len().saturating_sub(5);
+                        if running && earlier > 0 && earlier_actions(ui, show_id, earlier, &mut all)
+                        {
+                            ui.ctx().data_mut(|d| d.insert_temp(show_id, all));
+                            earlier_changed = true;
+                        }
+                        let hidden = if running && !all { earlier } else { 0 };
+                        for (i, item) in items.iter().enumerate().skip(hidden) {
+                            ui.push_id(i, |ui| {
+                                crate::tool_view::row_with_gallery(ui, item, gallery)
+                            });
+                        }
                     });
-                    if i + 1 < items.len() {
-                        ui.add(egui::Separator::default().spacing(1.0));
-                    }
-                }
+                let timeline_bottom = ui.cursor().top();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(timeline_x, timeline_top),
+                        egui::pos2(timeline_x, timeline_bottom),
+                    ],
+                    Stroke::new(1.5, colors.border),
+                );
             }
         });
     ui.add_space(6.0);

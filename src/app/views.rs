@@ -74,12 +74,8 @@ impl Pui {
                             )
                         });
                         if self.terminals.is_open() {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.5, colors.accent),
-                                egui::StrokeKind::Inside,
-                            );
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
+                            icons::draw(ui, response.rect, Icon::Terminal, colors.text);
                         }
                         if response.clicked() {
                             self.kanban.open = false;
@@ -93,12 +89,8 @@ impl Pui {
                             data.insert_temp(egui::Id::new("browser-toolbar-button"), response.rect)
                         });
                         if self.files.browser_open() {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.5, colors.accent),
-                                egui::StrokeKind::Inside,
-                            );
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
+                            icons::draw(ui, response.rect, Icon::Globe, colors.text);
                         }
                         if response.clicked() {
                             self.kanban.open = false;
@@ -115,12 +107,8 @@ impl Pui {
                             data.insert_temp(egui::Id::new("files-toolbar-button"), response.rect)
                         });
                         if self.files.files_open() {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.5, colors.accent),
-                                egui::StrokeKind::Inside,
-                            );
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
+                            icons::draw(ui, response.rect, Icon::Folder, colors.text);
                         }
                         if response.clicked() {
                             self.kanban.open = false;
@@ -137,7 +125,7 @@ impl Pui {
                             "Changes · current Git and recorded edits",
                         );
                         if self.inspector_panel {
-                            ui.painter().rect_filled(response.rect, 7, colors.accent_bg);
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
                             icons::draw(ui, response.rect, Icon::File, colors.text);
                         }
                         if response.clicked() {
@@ -161,14 +149,13 @@ impl Pui {
                         };
                         let response = icons::button(ui, Icon::Branch, &pr_tip);
                         if self.pr_pane.open {
-                            ui.painter().rect_filled(response.rect, 7, colors.accent_bg);
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
                             icons::draw(ui, response.rect, Icon::Branch, colors.text);
                         } else if active_pr.is_some_and(|(_, auto)| auto) {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.5_f32, colors.accent),
-                                egui::StrokeKind::Inside,
+                            ui.painter().circle_filled(
+                                response.rect.right_top() + egui::vec2(-5.0, 5.0),
+                                3.0,
+                                colors.accent,
                             );
                         }
                         if response.clicked() {
@@ -193,14 +180,13 @@ impl Pui {
                         };
                         let response = icons::button(ui, Icon::Agents, &bg_tip);
                         if self.background_tasks.open {
-                            ui.painter().rect_filled(response.rect, 7, colors.accent_bg);
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
                             icons::draw(ui, response.rect, Icon::Agents, colors.text);
                         } else if bg_running > 0 {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.5, colors.accent),
-                                egui::StrokeKind::Inside,
+                            ui.painter().circle_filled(
+                                response.rect.right_top() + egui::vec2(-5.0, 5.0),
+                                3.0,
+                                colors.accent,
                             );
                         }
                         if response.clicked() {
@@ -221,12 +207,8 @@ impl Pui {
                             && !self.files.is_open();
                         let response = icons::button(ui, Icon::Details, "Session details · ⌘I");
                         if active {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.0, colors.hover),
-                                egui::StrokeKind::Inside,
-                            );
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
+                            icons::draw(ui, response.rect, Icon::Details, colors.text);
                         }
                         if response.clicked() {
                             self.kanban.open = false;

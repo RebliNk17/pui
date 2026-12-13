@@ -412,15 +412,12 @@ impl Pui {
             ui.painter().rect(
                 rect,
                 7,
-                colors.surface,
-                Stroke::new(
-                    1.0,
-                    if response.has_focus() {
-                        colors.accent
-                    } else {
-                        colors.border
-                    },
-                ),
+                if response.hovered() || response.has_focus() {
+                    colors.hover
+                } else {
+                    colors.surface
+                },
+                Stroke::new(1.0, colors.border),
                 egui::StrokeKind::Inside,
             );
             icons::draw(
@@ -657,15 +654,12 @@ impl Pui {
             ui.painter().rect(
                 rect,
                 7,
-                colors.surface,
-                Stroke::new(
-                    1.0,
-                    if response.has_focus() {
-                        colors.accent
-                    } else {
-                        colors.border
-                    },
-                ),
+                if response.hovered() || response.has_focus() {
+                    colors.hover
+                } else {
+                    colors.surface
+                },
+                Stroke::new(1.0, colors.border),
                 egui::StrokeKind::Inside,
             );
             icons::draw(

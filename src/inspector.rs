@@ -220,10 +220,11 @@ pub fn stack_actions<'a>(
                     );
                     if collapsed && button.is_none() {
                         let text = summary(card);
+                        // Keep all collapsed right-hand summaries (and the Context ring)
+                        // aligned to one exact right edge (`rect.right()`), strictly to the
+                        // left of `grip_rect` so the 6-dot move handle never overlaps `64%`.
                         if let Some(fraction) = context_fraction.filter(|_| card == Card::Context) {
-                            let mut summary_rect = rect;
-                            summary_rect.max.x = ui.max_rect().right();
-                            context_ring(ui, summary_rect, fraction, &text);
+                            context_ring(ui, rect, fraction, &text);
                         } else {
                             let right = rect.right();
                             let mut job = egui::text::LayoutJob::simple_singleline(
@@ -238,8 +239,12 @@ pub fn stack_actions<'a>(
                             if galley.elided {
                                 response.clone().on_hover_text(text);
                             }
+                            let ink_right = galley
+                                .rows
+                                .first()
+                                .map_or(galley.size().x, |row| row.rect().right());
                             let pos = egui::pos2(
-                                right - galley.size().x,
+                                right - ink_right,
                                 rect.center().y - galley.size().y / 2.0,
                             );
                             ui.painter().galley(pos, galley, colors.muted);
@@ -413,7 +418,8 @@ fn context_ring(ui: &egui::Ui, row: egui::Rect, fraction: f32, text: &str) {
     let colors = crate::theme::palette(ui.ctx());
     let radius = CONTEXT_RING_RADIUS;
     let stroke = 2.0;
-    let center = row.right_center() - egui::vec2(radius + stroke, 0.0);
+    // Outer right edge of the stroked circle lands at exact `row.right()` (`center.x + radius + stroke * 0.5`).
+    let center = row.right_center() - egui::vec2(radius + stroke * 0.5, 0.0);
     let painter = ui.painter();
     painter.circle_stroke(center, radius, egui::Stroke::new(stroke, colors.hover));
     let fraction = fraction.clamp(0.0, 1.0);

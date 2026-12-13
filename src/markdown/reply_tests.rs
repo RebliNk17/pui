@@ -140,7 +140,8 @@ fn reply_style_preserves_nested_blocks_words_formats_baselines_and_bounded_geome
                 assert_eq!(section("code").color, mode.palette().accent);
                 let code = section("src/demo.rs");
                 assert_eq!(code.font_id.family, egui::FontFamily::Monospace);
-                assert!(code.background.a() > 0 && code.background.a() <= 8);
+                assert_eq!(code.color, mode.palette().text);
+                assert_eq!(code.background, Color32::TRANSPARENT);
                 assert_eq!(code.line_height, Some(21.0));
                 for text in &texts {
                     if !text.galley.job.align_baseline {
@@ -181,25 +182,29 @@ fn reply_style_preserves_nested_blocks_words_formats_baselines_and_bounded_geome
 }
 
 #[test]
-fn reply_separators_only_between_top_level_ordered_siblings_and_tool_style_is_unchanged() {
+fn reply_ordered_siblings_use_clean_spacing_without_horizontal_rules_and_tool_style_is_unchanged() {
     let ctx = egui::Context::default();
     theme::install(&ctx);
     let source = "3. First `code`.\n   7. Deep one.\n   8. Deep two.\n4. Second.\n5. Third.\n\n- Bullet one.\n- Bullet two.\n\n1. Separate list.";
     let (output, _) = frame(&ctx, source, 500.0, true, vec![]);
     let (texts, lines) = shapes(&output);
-    assert_eq!(
-        lines.len(),
-        2,
-        "Only the existing ordered siblings get rules"
+    assert!(
+        lines.is_empty(),
+        "Ordered list items use clean vertical spacing without full-width horizontal rules"
     );
-    for line in lines {
-        let second = texts
-            .iter()
-            .find(|text| text.galley.job.text == "4. Second.")
-            .unwrap();
-        assert!(line[0].y > texts[0].pos.y && line[0].y < texts.last().unwrap().pos.y);
-        assert_eq!(line[0].x, second.pos.x);
-    }
+    let first_y = texts
+        .iter()
+        .find(|t| t.galley.job.text.contains("3. First"))
+        .unwrap()
+        .pos
+        .y;
+    let second_y = texts
+        .iter()
+        .find(|t| t.galley.job.text == "4. Second.")
+        .unwrap()
+        .pos
+        .y;
+    assert!(second_y > first_y + 28.0);
     let (plain, _) = frame(&ctx, source, 500.0, false, vec![]);
     let (texts, lines) = shapes(&plain);
     assert!(lines.is_empty());

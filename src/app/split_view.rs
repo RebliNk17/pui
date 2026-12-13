@@ -406,10 +406,8 @@ impl Pui {
         ui.ctx().data_mut(|data| {
             data.insert_temp(egui::Id::new("split-view-toolbar-button"), rect);
         });
-        if is_open {
-            ui.painter().rect_filled(rect, 7, colors.accent_bg);
-        } else if response.hovered() {
-            ui.painter().rect_filled(rect, 6, colors.hover);
+        if is_open || response.hovered() {
+            ui.painter().rect_filled(rect, 7, colors.hover);
         }
         draw_split_icon(
             ui,

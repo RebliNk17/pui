@@ -62,7 +62,7 @@ pub(super) fn shell_row(
         ui.painter().rect_stroke(
             response.rect.shrink(1.0),
             4,
-            Stroke::new(1.0, colors.accent),
+            Stroke::new(1.0, colors.border),
             egui::StrokeKind::Inside,
         );
     }

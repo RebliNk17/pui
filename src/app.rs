@@ -65,6 +65,7 @@ mod split_view;
 mod sync;
 mod tasks;
 mod terminal;
+mod text_autocomplete;
 mod turn_ux;
 mod updates;
 pub(crate) use updates::install_staged_update;
@@ -234,6 +235,7 @@ pub struct Pui {
     context_chips: context_capture::Draft,
     recall: composer_history::Recall,
     composer_hints: composer_hints::Hints,
+    text_autocomplete: text_autocomplete::TextAutocomplete,
     demo_composer_hints: bool,
     recall_width: f32,
     completions: completions::View,
@@ -448,6 +450,7 @@ impl Pui {
             context_chips: Default::default(),
             recall: Default::default(),
             composer_hints: Default::default(),
+            text_autocomplete: Default::default(),
             demo_composer_hints: options.demo_composer_hints,
             recall_width: 700.0,
             completions: Default::default(),
@@ -2210,6 +2213,11 @@ impl Pui {
                 self.recall_width = ui.available_width();
                 let completing = self.completion_active(ctx);
                 self.completion_keys(ctx);
+                let ghost_completing = if !completing {
+                    self.handle_text_autocomplete_keys(ctx)
+                } else {
+                    false
+                };
                 self.recall_before_edit(ctx);
                 if self.composer_formatting_available(ctx) {
                     let events_before = ctx.input(|input| input.events.len());
@@ -2258,7 +2266,7 @@ impl Pui {
                             .font(FontId::proportional(14.0))
                             .layouter(&mut layouter)
                             .frame(false)
-                            .lock_focus(completing || list_focus)
+                            .lock_focus(completing || list_focus || ghost_completing)
                             .desired_width(f32::INFINITY)
                             .desired_rows(1)
                             .return_key(egui::KeyboardShortcut::new(
@@ -2323,6 +2331,7 @@ impl Pui {
                     self.focus_composer = false;
                 }
                 self.composer_hints(ui, &output);
+                self.paint_text_autocomplete(ui, &output);
                 if response.has_focus()
                     && !self.attention.open
                     && !self.model_picker_open
@@ -3143,6 +3152,7 @@ impl eframe::App for Pui {
             && !self.section_view.editing()
             && self.state.dialogs.is_empty()
             && !self.completion_active(ctx)
+            && self.active_ghost_suggestion(ctx).is_none()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && !self.transcript.gallery.is_open()
             && !self.draft_images.gallery.is_open()

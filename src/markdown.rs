@@ -464,12 +464,94 @@ fn flush(ui: &mut Ui, job: &mut LayoutJob, links: &mut Vec<Link>) {
 fn show_galley(ui: &mut Ui, galley: Arc<egui::Galley>, links: &[Link]) {
     show_galley_with_find(ui, galley, links, None);
 }
+/// Paint Claude-style rounded `.cds-inline-code` pills behind inline monospace runs
+/// whose `TextFormat.background` was left transparent (chat reply mode).
+fn paint_inline_code_pills(ui: &Ui, galley: &egui::Galley, origin: egui::Pos2) -> Vec<egui::Shape> {
+    let dark = ui.ctx().style().visuals.dark_mode;
+    let fill = if dark {
+        Color32::from_white_alpha(15)
+    } else {
+        Color32::from_black_alpha(13)
+    };
+    let border = if dark {
+        Color32::from_white_alpha(28)
+    } else {
+        Color32::from_black_alpha(28)
+    };
+    let stroke = egui::Stroke::new(0.75, border);
+    let mut shapes = Vec::new();
+
+    let mut byte = 0usize;
+    for row in &galley.rows {
+        let row_rect = row.rect();
+        let pill_h = (row_rect.height() - 3.5).clamp(15.0, 22.0);
+        let top = origin.y + row_rect.center().y - pill_h * 0.5;
+        let bottom = top + pill_h;
+        let mut run_min_x: Option<f32> = None;
+        let mut run_max_x: f32 = 0.0;
+
+        let flush_run = |min_x: &mut Option<f32>, max_x: f32, out: &mut Vec<egui::Shape>| {
+            if let Some(left_local) = min_x.take() {
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(origin.x + left_local - 2.0, top),
+                    egui::pos2(origin.x + max_x + 2.0, bottom),
+                );
+                if rect.width() > 3.0 {
+                    out.push(egui::Shape::rect_filled(rect, 4, fill));
+                    out.push(egui::Shape::rect_stroke(
+                        rect,
+                        4,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    ));
+                }
+            }
+        };
+
+        for glyph in &row.glyphs {
+            let sec = galley
+                .job
+                .sections
+                .iter()
+                .find(|s| s.byte_range.contains(&byte));
+            let is_pill_code = sec.is_some_and(|s| {
+                s.format.font_id.family == egui::FontFamily::Monospace
+                    && s.format.background == Color32::TRANSPARENT
+            });
+            if is_pill_code {
+                let g_rect = glyph.logical_rect();
+                let gx0 = row.pos.x + g_rect.min.x;
+                let gx1 = row.pos.x + g_rect.max.x;
+                match &mut run_min_x {
+                    Some(min_x) => {
+                        *min_x = min_x.min(gx0);
+                        run_max_x = run_max_x.max(gx1);
+                    }
+                    None => {
+                        run_min_x = Some(gx0);
+                        run_max_x = gx1;
+                    }
+                }
+            } else {
+                flush_run(&mut run_min_x, run_max_x, &mut shapes);
+            }
+            byte += glyph.chr.len_utf8();
+        }
+        flush_run(&mut run_min_x, run_max_x, &mut shapes);
+        if row.ends_with_newline {
+            byte += 1;
+        }
+    }
+    shapes
+}
+
 fn show_galley_with_find(
     ui: &mut Ui,
     galley: Arc<egui::Galley>,
     links: &[Link],
     active_byte: Option<usize>,
 ) {
+    let pill_slot = ui.painter().add(egui::Shape::Noop);
     let response = ui.add(egui::Label::new(galley.clone()).wrap().selectable(true));
     capture::offer(ui, &response, &galley.job.text);
     let origin = match galley.job.halign {
@@ -477,6 +559,10 @@ fn show_galley_with_find(
         egui::Align::Center => response.rect.center_top(),
         egui::Align::Max => response.rect.right_top(),
     };
+    let pills = paint_inline_code_pills(ui, &galley, origin);
+    if !pills.is_empty() {
+        ui.painter().set(pill_slot, egui::Shape::Vec(pills));
+    }
     if let Some(byte_start) = active_byte {
         record_find_match_rect(ui, &galley, origin, byte_start);
     }
@@ -714,11 +800,12 @@ fn show_events_with_media(
                 format.line_height = Some(21.0);
             }
             if code {
-                format.background = if ctx.style().visuals.dark_mode {
-                    Color32::from_white_alpha(8)
-                } else {
-                    Color32::from_black_alpha(8)
-                };
+                // Claude Code `.cds-inline-code`: neutral primary ink + rounded pill painted
+                // behind the glyphs (never neon purple text or sharp rectangular boxes).
+                if !link {
+                    format.color = crate::theme::palette(ctx).text;
+                }
+                format.background = Color32::TRANSPARENT;
             }
         }
         format
@@ -936,8 +1023,24 @@ fn show_events_with_media(
                     ui.add_space(2.0);
                 }
                 let block_width = ui.available_width().max(120.0);
+                let dark = ui.ctx().style().visuals.dark_mode;
+                let block_bg = if reply {
+                    if dark {
+                        Color32::from_rgb(20, 20, 19)
+                    } else {
+                        Color32::from_rgb(244, 243, 239)
+                    }
+                } else {
+                    colors.code_bg
+                };
+                let block_fg = if reply { colors.text } else { colors.code_text };
+                let header_bg = if dark {
+                    Color32::from_white_alpha(7)
+                } else {
+                    Color32::from_black_alpha(7)
+                };
                 egui::Frame::new()
-                    .fill(colors.code_bg)
+                    .fill(block_bg)
                     .stroke(egui::Stroke::new(1.0, colors.border))
                     .corner_radius(10)
                     .inner_margin(0)
@@ -946,7 +1049,7 @@ fn show_events_with_media(
                         ui.set_width(inner_w);
                         ui.spacing_mut().item_spacing.y = 0.0;
                         egui::Frame::new()
-                            .fill(colors.surface.gamma_multiply(0.55))
+                            .fill(header_bg)
                             .corner_radius(egui::CornerRadius {
                                 nw: 9,
                                 ne: 9,
@@ -1056,7 +1159,7 @@ fn show_events_with_media(
                                             let mut code_job = LayoutJob::simple_singleline(
                                                 text.to_owned(),
                                                 FontId::monospace(12.5),
-                                                colors.code_text,
+                                                block_fg,
                                             );
                                             code_job.wrap.max_width = f32::INFINITY;
                                             for sec in &mut code_job.sections {
@@ -1125,17 +1228,15 @@ fn show_events_with_media(
             Event::Text(_) | Event::Code(_) if capsule_link => {}
             Event::Code(text) => {
                 let start = job.text.len();
+                let is_styled_link = if reply {
+                    link.is_some()
+                } else {
+                    link.is_some() || local_file(&text)
+                };
                 job.append(
                     &text,
                     0.0,
-                    text_format(
-                        ui.ctx(),
-                        false,
-                        false,
-                        heading,
-                        true,
-                        link.is_some() || local_file(&text),
-                    ),
+                    text_format(ui.ctx(), false, false, heading, true, is_styled_link),
                 );
                 if let Some(url) = link
                     .as_deref()

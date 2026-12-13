@@ -59,7 +59,7 @@ impl Page {
     fn keywords(self) -> &'static str {
         match self {
             Self::General => {
-                "steer queue messages enter context compact tokens worker concurrency worktrees stale cleanup updates auto check download install"
+                "steer queue messages enter autocomplete ghost text suggestions context compact tokens worker concurrency worktrees stale cleanup updates auto check download install"
             }
             Self::Appearance => {
                 "layout sidebar inspector scale zoom reset dark light theme color styles midnight ivory forest sage plum rose classic neutral"
@@ -1056,6 +1056,19 @@ impl Pui {
                             self.prefs.settings.delivery.opposite().label()
                         ),
                     ));
+                },
+            );
+            separator(ui);
+            row(
+                ui,
+                "Inline text auto-complete",
+                "Show ghost-text prompt continuations in the composer (Tab or Right Arrow to accept, Option+Right for next word, Escape to dismiss).",
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut self.prefs.settings.text_autocomplete,
+                        "Inline text auto-complete",
+                    );
                 },
             );
         });

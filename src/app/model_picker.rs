@@ -184,14 +184,6 @@ fn menu_row(
     if selected || response.hovered() || response.has_focus() {
         ui.painter().rect_filled(response.rect, 5, colors.hover);
     }
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            response.rect.shrink(0.5),
-            5,
-            Stroke::new(1.0, colors.accent),
-            egui::StrokeKind::Inside,
-        );
-    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -753,12 +745,7 @@ impl Pui {
             colors.dim,
         );
         if response.has_focus() {
-            ui.painter().rect_stroke(
-                rect,
-                5,
-                Stroke::new(1.0, colors.accent),
-                egui::StrokeKind::Inside,
-            );
+            ui.painter().rect_filled(rect, 5, colors.hover);
         }
         response.widget_info(|| {
             egui::WidgetInfo::labeled(

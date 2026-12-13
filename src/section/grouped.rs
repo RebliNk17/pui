@@ -63,16 +63,8 @@ pub(super) fn show(
                     &section.title,
                 )
             });
-            if response.hovered() {
+            if response.hovered() || response.has_focus() {
                 ui.painter().rect_filled(rect.shrink(1.0), 5, colors.hover);
-            }
-            if response.has_focus() {
-                ui.painter().rect_stroke(
-                    rect.shrink(1.5),
-                    5,
-                    Stroke::new(1.0, colors.accent),
-                    egui::StrokeKind::Inside,
-                );
             }
             let icon = Rect::from_center_size(
                 rect.left_center() + egui::vec2(15.0, 0.0),

@@ -165,15 +165,13 @@ pub(super) fn list(ui: &mut Ui, events: &[Event<'static>], top_level: bool) {
             Event::Start(Tag::Item) => {
                 let list_depth = lists.len();
                 let list = lists.last_mut().unwrap();
-                if top_level && list_depth == 1 && list.number.is_some() && list.siblings > 0 {
-                    ui.add_space(4.0);
-                    let y = ui.cursor().top();
-                    ui.painter().hline(
-                        ui.max_rect().x_range(),
-                        y,
-                        egui::Stroke::new(1.0, theme::palette(ui.ctx()).border.gamma_multiply(0.5)),
-                    );
-                    ui.add_space(9.0);
+                if list.siblings > 0 {
+                    // Clean Claude-style breathing room between items without full-width <hr> rules.
+                    ui.add_space(if top_level && list_depth == 1 && list.number.is_some() {
+                        8.0
+                    } else {
+                        1.5
+                    });
                 }
                 let marker = list
                     .number

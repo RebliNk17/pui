@@ -127,6 +127,8 @@ pub(super) struct Settings {
     pub auto_deny_rules: Vec<String>,
     #[serde(default = "default_auto_fallback_prompt")]
     pub auto_fallback_prompt: bool,
+    #[serde(default = "default_text_autocomplete")]
+    pub text_autocomplete: bool,
     #[serde(default)]
     pub status_line_command: String,
     /// Runtime-only: the models the picker shows (configured providers minus
@@ -143,6 +145,9 @@ fn default_auto_check_updates() -> bool {
     true
 }
 fn default_auto_fallback_prompt() -> bool {
+    true
+}
+fn default_text_autocomplete() -> bool {
     true
 }
 pub(super) fn normalized_auto_rules(rules: &[String]) -> Vec<String> {
@@ -181,6 +186,7 @@ impl Default for Settings {
             auto_allow_rules: Vec::new(),
             auto_deny_rules: Vec::new(),
             auto_fallback_prompt: true,
+            text_autocomplete: true,
             status_line_command: String::new(),
             model_scope: None,
         }
