@@ -394,7 +394,7 @@ impl Pui {
             return;
         };
         let message = WaitingMessage {
-            text: self.outgoing_text(),
+            text: self.outgoing_text().trim().to_owned(),
             images: self.draft_images.images(),
             mode,
         };

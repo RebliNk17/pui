@@ -225,12 +225,33 @@ pub(super) fn button(
             Button::Danger => (colors.red, colors.bg, colors.red),
         }
     };
+    let wrap_mode =
+        if ui.layout().main_dir() == egui::Direction::LeftToRight && ui.layout().main_wrap() {
+            let pad_x = ui.spacing().button_padding.x * 2.0 + 8.0;
+            let single_line_w = ui
+                .fonts(|f| f.layout_no_wrap(label.to_owned(), FontId::proportional(12.0), text))
+                .size()
+                .x
+                + pad_x;
+            let row_max_w = ui.max_rect().width().max(80.0);
+            if single_line_w > ui.available_width() && ui.available_width() + 4.0 < row_max_w {
+                ui.end_row();
+            }
+            if single_line_w <= row_max_w {
+                egui::TextWrapMode::Extend
+            } else {
+                egui::TextWrapMode::Wrap
+            }
+        } else {
+            ui.style().wrap_mode.unwrap_or(egui::TextWrapMode::Extend)
+        };
     ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(label).size(12.0).color(text))
             .fill(fill)
             .stroke(Stroke::new(1.0, stroke))
             .corner_radius(7)
+            .wrap_mode(wrap_mode)
             .min_size(egui::vec2(0.0, 32.0)),
     )
 }
@@ -355,26 +376,42 @@ pub(super) fn option(
     let colors = theme::palette(ui.ctx());
     let response = egui::Frame::new()
         .fill(if selected {
-            colors.accent_bg
+            colors.accent_bg.gamma_multiply(0.72)
         } else {
             background(ui.ctx())
         })
         .stroke(Stroke::new(
             1.0,
             if selected {
-                colors.accent
+                colors.accent.gamma_multiply(0.55)
             } else {
                 border(ui.ctx())
             },
         ))
-        .corner_radius(7)
-        .inner_margin(10)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(title).size(12.5).color(colors.text)).wrap());
-            if !description.is_empty() {
-                ui.add(egui::Label::new(theme::small(ui, description)).wrap());
-            }
+            let full_w = ui.available_width();
+            ui.set_width(full_w);
+            ui.horizontal(|ui| {
+                let text_w = (full_w - if selected { 24.0 } else { 0.0 }).max(40.0);
+                ui.vertical(|ui| {
+                    ui.set_width(text_w);
+                    ui.set_max_width(text_w);
+                    ui.add(
+                        egui::Label::new(RichText::new(title).size(12.5).color(colors.text)).wrap(),
+                    );
+                    if !description.is_empty() {
+                        ui.add_space(2.0);
+                        ui.add(egui::Label::new(theme::small(ui, description)).wrap());
+                    }
+                });
+                if selected {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        icons::inline(ui, Icon::Check, colors.accent);
+                    });
+                }
+            });
         })
         .response;
     let response = ui.interact(response.rect, response.id.with("option"), Sense::click());

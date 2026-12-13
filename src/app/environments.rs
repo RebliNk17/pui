@@ -33,6 +33,52 @@ impl Environment {
     }
 }
 
+fn env_text_input(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    salt: &str,
+    hint: &str,
+    char_limit: usize,
+) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let focus_id = ui.make_persistent_id((salt, "focused"));
+    let was_focused = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(focus_id))
+        .unwrap_or(false);
+    let inner = egui::Frame::new()
+        .fill(prompt_ui::background(ui.ctx()))
+        .stroke(Stroke::new(
+            1.0,
+            if was_focused {
+                colors.accent.gamma_multiply(0.65)
+            } else {
+                prompt_ui::border(ui.ctx())
+            },
+        ))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            let width = ui.available_width().max(40.0);
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .id_salt(salt)
+                    .font(FontId::proportional(13.0))
+                    .frame(false)
+                    .margin(egui::Margin::ZERO)
+                    .vertical_align(Align::Center)
+                    .min_size(egui::vec2(width, 20.0))
+                    .desired_width(width)
+                    .char_limit(char_limit)
+                    .hint_text(RichText::new(hint).size(12.5).color(colors.dim)),
+            )
+        })
+        .inner;
+    let focused = inner.has_focus();
+    ui.ctx().data_mut(|d| d.insert_temp(focus_id, focused));
+    inner
+}
+
 #[derive(Clone, Default)]
 struct EnvDraft {
     editing_id: Option<String>,
@@ -968,15 +1014,16 @@ impl Pui {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(theme::small(ui, "Environment name"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.name)
-                            .id_salt("env-editor-name")
-                            .hint_text("e.g. Personal, Work, Open Source")
-                            .char_limit(80)
-                            .desired_width(ui.available_width()),
+                    ui.add_space(4.0);
+                    env_text_input(
+                        ui,
+                        &mut draft.name,
+                        "env-editor-name",
+                        "e.g. Personal, Work, Open Source",
+                        80,
                     );
 
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.label(theme::small(ui, "Pinned Git account"));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -987,6 +1034,7 @@ impl Pui {
                             }
                         });
                     });
+                    ui.add_space(4.0);
 
                     if prompt_ui::option(
                         ui,
@@ -1006,7 +1054,7 @@ impl Pui {
                         }
                     }
 
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.label(theme::small(
                             ui,
@@ -1025,6 +1073,7 @@ impl Pui {
                             }
                         });
                     });
+                    ui.add_space(4.0);
 
                     if draft.folders.is_empty() {
                         prompt_ui::note(
@@ -1037,8 +1086,8 @@ impl Pui {
                                 egui::Frame::new()
                                     .fill(prompt_ui::subtle(ui.ctx()))
                                     .stroke(Stroke::new(1.0, prompt_ui::border(ui.ctx())))
-                                    .corner_radius(7)
-                                    .inner_margin(8)
+                                    .corner_radius(8)
+                                    .inner_margin(egui::Margin::symmetric(12, 9))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(
@@ -1341,14 +1390,10 @@ impl Pui {
                         );
 
                         ui.label(theme::small(ui, "Account label"));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.label)
-                                .id_salt("acct-label")
-                                .hint_text("e.g. Personal, Work")
-                                .char_limit(64)
-                                .desired_width(ui.available_width()),
-                        );
+                        ui.add_space(3.0);
+                        env_text_input(ui, &mut d.label, "acct-label", "e.g. Personal, Work", 64);
 
+                        ui.add_space(6.0);
                         ui.label(theme::small(ui, "Provider"));
                         ui.horizontal_wrapped(|ui| {
                             for p in [
@@ -1368,42 +1413,41 @@ impl Pui {
                             }
                         });
 
+                        ui.add_space(6.0);
                         ui.label(theme::small(ui, "Host & username"));
+                        ui.add_space(3.0);
                         ui.columns(2, |cols| {
-                            cols[0].add(
-                                egui::TextEdit::singleline(&mut d.host)
-                                    .id_salt("acct-host")
-                                    .hint_text("github.com")
-                                    .char_limit(128)
-                                    .desired_width(cols[0].available_width()),
-                            );
-                            cols[1].add(
-                                egui::TextEdit::singleline(&mut d.username)
-                                    .id_salt("acct-user")
-                                    .hint_text("username (e.g. RebliNk17)")
-                                    .char_limit(128)
-                                    .desired_width(cols[1].available_width()),
+                            env_text_input(&mut cols[0], &mut d.host, "acct-host", "github.com", 128);
+                            env_text_input(
+                                &mut cols[1],
+                                &mut d.username,
+                                "acct-user",
+                                "username (e.g. RebliNk17)",
+                                128,
                             );
                         });
 
+                        ui.add_space(6.0);
                         ui.label(theme::small(ui, "Commit author name & email"));
+                        ui.add_space(3.0);
                         ui.columns(2, |cols| {
-                            cols[0].add(
-                                egui::TextEdit::singleline(&mut d.author_name)
-                                    .id_salt("acct-author-name")
-                                    .hint_text("Author name")
-                                    .char_limit(128)
-                                    .desired_width(cols[0].available_width()),
+                            env_text_input(
+                                &mut cols[0],
+                                &mut d.author_name,
+                                "acct-author-name",
+                                "Author name",
+                                128,
                             );
-                            cols[1].add(
-                                egui::TextEdit::singleline(&mut d.author_email)
-                                    .id_salt("acct-author-email")
-                                    .hint_text("author@example.com")
-                                    .char_limit(160)
-                                    .desired_width(cols[1].available_width()),
+                            env_text_input(
+                                &mut cols[1],
+                                &mut d.author_email,
+                                "acct-author-email",
+                                "author@example.com",
+                                160,
                             );
                         });
 
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label(theme::small(
                                 ui,
@@ -1422,12 +1466,13 @@ impl Pui {
                                 }
                             });
                         });
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.ssh_key_path)
-                                .id_salt("acct-ssh-key")
-                                .hint_text("~/.ssh/id_ed25519 (optional)")
-                                .char_limit(512)
-                                .desired_width(ui.available_width()),
+                        ui.add_space(3.0);
+                        env_text_input(
+                            ui,
+                            &mut d.ssh_key_path,
+                            "acct-ssh-key",
+                            "~/.ssh/id_ed25519 (optional)",
+                            512,
                         );
                         if let Some(snap) = &discovered
                             && !snap.ssh_keys.is_empty()

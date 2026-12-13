@@ -105,6 +105,7 @@ struct Preferences {
     color_styles: theme::Styles,
     agent_concurrency: usize,
     agent_tree: Vec<agents::AgentRecord>,
+    saved_background_tasks: background_tasks::SavedBackgroundTasks,
     hide_sidebar: bool,
     hide_inspector: bool,
     /// Set by "Don't ask again" on the Bypass confirmation; reset in Settings → Permissions.
@@ -1595,7 +1596,10 @@ impl Pui {
                         }
                         self.remember_model_catalog(&command);
                     }
-                    if user_message || (kind == "response" && command == "get_entries") {
+                    if user_message
+                        || (kind == "response"
+                            && matches!(command.as_str(), "get_entries" | "get_messages"))
+                    {
                         self.state.reconcile_pending_messages();
                     }
                     self.interrupt_response(&record_for_interrupt);
@@ -2024,8 +2028,20 @@ impl Pui {
         if self.try_submit_parallel_attempts() {
             return;
         }
+        let mut outgoing = self.outgoing_text().trim().to_owned();
+        if self.composer_rail.auto_worktree && self.workspace.is_git {
+            self.composer_rail.auto_worktree = false;
+            let base = if self.workspace.branch.is_empty() {
+                "HEAD"
+            } else {
+                self.workspace.branch.as_str()
+            };
+            outgoing = format!(
+                "[Worktree mode enabled: Before modifying files or running mutating commands, call `enter_worktree` to create and switch into an isolated Git worktree branched from `{base}`.]\n\n{outgoing}"
+            );
+        }
         let message = run_status::WaitingMessage {
-            text: self.outgoing_text().trim().to_owned(),
+            text: outgoing,
             images: self.draft_images.images(),
             mode,
         };
@@ -3335,6 +3351,7 @@ impl eframe::App for Pui {
                 &attention::Stored(self.attention.persisted()),
             );
             self.prefs.agent_tree = self.agent_records();
+            self.prefs.saved_background_tasks = self.snapshot_saved_background_tasks();
             self.prefs.chats.retain(|_, meta| !meta.is_empty());
             self.prefs.projects_view = self.projects;
             self.prefs.last_session = self.pending_session.clone().or_else(|| {

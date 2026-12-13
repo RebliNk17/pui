@@ -467,17 +467,9 @@ fn show_galley(ui: &mut Ui, galley: Arc<egui::Galley>, links: &[Link]) {
 /// Paint Claude-style rounded `.cds-inline-code` pills behind inline monospace runs
 /// whose `TextFormat.background` was left transparent (chat reply mode).
 fn paint_inline_code_pills(ui: &Ui, galley: &egui::Galley, origin: egui::Pos2) -> Vec<egui::Shape> {
-    let dark = ui.ctx().style().visuals.dark_mode;
-    let fill = if dark {
-        Color32::from_white_alpha(15)
-    } else {
-        Color32::from_black_alpha(13)
-    };
-    let border = if dark {
-        Color32::from_white_alpha(28)
-    } else {
-        Color32::from_black_alpha(28)
-    };
+    let colors = crate::theme::palette(ui.ctx());
+    let fill = colors.inline_code_bg;
+    let border = colors.inline_code_text.gamma_multiply(0.24);
     let stroke = egui::Stroke::new(0.75, border);
     let mut shapes = Vec::new();
 
@@ -688,6 +680,232 @@ fn format_with_heading(
         ..Default::default()
     }
 }
+
+fn is_code_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "fn" | "let"
+            | "mut"
+            | "pub"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "where"
+            | "match"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "loop"
+            | "in"
+            | "return"
+            | "break"
+            | "continue"
+            | "async"
+            | "await"
+            | "move"
+            | "use"
+            | "mod"
+            | "crate"
+            | "super"
+            | "self"
+            | "Self"
+            | "const"
+            | "static"
+            | "type"
+            | "unsafe"
+            | "as"
+            | "ref"
+            | "dyn"
+            | "function"
+            | "var"
+            | "class"
+            | "interface"
+            | "extends"
+            | "implements"
+            | "import"
+            | "export"
+            | "from"
+            | "default"
+            | "new"
+            | "try"
+            | "catch"
+            | "finally"
+            | "throw"
+            | "typeof"
+            | "instanceof"
+            | "void"
+            | "yield"
+            | "def"
+            | "lambda"
+            | "with"
+            | "pass"
+            | "raise"
+            | "except"
+            | "elif"
+            | "None"
+            | "True"
+            | "False"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
+            | "then"
+            | "fi"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+            | "local"
+    )
+}
+
+fn highlight_code_block(
+    text: &str,
+    language: &str,
+    colors: &crate::theme::Palette,
+    default_fg: Color32,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let font = FontId::monospace(12.5);
+    let lang = language
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_diff = matches!(lang.as_str(), "diff" | "patch");
+    let hash_comments = matches!(
+        lang.as_str(),
+        "sh" | "bash" | "zsh" | "shell" | "py" | "python" | "toml" | "yaml" | "yml" | "rb" | ""
+    );
+
+    let push_span = |job: &mut LayoutJob, slice: &str, color: Color32, italics: bool| {
+        if slice.is_empty() {
+            return;
+        }
+        job.append(
+            slice,
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color,
+                italics,
+                line_height: Some(19.0),
+                ..Default::default()
+            },
+        );
+    };
+
+    let lines: Vec<&str> = text.split('\n').collect();
+    for (line_idx, line) in lines.iter().enumerate() {
+        if line_idx > 0 {
+            push_span(&mut job, "\n", default_fg, false);
+        }
+        if is_diff {
+            let color = if line.starts_with('+') && !line.starts_with("+++") {
+                colors.green
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                colors.red
+            } else if line.starts_with("@@") {
+                colors.blue
+            } else {
+                default_fg
+            };
+            push_span(&mut job, line, color, false);
+            continue;
+        }
+
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        while i < len {
+            // Line comments (`//` or `#` at start / after whitespace).
+            if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                push_span(&mut job, &line[i..], colors.dim, true);
+                break;
+            }
+            if hash_comments && bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                push_span(&mut job, &line[i..], colors.dim, true);
+                break;
+            }
+            // String literals (`"..."`, `'...'`, `` `...` ``).
+            if matches!(bytes[i], b'"' | b'\'' | b'`') {
+                let quote = bytes[i];
+                let start = i;
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                push_span(&mut job, &line[start..i], colors.green, false);
+                continue;
+            }
+            // CLI flags (`--flag`, `-f`) after start or whitespace.
+            if bytes[i] == b'-'
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+                && i + 1 < len
+                && (bytes[i + 1] == b'-' || bytes[i + 1].is_ascii_alphabetic())
+            {
+                let start = i;
+                i += 1;
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
+                {
+                    i += 1;
+                }
+                push_span(&mut job, &line[start..i], colors.amber, false);
+                continue;
+            }
+            // Numbers.
+            if bytes[i].is_ascii_digit()
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            {
+                let start = i;
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_'))
+                {
+                    i += 1;
+                }
+                push_span(&mut job, &line[start..i], colors.amber, false);
+                continue;
+            }
+            // Identifiers / keywords / PascalCase types.
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &line[start..i];
+                let color = if is_code_keyword(word) {
+                    colors.accent
+                } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && word.chars().any(|c| c.is_ascii_lowercase())
+                {
+                    colors.blue
+                } else {
+                    default_fg
+                };
+                push_span(&mut job, word, color, false);
+                continue;
+            }
+            // Advance one UTF-8 char for operators/punctuation/non-ASCII.
+            let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+            push_span(&mut job, &line[i..i + ch_len], default_fg, false);
+            i += ch_len;
+        }
+    }
+    job
+}
+
 fn terminal_command_id() -> egui::Id {
     egui::Id::new("pui-markdown-run-in-terminal")
 }
@@ -796,16 +1014,29 @@ fn show_events_with_media(
                        link| {
         let mut format = format_with_heading(ctx, bold, italic, heading_level, code, link);
         if reply {
+            let dark = ctx.style().visuals.dark_mode;
             if heading_level.is_none() {
                 format.line_height = Some(21.0);
             }
             if code {
-                // Claude Code `.cds-inline-code`: neutral primary ink + rounded pill painted
-                // behind the glyphs (never neon purple text or sharp rectangular boxes).
                 if !link {
-                    format.color = crate::theme::palette(ctx).text;
+                    format.color = crate::theme::palette(ctx).inline_code_text;
                 }
                 format.background = Color32::TRANSPARENT;
+            } else if !link {
+                if bold || heading_level.is_some() {
+                    format.color = if dark {
+                        Color32::from_rgb(247, 247, 250)
+                    } else {
+                        Color32::from_rgb(18, 18, 17)
+                    };
+                } else {
+                    format.color = crate::theme::palette(ctx).text.gamma_multiply(if dark {
+                        0.87
+                    } else {
+                        0.93
+                    });
+                }
             }
         }
         format
@@ -1069,7 +1300,13 @@ fn show_events_with_media(
                                             lang_label
                                         })
                                         .font(FontId::monospace(11.0))
-                                        .color(colors.muted),
+                                        .color(
+                                            if lang_label.is_empty() {
+                                                colors.muted
+                                            } else {
+                                                colors.inline_code_text
+                                            },
+                                        ),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -1156,15 +1393,9 @@ fn show_events_with_media(
                                         .id_salt(ui.next_auto_id())
                                         .show(ui, |ui| {
                                             let text = code_text.trim_end();
-                                            let mut code_job = LayoutJob::simple_singleline(
-                                                text.to_owned(),
-                                                FontId::monospace(12.5),
-                                                block_fg,
+                                            let code_job = highlight_code_block(
+                                                text, &language, colors, block_fg,
                                             );
-                                            code_job.wrap.max_width = f32::INFINITY;
-                                            for sec in &mut code_job.sections {
-                                                sec.format.line_height = Some(19.0);
-                                            }
                                             let response =
                                                 ui.add(egui::Label::new(code_job).selectable(true));
                                             capture::offer(ui, &response, text);

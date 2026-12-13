@@ -925,16 +925,7 @@ fn render_wrap_up_box(ui: &mut egui::Ui, wrap_up: &WrapUpBox, can_send: bool) ->
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 for (idx, opt) in wrap_up.options.iter().enumerate() {
-                    if ui
-                        .push_id(("turn-ux-wrap-opt", idx), |ui| {
-                            prompt_ui::button(
-                                ui,
-                                &opt.label,
-                                prompt_ui::Button::Secondary,
-                                can_send,
-                            )
-                        })
-                        .inner
+                    if prompt_ui::button(ui, &opt.label, prompt_ui::Button::Secondary, can_send)
                         .clicked()
                     {
                         event = WrapUpEvent::Reply(idx);
@@ -1508,7 +1499,7 @@ mod tests {
     #[test]
     fn turn_ux_renders_cleanly_in_light_dark_themes_and_narrow_widths() {
         for mode in [theme::Theme::Light, theme::Theme::Dark] {
-            for size in [Vec2::new(360.0, 680.0), Vec2::new(760.0, 680.0)] {
+            for size in [Vec2::new(360.0, 760.0), Vec2::new(760.0, 760.0)] {
                 let ctx = egui::Context::default();
                 theme::install(&ctx);
                 mode.apply(&ctx);
@@ -1537,8 +1528,10 @@ mod tests {
                         "recap": "Implemented the plan strip, wrap-up card, and proposal cards with per-chat persistence.",
                         "question": "Ready to run the full validation suite?",
                         "options": [
-                            { "label": "Run tests" },
-                            { "label": "Review changes" }
+                            { "label": "Build Option 1 + fix gap" },
+                            { "label": "Build Option 2 + fix gap" },
+                            { "label": "Build Option 3 + fix gap" },
+                            { "label": "Fix bottom gap only first" }
                         ]
                     }),
                 )
@@ -1561,7 +1554,8 @@ mod tests {
                 for needle in [
                     "1/4",
                     "Inspect RPC bridge",
-                    "Run tests",
+                    "Build Option 1 + fix gap",
+                    "Fix bottom gap only first",
                     "Benchmark startup time",
                     "Start new session",
                     "Do it here",
@@ -1574,6 +1568,10 @@ mod tests {
                     assert!(
                         rect.left() >= screen.left() - 1.0 && rect.right() <= screen.right() + 1.0,
                         "{needle:?} horizontal overflow {rect:?} outside {screen:?} in {mode:?} at {size:?}"
+                    );
+                    assert!(
+                        rect.height() <= 40.0,
+                        "{needle:?} squished vertically ({rect:?}) instead of wrapping row in {mode:?} at {size:?}"
                     );
                 }
             }

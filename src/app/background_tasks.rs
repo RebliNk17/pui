@@ -25,6 +25,62 @@ const MAX_RETAINED_SHELLS: usize = 256;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const REPORT_TAIL_CHARS: usize = 4000;
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SavedBgTool {
+    pub name: String,
+    pub path: String,
+    pub command: String,
+    pub failed: bool,
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SavedBgAgent {
+    pub id: String,
+    pub root_session: PathBuf,
+    pub nested_parent: Option<String>,
+    pub name: String,
+    pub task: String,
+    pub cwd: PathBuf,
+    pub access: String,
+    pub model: Option<String>,
+    pub status: String,
+    pub stopped: bool,
+    pub result: Option<String>,
+    pub failure: Option<String>,
+    pub created_ms: Option<u64>,
+    pub finished_ms: Option<u64>,
+    pub tokens: u64,
+    pub tools: Vec<SavedBgTool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SavedBgShell {
+    pub id: String,
+    pub root_session: PathBuf,
+    pub nested_owner: Option<String>,
+    pub title: String,
+    pub command: String,
+    pub cwd: PathBuf,
+    pub exit_code: Option<i32>,
+    pub stopped: bool,
+    pub output: String,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub started_ms: u64,
+    pub finished_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SavedBackgroundTasks {
+    pub agents: Vec<SavedBgAgent>,
+    pub shells: Vec<SavedBgShell>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShellStatus {
     Running,
@@ -136,6 +192,7 @@ pub(super) struct BackgroundTasks {
     pub(super) workflows: Vec<workflow::DynamicWorkflow>,
     next_workflow: u64,
     pub(super) workflow_waits: Vec<workflow::DynamicWorkflowWait>,
+    last_reconciled: Option<(String, PathBuf)>,
 }
 
 impl Default for BackgroundTasks {
@@ -155,6 +212,7 @@ impl Default for BackgroundTasks {
             workflows: Vec::new(),
             next_workflow: 0,
             workflow_waits: Vec::new(),
+            last_reconciled: None,
         }
     }
 }
@@ -880,6 +938,7 @@ impl Pui {
     }
 
     pub(super) fn poll_background_tasks(&mut self) {
+        self.reconcile_saved_background_tasks();
         let mut notifications: Vec<(String, String)> = Vec::new();
         for shell in &mut self.background_tasks.shells {
             let Some(rx) = shell.rx.take() else {
@@ -1064,6 +1123,7 @@ impl Pui {
         for node in self.agents.nodes.values_mut() {
             node.children.retain(|c| !remove_set.contains(c));
         }
+        let mut removed_shells = BTreeSet::new();
         self.background_tasks.shells.retain(|s| {
             let removable = !s.status.is_running()
                 && s.rx.is_none()
@@ -1073,8 +1133,372 @@ impl Pui {
                     .is_none_or(|wf| remove_wfs.contains(wf));
             if removable {
                 self.background_tasks.expanded_shells.remove(&s.id);
+                removed_shells.insert(s.id.clone());
             }
             !removable
         });
+        self.prefs
+            .saved_background_tasks
+            .agents
+            .retain(|a| !remove_set.contains(&a.id));
+        self.prefs
+            .saved_background_tasks
+            .shells
+            .retain(|s| !removed_shells.contains(&s.id));
+    }
+
+    fn session_path_for_root(&self, root_id: &str) -> Option<PathBuf> {
+        if root_id == self.agents.active {
+            if let Some(sf) = self.state.session_file.as_deref().filter(|s| !s.is_empty()) {
+                return Some(PathBuf::from(sf));
+            }
+        }
+        if let Some(sf) = self
+            .agents
+            .parked
+            .get(root_id)
+            .and_then(|c| c.state.session_file.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(PathBuf::from(sf));
+        }
+        self.agents
+            .nodes
+            .get(root_id)
+            .and_then(|n| n.path.clone())
+            .filter(|p| !p.as_os_str().is_empty())
+    }
+
+    pub(super) fn snapshot_saved_background_tasks(&self) -> SavedBackgroundTasks {
+        const MAX_SAVED_ITEMS: usize = 128;
+        const MAX_SAVED_SHELL_BYTES: usize = 16 * 1024;
+        let to_ms = |t: SystemTime| -> u64 {
+            t.duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        };
+        let mut agents_map: std::collections::BTreeMap<String, SavedBgAgent> = self
+            .prefs
+            .saved_background_tasks
+            .agents
+            .iter()
+            .cloned()
+            .map(|a| (a.id.clone(), a))
+            .collect();
+        for node in self.agents.nodes.values() {
+            if !node.background || node.workflow_id.is_some() || is_node_running(node) {
+                continue;
+            }
+            let root_id = self.background_root_for(&node.id);
+            let Some(root_session) = self.session_path_for_root(&root_id) else {
+                continue;
+            };
+            let nested_parent = node.parent.as_ref().filter(|p| *p != &root_id).cloned();
+            let chat = self.agents.parked.get(&node.id);
+            let reply = node
+                .result
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    chat.and_then(|c| {
+                        let parts: Vec<&str> = c
+                            .state
+                            .messages
+                            .iter()
+                            .filter(|m| m.role == "assistant")
+                            .map(|m| m.text.trim())
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        (!parts.is_empty()).then(|| parts.join("\n\n"))
+                    })
+                });
+            let tools = chat
+                .map(|c| {
+                    c.state
+                        .messages
+                        .iter()
+                        .flat_map(|m| &m.tools)
+                        .take(64)
+                        .map(|t| SavedBgTool {
+                            name: t.name.clone(),
+                            path: t.path.clone(),
+                            command: t.command.clone(),
+                            failed: t.failed,
+                            duration_ms: t.duration_ms,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            agents_map.insert(
+                node.id.clone(),
+                SavedBgAgent {
+                    id: node.id.clone(),
+                    root_session,
+                    nested_parent,
+                    name: node.name.clone(),
+                    task: node.task.clone(),
+                    cwd: node.cwd.clone(),
+                    access: node.access.clone(),
+                    model: node.model.clone(),
+                    status: node.status.clone(),
+                    stopped: node.stopped && node.result.is_none() && node.failure.is_none(),
+                    result: reply,
+                    failure: node.failure.clone(),
+                    created_ms: node.created.map(to_ms),
+                    finished_ms: node.finished_at.map(to_ms),
+                    tokens: self.agent_tokens_for(&node.id),
+                    tools,
+                },
+            );
+        }
+        let mut agents: Vec<SavedBgAgent> = agents_map.into_values().collect();
+        agents.sort_by_key(|a| a.finished_ms.or(a.created_ms).unwrap_or(0));
+        if agents.len() > MAX_SAVED_ITEMS {
+            agents.drain(..agents.len() - MAX_SAVED_ITEMS);
+        }
+
+        let mut shells_map: std::collections::BTreeMap<String, SavedBgShell> = self
+            .prefs
+            .saved_background_tasks
+            .shells
+            .iter()
+            .cloned()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        for shell in &self.background_tasks.shells {
+            if shell.status.is_running() || shell.workflow_id.is_some() {
+                continue;
+            }
+            let Some(root_session) = self.session_path_for_root(&shell.root) else {
+                continue;
+            };
+            let nested_owner = (shell.owner != shell.root).then(|| shell.owner.clone());
+            let (exit_code, stopped) = match shell.status {
+                ShellStatus::Completed => (Some(0), false),
+                ShellStatus::Failed(code) => (code, false),
+                ShellStatus::Stopped => (None, true),
+                ShellStatus::Running => continue,
+            };
+            let (output, truncated) = if shell.output.len() > MAX_SAVED_SHELL_BYTES {
+                let mut start = shell.output.len() - MAX_SAVED_SHELL_BYTES;
+                while start < shell.output.len() && !shell.output.is_char_boundary(start) {
+                    start += 1;
+                }
+                (shell.output[start..].to_owned(), true)
+            } else {
+                (shell.output.clone(), shell.truncated)
+            };
+            shells_map.insert(
+                shell.id.clone(),
+                SavedBgShell {
+                    id: shell.id.clone(),
+                    root_session,
+                    nested_owner,
+                    title: shell.title.clone(),
+                    command: shell.command.clone(),
+                    cwd: shell.cwd.clone(),
+                    exit_code,
+                    stopped,
+                    output,
+                    truncated,
+                    error: shell.error.clone(),
+                    started_ms: to_ms(shell.started),
+                    finished_ms: shell
+                        .finished
+                        .map(to_ms)
+                        .unwrap_or_else(|| to_ms(shell.started)),
+                },
+            );
+        }
+        let mut shells: Vec<SavedBgShell> = shells_map.into_values().collect();
+        shells.sort_by_key(|s| s.finished_ms);
+        if shells.len() > MAX_SAVED_ITEMS {
+            shells.drain(..shells.len() - MAX_SAVED_ITEMS);
+        }
+
+        SavedBackgroundTasks { agents, shells }
+    }
+
+    pub(super) fn reconcile_saved_background_tasks(&mut self) {
+        if self.prefs.saved_background_tasks.agents.is_empty()
+            && self.prefs.saved_background_tasks.shells.is_empty()
+        {
+            return;
+        }
+        for saved in &self.prefs.saved_background_tasks.agents {
+            if let Some(num) = saved.id.strip_prefix("agent-").and_then(|n| n.parse().ok()) {
+                self.agents.next = self.agents.next.max(num);
+            }
+        }
+        for saved in &self.prefs.saved_background_tasks.shells {
+            if let Some(num) = saved
+                .id
+                .strip_prefix("bg-shell-")
+                .and_then(|n| n.parse().ok())
+            {
+                self.background_tasks.next_shell = self.background_tasks.next_shell.max(num);
+            }
+        }
+        let active = self.agents.active.clone();
+        if active.is_empty() {
+            return;
+        }
+        let Some(active_session) = self.session_path_for_root(&active) else {
+            return;
+        };
+        let key = (active.clone(), active_session.clone());
+        if self.background_tasks.last_reconciled.as_ref() == Some(&key) {
+            return;
+        }
+        self.background_tasks.last_reconciled = Some(key);
+
+        let from_ms =
+            |ms: u64| -> SystemTime { SystemTime::UNIX_EPOCH + Duration::from_millis(ms) };
+        let matching_agents: Vec<SavedBgAgent> = self
+            .prefs
+            .saved_background_tasks
+            .agents
+            .iter()
+            .filter(|a| sidebar_tree::same_path(&a.root_session, &active_session))
+            .cloned()
+            .collect();
+
+        for saved in matching_agents {
+            let parent_id = saved
+                .nested_parent
+                .clone()
+                .unwrap_or_else(|| active.clone());
+            if let Some(existing) = self.agents.nodes.get_mut(&saved.id) {
+                if saved.nested_parent.is_none() {
+                    existing.parent = Some(active.clone());
+                }
+            } else {
+                let mut chat = agents::Chat::default();
+                if saved.tokens > 0 {
+                    chat.state.tokens = json!({ "total": saved.tokens });
+                }
+                if saved.result.is_some() || !saved.tools.is_empty() {
+                    chat.state.messages.push(protocol::Message {
+                        role: "assistant".into(),
+                        text: saved.result.clone().unwrap_or_default(),
+                        tools: saved
+                            .tools
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, t)| protocol::Tool {
+                                id: format!("saved-tool-{idx}"),
+                                name: t.name.clone(),
+                                path: t.path.clone(),
+                                command: t.command.clone(),
+                                failed: t.failed,
+                                finished: true,
+                                duration_ms: t.duration_ms,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    });
+                }
+                self.agents.parked.insert(saved.id.clone(), chat);
+                self.agents.nodes.insert(
+                    saved.id.clone(),
+                    agents::Node {
+                        id: saved.id.clone(),
+                        parent: Some(parent_id.clone()),
+                        name: saved.name,
+                        cwd: saved.cwd,
+                        path: None,
+                        access: if saved.access.is_empty() {
+                            "read-only".into()
+                        } else {
+                            saved.access
+                        },
+                        permission: None,
+                        status: if saved.status.is_empty() {
+                            "Idle".into()
+                        } else {
+                            saved.status
+                        },
+                        last_activity: saved.finished_ms.map(from_ms),
+                        created: saved.created_ms.map(from_ms),
+                        children: Vec::new(),
+                        stopped: saved.stopped,
+                        reported: true,
+                        needs_report: false,
+                        settled: true,
+                        launch: None,
+                        failure: saved.failure,
+                        result: saved.result,
+                        report_summary: None,
+                        task: saved.task,
+                        depends: Vec::new(),
+                        setup: None,
+                        worktree: None,
+                        cloud_host: None,
+                        cloud_repo: None,
+                        background: true,
+                        workflow_id: None,
+                        model: saved.model,
+                        finished_at: saved.finished_ms.map(from_ms),
+                    },
+                );
+            }
+            if let Some(parent_node) = self.agents.nodes.get_mut(&parent_id)
+                && !parent_node.children.contains(&saved.id)
+            {
+                parent_node.children.push(saved.id);
+            }
+        }
+
+        let matching_shells: Vec<SavedBgShell> = self
+            .prefs
+            .saved_background_tasks
+            .shells
+            .iter()
+            .filter(|s| sidebar_tree::same_path(&s.root_session, &active_session))
+            .cloned()
+            .collect();
+        for saved in matching_shells {
+            let owner_id = saved.nested_owner.clone().unwrap_or_else(|| active.clone());
+            if let Some(existing) = self
+                .background_tasks
+                .shells
+                .iter_mut()
+                .find(|s| s.id == saved.id)
+            {
+                existing.root = active.clone();
+                if saved.nested_owner.is_none() {
+                    existing.owner = active.clone();
+                }
+            } else {
+                let status = if saved.stopped {
+                    ShellStatus::Stopped
+                } else if saved.error.is_some() || saved.exit_code != Some(0) {
+                    ShellStatus::Failed(saved.exit_code)
+                } else {
+                    ShellStatus::Completed
+                };
+                self.background_tasks.shells.push(ShellTask {
+                    id: saved.id,
+                    owner: owner_id,
+                    root: active.clone(),
+                    workflow_id: None,
+                    title: saved.title,
+                    command: saved.command,
+                    cwd: saved.cwd,
+                    started: from_ms(saved.started_ms),
+                    finished: Some(from_ms(saved.finished_ms)),
+                    status,
+                    output: saved.output,
+                    truncated: saved.truncated,
+                    error: saved.error,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    rx: None,
+                    notified: true,
+                });
+            }
+        }
     }
 }

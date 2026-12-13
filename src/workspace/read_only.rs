@@ -100,6 +100,15 @@ pub(super) fn checkout_filters_disabled(
 ) -> Result<(), String> {
     filter_check(root, cancel, deadline, true)
 }
+fn is_canonical_git_lfs(key: &str, value: &str) -> bool {
+    matches!(
+        (key.trim(), value.trim()),
+        ("filter.lfs.clean", "git-lfs clean -- %f")
+            | ("filter.lfs.smudge", "git-lfs smudge -- %f")
+            | ("filter.lfs.process", "git-lfs filter-process")
+    )
+}
+
 fn filter_check(
     root: &Path,
     cancel: &AtomicBool,
@@ -111,25 +120,30 @@ fn filter_check(
     } else {
         "^filter\\..*\\.(clean|process)$"
     };
-    let (names, exit) = run(
-        command(root).args([
-            "config",
-            "--includes",
-            "--null",
-            "--name-only",
-            "--get-regexp",
-            pattern,
-        ]),
+    let (raw, exit) = run(
+        command(root).args(["config", "--includes", "--null", "--get-regexp", pattern]),
         cancel,
         deadline,
         4096,
         "Git filter configuration read",
         "Git filter configuration exceeds 4 KiB. Working-tree inspection is unavailable.",
     )?;
-    if exit.code() == Some(1) && names.is_empty() {
+    if exit.code() == Some(1) && raw.is_empty() {
         return Ok(());
     }
-    if exit.success() && !names.is_empty() {
+    if exit.success() {
+        let all_lfs = std::str::from_utf8(&raw).ok().is_some_and(|text| {
+            text.split('\0')
+                .filter(|entry| !entry.is_empty())
+                .all(|entry| {
+                    entry
+                        .split_once('\n')
+                        .is_some_and(|(k, v)| is_canonical_git_lfs(k, v))
+                })
+        });
+        if all_lfs {
+            return Ok(());
+        }
         if checkout {
             return Err("Git clean/smudge/process filters are configured. Branch switching is unavailable because checkout filters can execute commands.".into());
         }

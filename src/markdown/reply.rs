@@ -15,9 +15,14 @@ impl Item {
         }
         let marker_len = self.marker.len();
         let mut marked = LayoutJob::default();
-        let mut marker_format = format(ui.ctx(), false, false, false, false, false);
+        let ordered = self
+            .marker
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit());
+        let mut marker_format = format(ui.ctx(), ordered, false, false, false, false);
         marker_format.line_height = Some(21.0);
-        marker_format.color = theme::palette(ui.ctx()).muted;
+        marker_format.color = theme::palette(ui.ctx()).accent.gamma_multiply(0.92);
         marked.append(&self.marker, 0.0, marker_format);
         marked.text.push_str(&job.text);
         marked

@@ -74,7 +74,7 @@ impl PendingMessage {
     }
 
     pub(crate) fn matches_content(&self, text: &str, images: &[crate::media::Attachment]) -> bool {
-        self.text == text
+        self.text.trim_end() == text.trim_end()
             && self.images.len() == images.len()
             && self.images.iter().zip(images).all(|(a, b)| {
                 // Pi normalizes inline images before emitting the canonical user
@@ -585,6 +585,7 @@ impl State {
                                 .map(Vec::as_slice)
                                 .unwrap_or_default(),
                         );
+                        self.reconcile_pending_messages();
                     }
                     "get_commands" => {
                         self.commands = data["commands"]

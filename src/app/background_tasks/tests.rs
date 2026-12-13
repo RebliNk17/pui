@@ -1208,3 +1208,59 @@ fn subagent_detail_shortens_worktree_paths_never_collides_with_duration_and_show
         "truncated tool label ({long_row:?}) must not overlap duration ({dur_same_row:?})"
     );
 }
+
+#[test]
+fn finished_background_tasks_persist_across_restart_under_new_agent_id_and_clear_cleanly() {
+    let (_ctx, mut app) = test_app();
+    let root = app.agents.active.clone();
+    let session_path =
+        std::env::temp_dir().join(format!("pui-bg-persist-{}.jsonl", uuid::Uuid::new_v4()));
+    app.state.session_file = Some(session_path.to_string_lossy().into_owned());
+
+    let bg_res = app
+        .agent_control(
+            &root,
+            &json!({
+                "action": "spawn_background",
+                "name": "Audit runtime bundle",
+                "task": "Verify Pi 1.10.0 notices.",
+                "access": "read-only"
+            }),
+        )
+        .expect("spawn bg");
+    let bg_id = bg_res["agent_id"].as_str().unwrap().to_owned();
+    {
+        let node = app.agents.nodes.get_mut(&bg_id).unwrap();
+        node.settled = true;
+        node.reported = true;
+        node.status = "Idle".into();
+        node.result = Some("All 121 runtime notices verified.".into());
+        node.finished_at = Some(SystemTime::now());
+    }
+    assert_eq!(app.active_background_counts(), (0, 1));
+
+    let saved = app.snapshot_saved_background_tasks();
+    assert_eq!(saved.agents.len(), 1);
+
+    // Simulate closing and reopening Pui where the same session `.jsonl` gets a fresh `agent-1` ID.
+    let (_ctx2, mut relaunched) = test_app();
+    relaunched.prefs.saved_background_tasks =
+        serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+    relaunched.state.session_file = Some(session_path.to_string_lossy().into_owned());
+    relaunched.poll_background_tasks();
+
+    assert_eq!(
+        relaunched.active_background_counts(),
+        (0, 1),
+        "Finished background task restored under active chat after relaunch"
+    );
+    assert_eq!(
+        relaunched.agents.nodes[&bg_id].result.as_deref(),
+        Some("All 121 runtime notices verified.")
+    );
+
+    // Clearing finished tasks removes it both in memory and from saved preferences.
+    relaunched.clear_finished_background_tasks();
+    assert_eq!(relaunched.active_background_counts(), (0, 0));
+    assert!(relaunched.prefs.saved_background_tasks.agents.is_empty());
+}

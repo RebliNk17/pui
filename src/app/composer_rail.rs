@@ -4,6 +4,10 @@ use std::{
     io::Read,
     path::Path,
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -12,6 +16,11 @@ const STATUS_LINE_MAX_BYTES: u64 = 4096;
 const STATUS_LINE_MAX_CHARS: usize = 120;
 const STATUS_LINE_MIN_INTERVAL: Duration = Duration::from_millis(300);
 
+enum ComposerGitDone {
+    BranchSwitched,
+    WorktreeCreated(PathBuf),
+}
+
 #[derive(Default)]
 pub(super) struct ComposerRail {
     pub(super) status_line_text: Option<String>,
@@ -19,6 +28,20 @@ pub(super) struct ComposerRail {
     status_line_dirty: bool,
     status_line_last_run: Option<Instant>,
     rx: Option<(PathBuf, String, Receiver<Option<String>>)>,
+    pub(super) auto_worktree: bool,
+    pub(super) branch_popup_open: bool,
+    branch_focus_search: bool,
+    pub(super) branch_query: String,
+    creating_branch: bool,
+    new_branch_name: String,
+    focus_new_branch: bool,
+    branches_root: Option<PathBuf>,
+    branches_rx:
+        Option<workspace::read_only::Request<Result<workspace::branches::Snapshot, String>>>,
+    pub(super) branches_snapshot: Option<workspace::branches::Snapshot>,
+    branches_error: Option<String>,
+    git_op_rx: Option<Receiver<Result<ComposerGitDone, String>>>,
+    git_op_error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -274,6 +297,66 @@ impl Pui {
     }
 
     pub(super) fn poll_composer_rail(&mut self) {
+        if let Some(rx) = &self.composer_rail.branches_rx {
+            match rx.try_recv() {
+                Ok(Ok(snapshot)) => {
+                    self.composer_rail.branches_snapshot = Some(snapshot);
+                    self.composer_rail.branches_error = None;
+                    self.composer_rail.branches_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.composer_rail.branches_error = Some(err);
+                    self.composer_rail.branches_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.composer_rail.branches_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let git_done = self
+            .composer_rail
+            .git_op_rx
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Git operation interrupted.".into()))
+                }
+            });
+        if let Some(done) = git_done {
+            self.composer_rail.git_op_rx = None;
+            match done {
+                Ok(ComposerGitDone::BranchSwitched) => {
+                    self.composer_rail.git_op_error = None;
+                    self.composer_rail.branch_popup_open = false;
+                    self.composer_rail.creating_branch = false;
+                    self.composer_rail.new_branch_name.clear();
+                    self.composer_rail.branch_query.clear();
+                    egui::Popup::close_id(&self.ctx, egui::Id::new("composer-rail-branch-popup"));
+                    self.changes.invalidate();
+                    self.refresh_workspace();
+                }
+                Ok(ComposerGitDone::WorktreeCreated(wt_path)) => {
+                    self.composer_rail.git_op_error = None;
+                    self.composer_rail.branch_popup_open = false;
+                    self.composer_rail.auto_worktree = false;
+                    egui::Popup::close_id(&self.ctx, egui::Id::new("composer-rail-branch-popup"));
+                    let chips = std::mem::take(&mut self.context_chips);
+                    let draft = std::mem::take(&mut self.draft);
+                    let images = std::mem::take(&mut self.draft_images);
+                    self.start_chat_in(wt_path);
+                    self.draft = draft;
+                    self.context_chips = chips;
+                    self.draft_images = images;
+                }
+                Err(err) => {
+                    self.composer_rail.git_op_error = Some(err);
+                }
+            }
+        }
+
         let cmd = self.prefs.settings.normalized_status_line_command();
         if let Some((ref cwd, ref key_cmd, ref rx)) = self.composer_rail.rx {
             match rx.try_recv() {
@@ -410,6 +493,7 @@ impl Pui {
         }
 
         let mut action = None;
+        let mut branch_pill_resp: Option<egui::Response> = None;
         let gap = 6.0_f32;
         ui.horizontal(|ui| {
             ui.set_height(22.0);
@@ -419,21 +503,58 @@ impl Pui {
             if let Some(ref branch_name) = branch
                 && remaining >= 48.0
             {
-                let tip = format!("Branch {branch_name} · Click to open Changes & branch switcher");
+                let tip = if self.composer_rail.auto_worktree {
+                    format!(
+                        "Branch {branch_name} · Worktree mode armed (agent will call enter_worktree on send) · Click to switch branch or configure worktree"
+                    )
+                } else {
+                    format!(
+                        "Branch {branch_name} · Click to switch branch, create branch, or enable worktree isolation"
+                    )
+                };
                 let a11y = format!("Branch {branch_name}");
+                let (icon_color, segments): (Color32, Vec<(&str, Color32)>) =
+                    if self.composer_rail.auto_worktree {
+                        (
+                            colors.accent,
+                            vec![
+                                (branch_name.as_str(), colors.text),
+                                (" · Worktree", colors.accent),
+                            ],
+                        )
+                    } else {
+                        (colors.muted, vec![(branch_name.as_str(), colors.text)])
+                    };
                 let (used, resp) = draw_rail_pill(
                     ui,
                     "rail-branch",
-                    Some((Icon::Branch, colors.muted)),
-                    &[(branch_name, colors.text)],
+                    Some((Icon::Branch, icon_color)),
+                    &segments,
                     &tip,
                     &a11y,
-                    false,
+                    self.composer_rail.branch_popup_open || self.composer_rail.auto_worktree,
                     true,
-                    remaining.min(180.0),
+                    remaining.min(220.0),
                 );
-                if resp.is_some_and(|r| r.clicked()) {
-                    action = Some(RailAction::OpenBranches);
+                if let Some(r) = resp {
+                    if r.clicked() {
+                        if self.workspace.is_git {
+                            let popup_id = egui::Id::new("composer-rail-branch-popup");
+                            if self.composer_rail.branch_popup_open {
+                                self.composer_rail.branch_popup_open = false;
+                                egui::Popup::close_id(ctx, popup_id);
+                            } else {
+                                self.composer_rail.branch_popup_open = true;
+                                self.composer_rail.branch_focus_search = true;
+                                self.composer_rail.git_op_error = None;
+                                self.start_composer_branch_load(ctx);
+                                egui::Popup::open_id(ctx, popup_id);
+                            }
+                        } else {
+                            action = Some(RailAction::OpenBranches);
+                        }
+                    }
+                    branch_pill_resp = Some(r);
                 }
                 if used > 0.0 {
                     remaining = (remaining - used - gap).max(0.0);
@@ -555,6 +676,15 @@ impl Pui {
         });
         ui.add_space(5.0);
 
+        if let Some(pill_resp) = branch_pill_resp
+            && self.composer_rail.branch_popup_open
+            && self.workspace.is_git
+        {
+            if let Some(pop_action) = self.show_composer_branch_popup(ctx, &pill_resp) {
+                action = Some(pop_action);
+            }
+        }
+
         if let Some(action) = action {
             self.kanban.open = false;
             self.automation.open = false;
@@ -605,6 +735,566 @@ impl Pui {
                 }
             }
         }
+    }
+
+    pub(super) fn start_composer_branch_load(&mut self, ctx: &egui::Context) {
+        if self.demo || !self.workspace.is_git {
+            return;
+        }
+        let root = self.workspace.root.clone();
+        if root.as_os_str().is_empty() {
+            return;
+        }
+        if self.composer_rail.branches_root.as_ref() != Some(&root) {
+            self.composer_rail.branches_snapshot = None;
+        }
+        self.composer_rail.branches_root = Some(root.clone());
+        self.composer_rail.branches_error = None;
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.composer_rail.branches_rx =
+            Some(workspace::read_only::Request::new(rx, cancel.clone()));
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("pui-composer-branches".into())
+            .spawn(move || {
+                let res = workspace::branches::read(&root, &cancel);
+                if !cancel.load(Ordering::Acquire) {
+                    let _ = tx.send(res);
+                    ctx.request_repaint();
+                }
+            });
+    }
+
+    fn run_composer_git_op(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce(&AtomicBool) -> Result<ComposerGitDone, String> + Send + 'static,
+    ) {
+        if self.composer_rail.git_op_rx.is_some() {
+            return;
+        }
+        self.composer_rail.git_op_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.composer_rail.git_op_rx = Some(rx);
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("pui-composer-git-op".into())
+            .spawn(move || {
+                let cancel = AtomicBool::new(false);
+                let _ = tx.send(work(&cancel));
+                ctx.request_repaint();
+            });
+    }
+
+    fn show_composer_branch_popup(
+        &mut self,
+        ctx: &egui::Context,
+        anchor: &egui::Response,
+    ) -> Option<RailAction> {
+        let popup_id = egui::Id::new("composer-rail-branch-popup");
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.composer_rail.branch_popup_open = false;
+            egui::Popup::close_id(ctx, popup_id);
+            return None;
+        }
+
+        let colors = theme::palette(ctx);
+        let width = (ctx.screen_rect().width() - 32.0).clamp(240.0, 304.0);
+        let busy = self.composer_rail.git_op_rx.is_some();
+        let mut open_git_tab = false;
+        let mut switch_target: Option<String> = None;
+        let mut create_target: Option<String> = None;
+        let mut create_worktree_now = false;
+
+        egui::Popup::from_response(anchor)
+            .id(popup_id)
+            .open_memory(None)
+            .width(width)
+            .layout(Layout::top_down_justified(Align::Min))
+            .frame(prompt_ui::popup(ctx))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let inner_w = (width - 20.0).max(160.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                prompt_ui::style(ui);
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                // Header row: title + quick link to full Git tab.
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Switch branch")
+                            .size(12.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Open Git tab ↗")
+                                        .size(11.0)
+                                        .color(colors.muted),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            open_git_tab = true;
+                        }
+                    });
+                });
+
+                // Searchable branch input (`34px` tall, properly padded).
+                let search_resp = egui::Frame::new()
+                    .fill(prompt_ui::background(ctx))
+                    .stroke(Stroke::new(1.0, prompt_ui::border(ctx)))
+                    .corner_radius(7)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            icons::inline(ui, Icon::Search, colors.dim);
+                            let field_w = (ui.available_width() - 2.0).max(40.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.composer_rail.branch_query)
+                                    .id_salt("composer-branch-search")
+                                    .font(FontId::proportional(12.5))
+                                    .frame(false)
+                                    .margin(egui::Margin::ZERO)
+                                    .desired_width(field_w)
+                                    .char_limit(120)
+                                    .hint_text(
+                                        RichText::new("Search or type new branch…")
+                                            .size(12.0)
+                                            .color(colors.dim),
+                                    ),
+                            )
+                        })
+                        .inner
+                    })
+                    .inner;
+                if std::mem::take(&mut self.composer_rail.branch_focus_search) {
+                    search_resp.request_focus();
+                }
+
+                if let Some(err) = self
+                    .composer_rail
+                    .git_op_error
+                    .as_deref()
+                    .or(self.composer_rail.branches_error.as_deref())
+                {
+                    egui::Frame::new()
+                        .fill(colors.red.gamma_multiply(0.10))
+                        .stroke(Stroke::new(1.0, colors.red.gamma_multiply(0.32)))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width((inner_w - 18.0).max(80.0));
+                            ui.add(
+                                egui::Label::new(RichText::new(err).size(11.0).color(colors.red))
+                                    .wrap(),
+                            );
+                        });
+                }
+
+                // Local branches list.
+                let query = self.composer_rail.branch_query.trim().to_owned();
+                let q_lower = query.to_lowercase();
+                if self.composer_rail.branches_rx.is_some()
+                    && self.composer_rail.branches_snapshot.is_none()
+                {
+                    ui.label(theme::small(ui, "Loading local branches…"));
+                } else if let Some(snapshot) = &self.composer_rail.branches_snapshot {
+                    let current_name = match &snapshot.current {
+                        workspace::branches::Current::Local(n) => Some(n.as_str()),
+                        workspace::branches::Current::Detached => None,
+                    };
+                    let filtered: Vec<&String> = snapshot
+                        .local
+                        .iter()
+                        .filter(|b| q_lower.is_empty() || b.to_lowercase().contains(&q_lower))
+                        .collect();
+                    let exact_exists = snapshot.local.iter().any(|b| b == &query);
+
+                    if search_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !busy
+                        && !query.is_empty()
+                    {
+                        if let Some(first) = filtered.first()
+                            && (exact_exists || filtered.len() == 1)
+                        {
+                            if current_name != Some(first.as_str()) {
+                                switch_target = Some((*first).clone());
+                            }
+                        } else if workspace::branches::create::valid_name(&query) {
+                            create_target = Some(query.clone());
+                        }
+                    }
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("composer-branch-scroll")
+                        .max_height(196.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if filtered.is_empty() && query.is_empty() {
+                                ui.label(theme::small(ui, "No local branches."));
+                            }
+                            for name in &filtered {
+                                let is_current = current_name == Some(name.as_str());
+                                let (row_rect, row_resp) = ui.allocate_exact_size(
+                                    egui::vec2(inner_w, 28.0),
+                                    if busy || is_current {
+                                        Sense::hover()
+                                    } else {
+                                        Sense::click()
+                                    },
+                                );
+                                if !busy && !is_current && row_resp.hovered() {
+                                    ui.painter().rect_filled(row_rect, 6, colors.hover);
+                                } else if is_current {
+                                    ui.painter().rect_filled(
+                                        row_rect,
+                                        6,
+                                        colors.accent_bg.gamma_multiply(0.55),
+                                    );
+                                }
+                                icons::draw(
+                                    ui,
+                                    egui::Rect::from_center_size(
+                                        row_rect.left_center() + egui::vec2(12.0, 0.0),
+                                        Vec2::splat(13.0),
+                                    ),
+                                    Icon::Branch,
+                                    if is_current {
+                                        colors.accent
+                                    } else {
+                                        colors.muted
+                                    },
+                                );
+                                let right_pad = if is_current { 28.0 } else { 8.0 };
+                                let mut job = egui::text::LayoutJob::single_section(
+                                    (*name).clone(),
+                                    egui::TextFormat {
+                                        font_id: FontId::proportional(12.0),
+                                        color: colors.text,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.wrap = egui::text::TextWrapping {
+                                    max_width: (inner_w - 26.0 - right_pad).max(30.0),
+                                    max_rows: 1,
+                                    break_anywhere: true,
+                                    overflow_character: Some('…'),
+                                };
+                                let galley = ui.fonts(|f| f.layout_job(job));
+                                ui.painter().galley(
+                                    egui::pos2(
+                                        row_rect.left() + 25.0,
+                                        row_rect.center().y - galley.size().y * 0.5,
+                                    ),
+                                    galley,
+                                    colors.text,
+                                );
+                                if is_current {
+                                    icons::draw(
+                                        ui,
+                                        egui::Rect::from_center_size(
+                                            row_rect.right_center() - egui::vec2(12.0, 0.0),
+                                            Vec2::splat(13.0),
+                                        ),
+                                        Icon::Check,
+                                        colors.accent,
+                                    );
+                                }
+                                if !busy
+                                    && !is_current
+                                    && row_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                {
+                                    switch_target = Some((*name).clone());
+                                }
+                            }
+
+                            // 1-click create from query when typed branch does not exist yet.
+                            if !query.is_empty()
+                                && !exact_exists
+                                && workspace::branches::create::valid_name(&query)
+                            {
+                                let (c_rect, c_resp) = ui.allocate_exact_size(
+                                    egui::vec2(inner_w, 28.0),
+                                    if busy { Sense::hover() } else { Sense::click() },
+                                );
+                                if !busy && c_resp.hovered() {
+                                    ui.painter().rect_filled(c_rect, 6, colors.hover);
+                                }
+                                icons::draw(
+                                    ui,
+                                    egui::Rect::from_center_size(
+                                        c_rect.left_center() + egui::vec2(12.0, 0.0),
+                                        Vec2::splat(13.0),
+                                    ),
+                                    Icon::Plus,
+                                    colors.accent,
+                                );
+                                let label = format!("Create & switch to \"{query}\"");
+                                let mut job = egui::text::LayoutJob::single_section(
+                                    label,
+                                    egui::TextFormat {
+                                        font_id: FontId::proportional(12.0),
+                                        color: colors.accent,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.wrap = egui::text::TextWrapping {
+                                    max_width: (inner_w - 32.0).max(30.0),
+                                    max_rows: 1,
+                                    break_anywhere: true,
+                                    overflow_character: Some('…'),
+                                };
+                                let galley = ui.fonts(|f| f.layout_job(job));
+                                ui.painter().galley(
+                                    egui::pos2(
+                                        c_rect.left() + 25.0,
+                                        c_rect.center().y - galley.size().y * 0.5,
+                                    ),
+                                    galley,
+                                    colors.accent,
+                                );
+                                if !busy
+                                    && c_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                {
+                                    create_target = Some(query.clone());
+                                }
+                            }
+                        });
+                }
+
+                // Divider + Create new branch inline drawer.
+                let (sep1, _) =
+                    ui.allocate_exact_size(egui::vec2(inner_w, 1.0), Sense::hover());
+                ui.painter().rect_filled(sep1, 0, colors.border);
+
+                if !self.composer_rail.creating_branch {
+                    let (btn_rect, btn_resp) = ui.allocate_exact_size(
+                        egui::vec2(inner_w, 28.0),
+                        if busy { Sense::hover() } else { Sense::click() },
+                    );
+                    if !busy && btn_resp.hovered() {
+                        ui.painter().rect_filled(btn_rect, 6, colors.hover);
+                    }
+                    icons::draw(
+                        ui,
+                        egui::Rect::from_center_size(
+                            btn_rect.left_center() + egui::vec2(12.0, 0.0),
+                            Vec2::splat(13.0),
+                        ),
+                        Icon::Plus,
+                        colors.text,
+                    );
+                    ui.painter().text(
+                        btn_rect.left_center() + egui::vec2(25.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        "Create new branch…",
+                        FontId::proportional(12.0),
+                        colors.text,
+                    );
+                    if !busy
+                        && btn_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        self.composer_rail.creating_branch = true;
+                        self.composer_rail.focus_new_branch = true;
+                        if self.composer_rail.new_branch_name.is_empty() && !query.is_empty() {
+                            self.composer_rail.new_branch_name = query;
+                        }
+                    }
+                } else {
+                    ui.label(theme::small(ui, "New branch name"));
+                    let name_resp = egui::Frame::new()
+                        .fill(prompt_ui::background(ctx))
+                        .stroke(Stroke::new(1.0, prompt_ui::border(ctx)))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.composer_rail.new_branch_name,
+                                )
+                                .id_salt("composer-new-branch-input")
+                                .font(FontId::proportional(12.5))
+                                .frame(false)
+                                .margin(egui::Margin::ZERO)
+                                .desired_width(ui.available_width())
+                                .char_limit(120)
+                                .hint_text("feat/my-branch"),
+                            )
+                        })
+                        .inner;
+                    if std::mem::take(&mut self.composer_rail.focus_new_branch) {
+                        name_resp.request_focus();
+                    }
+                    let trimmed = self.composer_rail.new_branch_name.trim().to_owned();
+                    let can_create =
+                        !busy && workspace::branches::create::valid_name(&trimmed);
+                    if name_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && can_create
+                    {
+                        create_target = Some(trimmed.clone());
+                    }
+                    ui.horizontal(|ui| {
+                        if prompt_ui::button(
+                            ui,
+                            "Create & switch",
+                            prompt_ui::Button::Primary,
+                            can_create,
+                        )
+                        .clicked()
+                        {
+                            create_target = Some(trimmed);
+                        }
+                        if prompt_ui::button(
+                            ui,
+                            "Cancel",
+                            prompt_ui::Button::Secondary,
+                            !busy,
+                        )
+                        .clicked()
+                        {
+                            self.composer_rail.creating_branch = false;
+                        }
+                    });
+                }
+
+                // Divider + Worktree Isolation toggle + 1-click worktree creation.
+                let (sep2, _) =
+                    ui.allocate_exact_size(egui::vec2(inner_w, 1.0), Sense::hover());
+                ui.painter().rect_filled(sep2, 0, colors.border);
+
+                prompt_ui::compact_toggle_row(
+                    ui,
+                    &mut self.composer_rail.auto_worktree,
+                    "Auto-create worktree on send",
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Isolates agent edits on a fresh worktree branch.")
+                            .size(10.5)
+                            .color(colors.dim),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    RichText::new("Enter now")
+                                        .size(11.0)
+                                        .color(colors.accent),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(
+                                "Create a fresh isolated Git worktree right now and switch this chat into it",
+                            )
+                            .clicked()
+                        {
+                            create_worktree_now = true;
+                        }
+                    });
+                });
+            });
+
+        if !egui::Popup::is_id_open(ctx, popup_id) {
+            self.composer_rail.branch_popup_open = false;
+        }
+        if open_git_tab {
+            self.composer_rail.branch_popup_open = false;
+            egui::Popup::close_id(ctx, popup_id);
+            return Some(RailAction::OpenBranches);
+        }
+        if let Some(branch_name) = switch_target {
+            let root = self.workspace.root.clone();
+            self.run_composer_git_op(ctx, move |cancel| {
+                workspace::branches::create::quick_switch(&root, &branch_name, cancel)
+                    .map(|()| ComposerGitDone::BranchSwitched)
+            });
+        } else if let Some(new_name) = create_target {
+            let root = self.workspace.root.clone();
+            self.run_composer_git_op(ctx, move |cancel| {
+                workspace::branches::create::create_and_switch(&root, &new_name, cancel)
+                    .map(|()| ComposerGitDone::BranchSwitched)
+            });
+        } else if create_worktree_now {
+            let root = self.workspace.root.clone();
+            self.run_composer_git_op(ctx, move |_cancel| {
+                create_named_user_worktree(&root).map(ComposerGitDone::WorktreeCreated)
+            });
+        }
+        None
+    }
+}
+
+fn create_named_user_worktree(root: &Path) -> Result<PathBuf, String> {
+    let repo_slug: String = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect::<String>()
+        .trim_matches('-')
+        .to_owned();
+    let slug = if repo_slug.is_empty() {
+        "repo".to_owned()
+    } else {
+        repo_slug
+    };
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..6];
+    let branch_name = format!("worktree/{slug}-{short_id}");
+    let home = dirs::data_local_dir()
+        .ok_or("Cannot locate local app data directory.")?
+        .join("pui/worktrees");
+    std::fs::create_dir_all(&home).map_err(|_| "Cannot create worktree directory.")?;
+    let path = home.join(format!("{slug}-{short_id}"));
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "-b",
+            &branch_name,
+        ])
+        .arg(&path)
+        .arg("HEAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::git_env::apply_to_command(&mut cmd, root);
+    let status = cmd
+        .status()
+        .map_err(|_| "Could not start Git to create worktree.")?;
+    if status.success() {
+        Ok(path)
+    } else {
+        Err("Git could not create an isolated worktree (ensure repository has at least one commit).".into())
     }
 }
 

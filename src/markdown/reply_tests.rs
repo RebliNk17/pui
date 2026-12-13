@@ -140,7 +140,7 @@ fn reply_style_preserves_nested_blocks_words_formats_baselines_and_bounded_geome
                 assert_eq!(section("code").color, mode.palette().accent);
                 let code = section("src/demo.rs");
                 assert_eq!(code.font_id.family, egui::FontFamily::Monospace);
-                assert_eq!(code.color, mode.palette().text);
+                assert_eq!(code.color, mode.palette().inline_code_text);
                 assert_eq!(code.background, Color32::TRANSPARENT);
                 assert_eq!(code.line_height, Some(21.0));
                 for text in &texts {
