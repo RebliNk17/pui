@@ -6,7 +6,7 @@ const GITHUB_PR_URL =
 
 export const PR_TOOLS_GUIDANCE = `Pull request tracking and Auto-fix:
 - After opening or working on a GitHub PR, call pui_pr_bind to attach it to this chat's Pull request pane and pui_pr_status to inspect CI checks, merge conflicts, and review comments — never poll \`gh\` in a shell loop.
-- When the user wants CI failures, merge conflicts, or review comments monitored automatically, call pui_pr_autofix ({ enabled: true }) so Pui watches in the background (~30s) and wakes this chat; never enable GitHub auto-merge.`;
+- When the user wants CI failures, merge conflicts, or review comments monitored automatically, call pui_pr_autofix ({ enabled: true }) so Pui watches in the background (~30s) and spawns a background subagent in Background tasks to investigate and fix issues without interrupting the main chat; never enable GitHub auto-merge.`;
 
 export function validatePrUrl(value: unknown): string {
   if (typeof value !== "string") {
@@ -130,7 +130,7 @@ export function installPrTools(
     label: "Toggle PR Auto-fix",
     executionMode: "sequential",
     description:
-      "Enable or disable background Auto-fix monitoring on this chat's bound pull request (watches CI failures, merge conflicts, and review comments every ~30s and wakes this chat automatically; never enables GitHub auto-merge). Allowed outside read-only workers and Plan mode.",
+      "Enable or disable background Auto-fix monitoring on this chat's bound pull request (watches CI failures, merge conflicts, and review comments every ~30s and runs fixes in a background subagent tracked in Background tasks without interrupting the main chat; never enables GitHub auto-merge). Allowed outside read-only workers and Plan mode.",
     promptSnippet: "Enable or disable background PR Auto-fix monitoring (never GitHub auto-merge)",
     parameters: Type.Object({
       enabled: Type.Boolean({

@@ -229,6 +229,8 @@ pub struct BoundPr {
     pub last_notified_fingerprint: Option<String>,
     pub last_event_summary: Option<String>,
     pub last_event_at: Option<SystemTime>,
+    /// Currently running background subagent handling an Auto-fix cycle for this PR.
+    pub active_autofix_agent: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -937,12 +939,28 @@ fn run_gh_auto_merge(
             .map(str::trim)
             .find(|l| !l.is_empty())
             .unwrap_or_default();
-        if first_line.is_empty() {
-            return Err("Could not update GitHub auto-merge; verify repository settings and `gh auth status`.".into());
-        }
-        return Err(truncate_chars(first_line, 240));
+        return Err(humanize_auto_merge_error(first_line));
     }
     Ok(enable)
+}
+
+fn humanize_auto_merge_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("protected branch rules") {
+        "GitHub auto-merge requires branch protection rules on the base branch. Merge manually or configure branch protection in GitHub repository settings.".into()
+    } else if lower.contains("auto merge is not allowed")
+        || lower.contains("auto-merge is not allowed")
+    {
+        "GitHub auto-merge is disabled for this repository. Enable \"Allow auto-merge\" in GitHub Settings → General.".into()
+    } else if lower.contains("clean status") {
+        "All checks have already passed — this pull request is ready to merge directly on GitHub."
+            .into()
+    } else if raw.is_empty() {
+        "Could not update GitHub auto-merge; verify repository settings and `gh auth status`."
+            .into()
+    } else {
+        truncate_chars(raw, 240)
+    }
 }
 
 fn spawn_pr_auto_merge(
@@ -972,6 +990,7 @@ enum PaneAction {
     ToggleAutoFix(bool),
     RequestAutoMerge(bool),
     ToggleAutoArchive(bool),
+    DismissError,
     OpenExternal(String),
 }
 
@@ -1025,6 +1044,7 @@ impl Pui {
                 last_notified_fingerprint: None,
                 last_event_summary: None,
                 last_event_at: None,
+                active_autofix_agent: None,
             }
         };
         self.pr_pane
@@ -1223,7 +1243,15 @@ impl Pui {
     }
 
     fn maybe_notify_pr_autofix(&mut self, agent_id: &str) {
-        if self.agents.nodes.get(agent_id).is_some_and(|n| n.stopped) {
+        if self
+            .agents
+            .nodes
+            .get(agent_id)
+            .is_some_and(|n| n.stopped || n.access == "read-only")
+        {
+            return;
+        }
+        if self.agent_settings(agent_id).permission == settings::PermissionMode::Plan {
             return;
         }
         let Some(binding) = self.pr_pane.bindings.get(agent_id) else {
@@ -1232,19 +1260,33 @@ impl Pui {
         if !binding.auto_fix {
             return;
         }
+        // Keep at most one Auto-fix background subagent running per PR at a time.
+        if let Some(active_bg) = binding.active_autofix_agent.as_deref() {
+            let still_running = self
+                .agents
+                .nodes
+                .get(active_bg)
+                .is_some_and(|n| !n.stopped && !n.settled);
+            if still_running {
+                return;
+            }
+        }
         let Some(detail) = binding.detail.clone() else {
             return;
         };
+        let cwd = binding.cwd.clone();
         if detail.state.is_terminal() {
             if let Some(b) = self.pr_pane.bindings.get_mut(agent_id) {
                 b.auto_fix = false;
+                b.active_autofix_agent = None;
             }
             return;
         }
         let Some((fp, summary)) = actionable_fingerprint(&detail) else {
-            // Issues cleared — reset fingerprint so any future regression notifies again.
+            // Issues cleared — reset fingerprint so any future regression triggers again.
             if let Some(b) = self.pr_pane.bindings.get_mut(agent_id) {
                 b.last_notified_fingerprint = None;
+                b.active_autofix_agent = None;
             }
             return;
         };
@@ -1253,16 +1295,58 @@ impl Pui {
         }
         let message = build_autofix_prompt(&detail, &summary);
         let event_summary = summary.short_label();
-        if self.send_agent_message(agent_id, &message).is_ok()
-            && let Some(b) = self.pr_pane.bindings.get_mut(agent_id)
+        let bg_name = format!("PR #{} Auto-fix · {}", detail.number, event_summary);
+        let mut spawn_req = json!({
+            "action": "spawn_background",
+            "name": bg_name,
+            "task": message,
+            "access": "workspace",
+        });
+        if cwd.is_dir() {
+            spawn_req["cwd"] = json!(cwd.to_string_lossy().to_string());
+        }
+        if let Ok(resp) = self.agent_control(agent_id, &spawn_req)
+            && let Some(bg_id) = resp["agent_id"].as_str().map(str::to_owned)
         {
-            b.last_notified_fingerprint = Some(fp);
-            b.last_event_summary = Some(event_summary);
-            b.last_event_at = Some(SystemTime::now());
+            // Keep PR Auto-fix completely in Background tasks without hijacking the foreground chat.
+            if let Some(node) = self.agents.nodes.get_mut(&bg_id) {
+                node.needs_report = false;
+            }
+            if let Some(b) = self.pr_pane.bindings.get_mut(agent_id) {
+                b.last_notified_fingerprint = Some(fp);
+                b.last_event_summary = Some(event_summary);
+                b.last_event_at = Some(SystemTime::now());
+                b.active_autofix_agent = Some(bg_id);
+            }
         }
     }
 
     pub(in crate::app) fn poll_pr_pane(&mut self) {
+        // 0a. Clear settled Auto-fix background subagents and trigger a fresh PR status check.
+        let mut settled_autofix: Vec<(String, String, PathBuf)> = Vec::new();
+        for (agent_id, binding) in &mut self.pr_pane.bindings {
+            if let Some(bg_id) = binding.active_autofix_agent.as_deref() {
+                let running = self
+                    .agents
+                    .nodes
+                    .get(bg_id)
+                    .is_some_and(|n| !n.stopped && !n.settled);
+                if !running {
+                    binding.active_autofix_agent = None;
+                    if binding.auto_fix && !binding.url.is_empty() {
+                        settled_autofix.push((
+                            agent_id.clone(),
+                            binding.url.clone(),
+                            binding.cwd.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        for (agent_id, url, cwd) in settled_autofix {
+            self.start_pr_fetch_for_agent(&agent_id, Some(url), cwd, false);
+        }
+
         // 0. Drain completed auto-merge toggle updates.
         let merge_agents: Vec<String> = self.pr_pane.in_flight_merge.keys().cloned().collect();
         let mut merge_done = Vec::new();
@@ -1353,6 +1437,7 @@ impl Pui {
                                 last_notified_fingerprint: None,
                                 last_event_summary: None,
                                 last_event_at: None,
+                                active_autofix_agent: None,
                             },
                         );
                     }
@@ -1420,6 +1505,7 @@ impl Pui {
                                                 last_notified_fingerprint: None,
                                                 last_event_summary: None,
                                                 last_event_at: None,
+                                                active_autofix_agent: None,
                                             },
                                         );
                                     }
@@ -1899,6 +1985,17 @@ impl Pui {
                     self.auto_archive_chat_for_pr(&active, num, state);
                 }
             }
+            PaneAction::DismissError => {
+                let active = self.agents.active.clone();
+                if let Some(detail) = self
+                    .pr_pane
+                    .bindings
+                    .get_mut(&active)
+                    .and_then(|b| b.detail.as_mut())
+                {
+                    detail.error = None;
+                }
+            }
             PaneAction::OpenExternal(url) => {
                 ctx.open_url(egui::OpenUrl::new_tab(url));
             }
@@ -2124,7 +2221,14 @@ impl Pui {
                                                             .strong()
                                                             .color(colors.text),
                                                     );
-                                                    if bound.auto_fix {
+                                                    if bound.active_autofix_agent.is_some() {
+                                                        pill_badge(
+                                                            ui,
+                                                            "Fixing in background",
+                                                            colors.amber,
+                                                            colors.amber.gamma_multiply(0.14),
+                                                        );
+                                                    } else if bound.auto_fix {
                                                         pill_badge(
                                                             ui,
                                                             "Watching",
@@ -2145,7 +2249,7 @@ impl Pui {
                                                         RichText::new(if is_terminal {
                                                             "Auto-fix turns off automatically once a PR is merged or closed."
                                                         } else {
-                                                            "Watch CI checks, merge conflicts & review comments and wake this chat automatically"
+                                                            "Watch CI checks, merge conflicts & review comments and fix them in a background subagent"
                                                         })
                                                         .size(10.5)
                                                         .color(colors.muted),
@@ -2243,17 +2347,43 @@ impl Pui {
 
                                 ui.add_space(6.0);
                                 ui.separator();
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
 
-                                // Auto-archive chat when PR merges/closes checkbox
+                                // Auto-archive chat when PR merges/closes toggle row (aligned with Auto-fix & Auto-merge)
                                 let mut auto_archive = bound.auto_archive_on_close;
-                                if prompt_ui::compact_toggle_row(
-                                    ui,
-                                    &mut auto_archive,
-                                    "Auto-archive chat when PR merges/closes",
-                                )
-                                .changed()
-                                {
+                                let archive_row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(archive_row_w, 26.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(archive_row_w);
+                                        settings::toggle_switch(
+                                            ui,
+                                            &mut auto_archive,
+                                            "Auto-archive chat when PR merges/closes",
+                                        );
+                                        ui.add_space(8.0);
+                                        let left_w = ui.available_width().max(40.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(left_w, 26.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.set_max_width(left_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(
+                                                            "Auto-archive chat when PR merges/closes",
+                                                        )
+                                                        .size(12.0)
+                                                        .color(colors.text),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                                if auto_archive != bound.auto_archive_on_close {
                                     action = PaneAction::ToggleAutoArchive(auto_archive);
                                 }
                                 if let Some(note) = &bound.auto_archive_note {
@@ -2276,31 +2406,55 @@ impl Pui {
                             });
                         }
 
-                        // Error banner (non-destructive: keeps cached sections below)
+                        // Error banner (non-destructive, dismissible)
                         if let Some(err) = detail.and_then(|d| d.error.as_deref()) {
                             ui.add_space(8.0);
                             egui::Frame::new()
                                 .fill(colors.error_bg)
-                                .stroke(Stroke::new(1.0_f32, colors.red.gamma_multiply(0.5)))
+                                .stroke(Stroke::new(1.0_f32, colors.red.gamma_multiply(0.45)))
                                 .corner_radius(8.0)
                                 .inner_margin(egui::Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(err).size(11.5).color(colors.red),
-                                        )
-                                        .wrap(),
-                                    );
+                                    let banner_w = ui.available_width();
+                                    ui.set_width(banner_w);
+                                    ui.horizontal_top(|ui| {
+                                        let text_w = (banner_w - 30.0).max(60.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_width(text_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(err)
+                                                        .size(11.5)
+                                                        .color(colors.red),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Min),
+                                            |ui| {
+                                                if prompt_ui::icon_action(
+                                                    ui,
+                                                    Icon::Close,
+                                                    "Dismiss error",
+                                                    true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    action = PaneAction::DismissError;
+                                                }
+                                            },
+                                        );
+                                    });
                                 });
                         }
 
-                        // 2. Last Auto-Fix wake event notice
+                        // 2. Last Auto-Fix background run notice
                         if let Some(summary) = &bound.last_event_summary {
                             ui.add_space(8.0);
                             egui::Frame::new()
-                                .fill(colors.accent_bg.gamma_multiply(0.55))
-                                .stroke(Stroke::new(1.0_f32, colors.accent.gamma_multiply(0.45)))
+                                .fill(colors.surface)
+                                .stroke(Stroke::new(1.0_f32, colors.border))
                                 .corner_radius(8.0)
                                 .inner_margin(egui::Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
@@ -2308,7 +2462,7 @@ impl Pui {
                                     ui.horizontal_wrapped(|ui| {
                                         icons::inline(ui, Icon::Spark, colors.accent);
                                         ui.label(
-                                            RichText::new("Last Auto-fix wake:")
+                                            RichText::new("Last Auto-fix run:")
                                                 .size(11.0)
                                                 .strong()
                                                 .color(colors.text),
@@ -2711,6 +2865,7 @@ impl Pui {
                 last_notified_fingerprint: fp,
                 last_event_summary: Some("1 failing check · changes requested".into()),
                 last_event_at: Some(SystemTime::now()),
+                active_autofix_agent: None,
             },
         );
         self.open_pr_pane();
@@ -2886,17 +3041,196 @@ fn render_comment_card(ui: &mut egui::Ui, comment: &PrComment) {
                 }
             });
             if !comment.body.trim().is_empty() {
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(comment.body.trim())
-                            .size(12.0)
-                            .color(colors.text),
-                    )
-                    .wrap(),
-                );
+                ui.add_space(6.0);
+                render_pr_comment_body(ui, &comment.id, comment.body.trim());
             }
         });
+}
+
+enum CommentBlock {
+    Markdown(String),
+    Details { summary: String, body: String },
+}
+
+fn strip_html_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_inline_html_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn clean_github_markdown(raw: &str) -> String {
+    let no_comments = strip_html_comments(raw);
+    let mut cleaned = no_comments
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<br>", "\n")
+        .replace("<hr/>", "\n---\n")
+        .replace("<hr />", "\n---\n")
+        .replace("<hr>", "\n---\n")
+        .replace("<strong>", "**")
+        .replace("</strong>", "**")
+        .replace("<b>", "**")
+        .replace("</b>", "**")
+        .replace("<em>", "*")
+        .replace("</em>", "*")
+        .replace("<i>", "*")
+        .replace("</i>", "*")
+        .replace("<code>", "`")
+        .replace("</code>", "`")
+        .replace("<sub>", "")
+        .replace("</sub>", "")
+        .replace("<sup>", "")
+        .replace("</sup>", "");
+    // Strip stray replacement boxes / emoji variation selectors that lack monochrome glyphs.
+    cleaned = cleaned.replace('\u{fe0f}', "");
+    cleaned
+}
+
+fn split_comment_blocks(raw: &str) -> Vec<CommentBlock> {
+    let source = strip_html_comments(raw);
+    let mut blocks = Vec::new();
+    let mut cursor = source.as_str();
+    while let Some(open_idx) = cursor.to_ascii_lowercase().find("<details") {
+        let before = cursor[..open_idx].trim();
+        if !before.is_empty() {
+            blocks.push(CommentBlock::Markdown(clean_github_markdown(before)));
+        }
+        let after_open_tag = match cursor[open_idx..].find('>') {
+            Some(gt) => &cursor[open_idx + gt + 1..],
+            None => {
+                blocks.push(CommentBlock::Markdown(clean_github_markdown(
+                    &cursor[open_idx..],
+                )));
+                return blocks;
+            }
+        };
+        let Some(close_idx) = after_open_tag.to_ascii_lowercase().find("</details>") else {
+            blocks.push(CommentBlock::Markdown(clean_github_markdown(
+                &cursor[open_idx..],
+            )));
+            return blocks;
+        };
+        let inner = &after_open_tag[..close_idx];
+        let lower_inner = inner.to_ascii_lowercase();
+        let (summary, body) = if let Some(s_open) = lower_inner.find("<summary")
+            && let Some(s_gt) = inner[s_open..].find('>')
+            && let Some(s_close) = lower_inner[s_open + s_gt + 1..].find("</summary>")
+        {
+            let sum_raw = &inner[s_open + s_gt + 1..s_open + s_gt + 1 + s_close];
+            let body_raw = &inner[s_open + s_gt + 1 + s_close + "</summary>".len()..];
+            (
+                strip_inline_html_tags(sum_raw),
+                clean_github_markdown(body_raw.trim()),
+            )
+        } else {
+            ("Details".to_owned(), clean_github_markdown(inner.trim()))
+        };
+        blocks.push(CommentBlock::Details {
+            summary: if summary.is_empty() {
+                "Details".to_owned()
+            } else {
+                summary
+            },
+            body,
+        });
+        cursor = &after_open_tag[close_idx + "</details>".len()..];
+    }
+    let tail = cursor.trim();
+    if !tail.is_empty() {
+        blocks.push(CommentBlock::Markdown(clean_github_markdown(tail)));
+    }
+    blocks
+}
+
+fn render_pr_comment_body(ui: &mut egui::Ui, comment_id: &str, body: &str) {
+    let colors = theme::palette(ui.ctx());
+    let blocks = split_comment_blocks(body);
+    for (idx, block) in blocks.into_iter().enumerate() {
+        if idx > 0 {
+            ui.add_space(6.0);
+        }
+        match block {
+            CommentBlock::Markdown(md) => {
+                crate::markdown::show_reply_with_media(
+                    ui,
+                    &md,
+                    ("pr-comment-md", comment_id, idx),
+                    None,
+                );
+            }
+            CommentBlock::Details { summary, body } => {
+                let state_id = ui.make_persistent_id(("pr-comment-details", comment_id, idx));
+                let mut open = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(state_id))
+                    .unwrap_or(false);
+                egui::Frame::new()
+                    .fill(colors.bg)
+                    .stroke(Stroke::new(1.0_f32, colors.border))
+                    .corner_radius(7.0)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let header = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().interact_size.y = 20.0;
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (chev, _) =
+                                    ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                                icons::chevron(ui, chev, open, colors.muted);
+                                ui.label(
+                                    RichText::new(&summary)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(colors.text),
+                                );
+                            })
+                            .response
+                            .interact(Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if header.clicked() {
+                            open = !open;
+                            ui.ctx().data_mut(|d| d.insert_temp(state_id, open));
+                        }
+                        if open && !body.is_empty() {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            crate::markdown::show_reply_with_media(
+                                ui,
+                                &body,
+                                ("pr-comment-details-md", comment_id, idx),
+                                None,
+                            );
+                        }
+                    });
+            }
+        }
+    }
 }
 
 fn humanize_enum(raw: &str) -> String {
@@ -3085,7 +3419,8 @@ mod tests {
         assert!(prompt.contains("<untrusted-data-notice>"));
         assert!(prompt.contains("&lt;script&gt;"));
 
-        // First poll with failure/conflict/review delivers ONE notification.
+        // First poll with failure/conflict/review spawns ONE background Auto-fix subagent
+        // without hijacking the foreground chat via agent_mail.
         app.apply_pr_detail_update(&agent, detail.clone());
         assert_eq!(
             app.pr_pane.bindings[&agent]
@@ -3093,13 +3428,28 @@ mod tests {
                 .as_deref(),
             Some(fp1.as_str())
         );
-        assert_eq!(app.agent_mail_count(), 1);
+        assert_eq!(app.agent_mail_count(), 0);
+        let bg1 = app.pr_pane.bindings[&agent]
+            .active_autofix_agent
+            .clone()
+            .expect("background autofix subagent spawned");
+        assert!(app.agents.nodes[&bg1].background);
+        assert!(!app.agents.nodes[&bg1].needs_report);
+        assert!(app.agents.nodes[&bg1].name.starts_with("PR #42 Auto-fix"));
+        let bg_count = |app: &Pui| {
+            app.agents
+                .nodes
+                .values()
+                .filter(|n| n.background && n.parent.as_deref() == Some(agent.as_str()))
+                .count()
+        };
+        assert_eq!(bg_count(&app), 1);
 
-        // Identical poll suppresses duplicate notifications.
+        // Identical poll suppresses duplicate background subagents.
         app.apply_pr_detail_update(&agent, detail.clone());
-        assert_eq!(app.agent_mail_count(), 1);
+        assert_eq!(bg_count(&app), 1);
 
-        // A NEW review comment changes the fingerprint and delivers one new notification.
+        // A NEW review comment while the first Auto-fix subagent is still running does not overlap.
         let mut updated = detail.clone();
         updated.comments.push(PrComment {
             id: "com-21".into(),
@@ -3111,16 +3461,31 @@ mod tests {
         });
         let (fp2, _) = actionable_fingerprint(&updated).unwrap();
         assert_ne!(fp1, fp2);
+        app.apply_pr_detail_update(&agent, updated.clone());
+        assert_eq!(
+            bg_count(&app),
+            1,
+            "active autofix subagent prevents overlap"
+        );
+
+        // Once the first subagent settles, the new fingerprint spawns one fresh background subagent.
+        app.agents.nodes.get_mut(&bg1).unwrap().settled = true;
         app.apply_pr_detail_update(&agent, updated);
-        assert_eq!(app.agent_mail_count(), 2);
+        assert_eq!(bg_count(&app), 2);
+        assert_eq!(app.agent_mail_count(), 0);
         assert_eq!(
             app.pr_pane.bindings[&agent]
                 .last_notified_fingerprint
                 .as_deref(),
             Some(fp2.as_str())
         );
+        let bg2 = app.pr_pane.bindings[&agent]
+            .active_autofix_agent
+            .clone()
+            .unwrap();
+        app.agents.nodes.get_mut(&bg2).unwrap().settled = true;
 
-        // Passing PR clears fingerprint so future failures notify again.
+        // Passing PR clears fingerprint so future failures trigger again.
         let mut clean = detail.clone();
         clean.mergeable = "MERGEABLE".into();
         clean.merge_state_status = "CLEAN".into();
@@ -3135,14 +3500,15 @@ mod tests {
         assert!(actionable_fingerprint(&clean).is_none());
         app.apply_pr_detail_update(&agent, clean);
         assert_eq!(app.pr_pane.bindings[&agent].last_notified_fingerprint, None);
-        assert_eq!(app.agent_mail_count(), 2);
+        assert_eq!(bg_count(&app), 2);
 
-        // Merged PR automatically turns off Auto-fix and never notifies.
+        // Merged PR automatically turns off Auto-fix and never spawns a subagent.
         let mut merged = detail;
         merged.state = PrState::Merged;
         app.apply_pr_detail_update(&agent, merged);
         assert!(!app.pr_pane.bindings[&agent].auto_fix);
-        assert_eq!(app.agent_mail_count(), 2);
+        assert_eq!(bg_count(&app), 2);
+        assert_eq!(app.agent_mail_count(), 0);
     }
 
     #[test]
@@ -3160,6 +3526,7 @@ mod tests {
         app.agents.nodes.get_mut(&agent).unwrap().stopped = true;
         app.apply_pr_detail_update(&agent, parse_pr_detail_json(&sample_pr_json(), None));
         assert_eq!(app.agent_mail_count(), 0);
+        assert!(app.pr_pane.bindings[&agent].active_autofix_agent.is_none());
         assert!(
             app.pr_pane.bindings[&agent]
                 .last_notified_fingerprint
@@ -3541,5 +3908,32 @@ mod tests {
             );
             assert!(app.pr_pane.bindings[&agent].auto_archived_at.is_some());
         }
+    }
+
+    #[test]
+    fn pr_comment_splits_details_blocks_and_humanizes_graphql_auto_merge_errors() {
+        let raw = "<!-- bot-meta -->\n**Health Score: 95/100**\n\n<details>\n<summary><strong>Agent Timing</strong></summary>\n\n| Agent | Duration |\n|---|---|\n| Bugs | 17s |\n</details>\n";
+        let blocks = split_comment_blocks(raw);
+        assert_eq!(blocks.len(), 2);
+        match &blocks[0] {
+            CommentBlock::Markdown(md) => {
+                assert!(md.contains("**Health Score: 95/100**"));
+                assert!(!md.contains("bot-meta"));
+            }
+            _ => panic!("expected leading markdown block"),
+        }
+        match &blocks[1] {
+            CommentBlock::Details { summary, body } => {
+                assert_eq!(summary, "Agent Timing");
+                assert!(body.contains("| Bugs | 17s |"));
+            }
+            _ => panic!("expected details disclosure block"),
+        }
+        assert!(
+            humanize_auto_merge_error(
+                "GraphQL: Pull request Branch does not have required protected branch rules (enablePullRequestAutoMerge)"
+            )
+            .contains("branch protection rules")
+        );
     }
 }

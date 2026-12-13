@@ -1156,6 +1156,8 @@ impl Pui {
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.set_max_width(left_w);
+                                    ui.spacing_mut().interact_size.y = 22.0;
+                                    ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
                                     if ui
                                         .add(
                                             egui::Button::new(
@@ -1323,22 +1325,28 @@ impl Pui {
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.set_max_width(left_w);
-                                    let (chev, _) =
-                                        ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                                    ui.spacing_mut().interact_size.y = 22.0;
+                                    ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (chev, chev_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(12.0), Sense::click());
                                     icons::chevron(ui, chev, expanded, colors.dim);
-                                    if ui
+                                    let title_resp = ui
                                         .add(
                                             egui::Button::new(
                                                 RichText::new(&shell.title)
-                                                    .size(12.0)
+                                                    .size(12.5)
                                                     .color(colors.text),
                                             )
                                             .truncate()
                                             .frame(false),
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(&shell.command)
+                                        .on_hover_text(&shell.command);
+                                    if chev_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .clicked()
+                                        || title_resp.clicked()
                                     {
                                         action = PanelAction::ToggleShell(shell.id.clone());
                                     }

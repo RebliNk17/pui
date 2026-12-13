@@ -1409,6 +1409,7 @@ mod tests {
                 last_notified_fingerprint: None,
                 last_event_summary: None,
                 last_event_at: None,
+                active_autofix_agent: None,
             },
         );
         app.prefs.settings.status_line_command = "echo ready".into();
@@ -1530,6 +1531,7 @@ mod tests {
                         last_notified_fingerprint: None,
                         last_event_summary: None,
                         last_event_at: None,
+                        active_autofix_agent: None,
                     },
                 );
                 app.prefs.settings.status_line_command = "echo hi".into();
