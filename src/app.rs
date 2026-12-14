@@ -1221,10 +1221,13 @@ impl Pui {
             if self.agents.nodes[&id].stopped && self.agents.nodes[&id].status != "Saved" {
                 return;
             }
-            if self.has_tree() {
-                if self.client.is_none() && !self.resume_agent() {
+            if self.client.is_none() {
+                if !self.resume_agent() {
                     self.connect(&self.ctx.clone(), Some(path));
                 }
+                return;
+            }
+            if self.has_tree() {
                 return;
             }
         }

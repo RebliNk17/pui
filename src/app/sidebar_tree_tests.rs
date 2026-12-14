@@ -989,3 +989,36 @@ fn saved_task_parent_survives_restart_without_reparenting_by_name() {
             .any(|r| r.title == "Task abc · Acceptance checks")
     );
 }
+
+#[test]
+fn mirror_agent_without_node_path_merges_into_session_row_without_duplicating() {
+    let mut app = app();
+    let path = PathBuf::from("/fixture/shared-chat.jsonl");
+    app.sessions = vec![session(path.to_str().unwrap(), "Shared chat")];
+    app.state.session_file = Some(path.display().to_string());
+    let id = app.ensure_agent();
+    // Simulate a mirror node whose `node.path` hasn't been synced yet.
+    app.agents.nodes.get_mut(&id).unwrap().path = None;
+    let roots = forest(&app);
+    assert_eq!(
+        roots.len(),
+        1,
+        "mirror node with live state.session_file must reuse the discovered session row"
+    );
+    assert_eq!(roots[0].path.as_deref(), Some(path.as_path()));
+
+    // Reopening the active disconnected mirror while holding a draft must reconnect
+    // in place without parking a duplicate agent for the same session.
+    app.agents.nodes.get_mut(&id).unwrap().path = Some(path.clone());
+    app.client = None;
+    app.connected = false;
+    app.draft = "keep unsent draft".into();
+    app.open_chat(session(path.to_str().unwrap(), "Shared chat"));
+    assert_eq!(
+        app.agents.nodes.len(),
+        1,
+        "reconnecting active disconnected chat must not park a duplicate agent"
+    );
+    assert!(app.agents.parked.is_empty());
+    assert_eq!(app.draft, "keep unsent draft");
+}
