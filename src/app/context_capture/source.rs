@@ -239,10 +239,16 @@ pub(super) fn menu(
         let (selected, excerpt) = snapshot(range);
         let seen = ctx.cumulative_pass_nr();
         let position = if auto {
-            // Float just above the release point so the selection stays visible.
+            // Float cleanly above the selected line so the popup never covers the text.
+            let min_y = ctx.screen_rect().top() + 8.0;
             ctx.input(|i| i.pointer.interact_pos())
-                .map(|p| p - egui::vec2(12.0, 46.0))
-                .unwrap_or(response.rect.left_top())
+                .map(|p| egui::pos2(p.x - 12.0, (p.y - 60.0).max(min_y)))
+                .unwrap_or_else(|| {
+                    egui::pos2(
+                        response.rect.left(),
+                        (response.rect.top() - 52.0).max(min_y),
+                    )
+                })
         } else {
             response
                 .interact_pointer_pos()
