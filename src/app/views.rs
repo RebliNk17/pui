@@ -1,26 +1,28 @@
 use super::*;
 
+/// Shared unified titlebar height across the sidebar header and workspace top bar.
+pub(super) const TOP_BAR_HEIGHT: f32 = 46.0;
+
 impl Pui {
     pub(super) fn top_bar(&mut self, ctx: &egui::Context) {
         let colors = crate::theme::palette(ctx);
         let mut notifications_button = None;
         egui::TopBottomPanel::top("workspace-bar-v2")
-            .exact_height(if cfg!(target_os = "macos") && self.prefs.hide_sidebar {
-                64.0
-            } else {
-                54.0
-            })
+            .exact_height(TOP_BAR_HEIGHT)
             .frame(
                 egui::Frame::new()
                     .fill(colors.bg)
-                    .inner_margin(egui::Margin::symmetric(20, 0)),
+                    .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
-                if cfg!(target_os = "macos") && self.prefs.hide_sidebar {
-                    ui.add_space(24.0 / ctx.zoom_factor());
-                }
                 ui.horizontal_centered(|ui| {
-                    if icons::button(
+                    // Keep the titlebar on the exact same vertical line when the
+                    // sidebar is hidden by offsetting horizontally past macOS traffic lights.
+                    #[cfg(target_os = "macos")]
+                    if self.prefs.hide_sidebar {
+                        ui.add_space((78.0 / ctx.zoom_factor() - 16.0).max(0.0));
+                    }
+                    let toggle = icons::button(
                         ui,
                         Icon::Sidebar,
                         if self.prefs.hide_sidebar {
@@ -28,12 +30,18 @@ impl Pui {
                         } else {
                             "Hide sessions · ⌘B"
                         },
-                    )
-                    .clicked()
-                    {
+                    );
+                    #[cfg(test)]
+                    ctx.data_mut(|data| {
+                        data.insert_temp(egui::Id::new("workspace-sidebar-toggle"), toggle.rect);
+                    });
+                    if toggle.clicked() {
                         self.prefs.hide_sidebar = !self.prefs.hide_sidebar;
                     }
                     if self.prefs.hide_sidebar {
+                        if icons::button(ui, Icon::Plus, "New chat · ⌘N").clicked() {
+                            self.start_chat_in(self.prefs.cwd.clone());
+                        }
                         self.attention_button(ui);
                     }
                     let narrow = ui.available_width() < 520.0;

@@ -122,26 +122,56 @@ impl Pui {
             .default_width(254.0)
             .width_range(220.0..=480.0)
             .resizable(true)
-            .frame(egui::Frame::new().fill(colors.sidebar).inner_margin(12))
+            .frame(
+                egui::Frame::new()
+                    .fill(colors.sidebar)
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 0,
+                        bottom: 12,
+                    }),
+            )
             .show(ctx, |ui| {
-                // Native traffic lights occupy the top-left strip on macOS.
-                // Keep app content below them instead of offsetting only the name.
-                #[cfg(target_os = "macos")]
-                ui.add_space((32.0 / ctx.zoom_factor() - 12.0).max(12.0));
-                ui.horizontal(|ui| {
-                    ui.set_height(theme::CONTROL_HEIGHT);
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(RichText::new("Pui").size(13.0).strong().color(colors.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Align `+` and the activity clock on the exact same titlebar line as the
+                // workspace chat name bar (y = 0..TOP_BAR_HEIGHT), with macOS traffic lights
+                // occupying the top-left strip and blank space remaining window-draggable.
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), views::TOP_BAR_HEIGHT),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         self.attention_button(ui);
                         let new_chat = icons::button(ui, Icon::Plus, "New chat · ⌘N");
+                        #[cfg(test)]
+                        ctx.data_mut(|data| {
+                            data.insert_temp(
+                                egui::Id::new("sidebar-new-chat-button"),
+                                new_chat.rect,
+                            );
+                        });
                         self.attention_reverse_from(new_chat.id);
                         if new_chat.clicked() {
                             action = Some(Action::NewChat(self.prefs.cwd.clone()));
                         }
-                    });
-                });
-                ui.add_space(6.0);
+                        let drag_w = ui.available_width().max(0.0);
+                        if drag_w > 0.0 {
+                            let (_, drag) = ui.allocate_exact_size(
+                                Vec2::new(drag_w, views::TOP_BAR_HEIGHT),
+                                Sense::click_and_drag(),
+                            );
+                            if drag.drag_started() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            }
+                            if drag.double_clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                                    !ctx.input(|i| i.viewport().maximized.unwrap_or(false)),
+                                ));
+                            }
+                        }
+                    },
+                );
+                ui.add_space(4.0);
                 self.sidebar_navigation(ui);
                 ui.add_space(6.0);
                 // Reserve exactly the footer, then render the session list inside a
@@ -2571,8 +2601,60 @@ mod tests {
             for shape in output.shapes {
                 text(&shape.shape, &mut labels);
             }
-            assert_eq!(labels.iter().filter(|(s, _)| s == "Pui").count(), 1);
+            assert!(
+                !labels.iter().any(|(s, _)| s == "Pui"),
+                "Sidebar header should not render a Pui wordmark"
+            );
             assert!(!labels.iter().any(|(s, _)| s == "New task"));
+            let run_full_header = |ctx: &egui::Context, app: &mut Pui| {
+                for _ in 0..2 {
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                Vec2::new(1024.0, 720.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            if !app.prefs.hide_sidebar {
+                                app.sidebar(ctx);
+                            }
+                            app.top_bar(ctx);
+                        },
+                    );
+                }
+            };
+            run_full_header(&ctx, &mut app);
+            let plus_rect = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("sidebar-new-chat-button")))
+                .expect("sidebar + button rect");
+            let toggle_open = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("workspace-sidebar-toggle")))
+                .expect("workspace sidebar toggle rect");
+            assert!(
+                (plus_rect.center().y - toggle_open.center().y).abs() <= 1.0,
+                "Sidebar + button ({plus_rect:?}) must align vertically with chat titlebar ({toggle_open:?}) at scale {zoom}"
+            );
+            app.prefs.hide_sidebar = true;
+            run_full_header(&ctx, &mut app);
+            let toggle_closed = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("workspace-sidebar-toggle")))
+                .expect("workspace sidebar toggle rect when closed");
+            assert!(
+                (toggle_open.center().y - toggle_closed.center().y).abs() <= 0.5,
+                "Titlebar row must not shift vertically when closing sidebar (open={toggle_open:?}, closed={toggle_closed:?}) at scale {zoom}"
+            );
+            if cfg!(target_os = "macos") {
+                assert!(
+                    toggle_closed.left() * zoom >= 74.0,
+                    "Closed-sidebar titlebar must clear macOS traffic lights horizontally at scale {zoom}: {toggle_closed:?}"
+                );
+            }
+            app.prefs.hide_sidebar = false;
+            for _ in 0..2 {
+                frame(&ctx, &mut app, vec![]);
+            }
             let title = labels.iter().find(|(s, _)| s == "Agents board").unwrap().1;
             let navigation = ["Agents board", "Scheduled tasks", "Settings"]
                 .map(|label| labels.iter().find(|(s, _)| s == label).unwrap().1);
