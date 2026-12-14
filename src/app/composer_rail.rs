@@ -435,27 +435,39 @@ impl Pui {
         let unresolved_comments = self.unresolved_review_comment_count();
         let pr_capsule = self.active_bound_pr().map(|bound| {
             let (status_part, dot_color) = if let Some(detail) = &bound.detail {
-                let (passed, failed, running) = detail.check_counts();
-                let state_color = match detail.state {
-                    pr_pane::PrState::Open => colors.green,
-                    pr_pane::PrState::Merged => colors.accent,
-                    pr_pane::PrState::Closed => colors.red,
-                    pr_pane::PrState::Draft | pr_pane::PrState::Unknown => colors.muted,
-                };
-                if failed > 0 {
-                    (format!("{} · CI failed", detail.state.label()), colors.red)
-                } else if running > 0 {
-                    (
-                        format!("{} · CI running", detail.state.label()),
-                        colors.amber,
-                    )
-                } else if passed > 0 {
-                    (
-                        format!("{} · CI passed", detail.state.label()),
-                        colors.green,
-                    )
-                } else {
-                    (detail.state.label().to_owned(), state_color)
+                match detail.state {
+                    pr_pane::PrState::Merged => ("Merged".to_owned(), colors.accent),
+                    pr_pane::PrState::Closed => ("Closed".to_owned(), colors.red),
+                    _ => {
+                        let (passed, failed, running) = detail.check_counts();
+                        let state_color = match detail.state {
+                            pr_pane::PrState::Open => colors.green,
+                            _ => colors.muted,
+                        };
+                        if failed > 0 {
+                            (format!("{} · CI failed", detail.state.label()), colors.red)
+                        } else if running > 0 {
+                            (
+                                format!("{} · CI running", detail.state.label()),
+                                colors.amber,
+                            )
+                        } else if passed > 0 {
+                            (
+                                format!("{} · CI passed", detail.state.label()),
+                                colors.green,
+                            )
+                        } else {
+                            (detail.state.label().to_owned(), state_color)
+                        }
+                    }
+                }
+            } else if let Some(status) = self.pulls.results.get(&bound.url) {
+                match status.state.as_str() {
+                    "Merged" => ("Merged".to_owned(), colors.accent),
+                    "Closed" => ("Closed".to_owned(), colors.red),
+                    "Open" => ("Open".to_owned(), colors.green),
+                    other if !other.is_empty() => (other.to_owned(), colors.muted),
+                    _ => ("Bound".to_owned(), colors.muted),
                 }
             } else if bound.loading {
                 ("Loading…".to_owned(), colors.muted)

@@ -3103,6 +3103,7 @@ impl eframe::App for Pui {
             self.state.prose_revision,
             self.demo,
         );
+        self.sync_bound_prs_from_pulls();
         if !self.attention.open
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
         {

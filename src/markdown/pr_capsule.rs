@@ -13,6 +13,7 @@ pub(super) struct Capsule {
     pull: crate::pulls::Pull,
     status: Option<crate::pulls::Status>,
     number: Arc<egui::Galley>,
+    state_badge: Option<Arc<egui::Galley>>,
     ci: Arc<egui::Galley>,
     tracking: f32,
     state_color: Color32,
@@ -23,11 +24,25 @@ impl Capsule {
     pub(super) fn new(ui: &Ui, url: &str) -> Option<Self> {
         let (pull, status) = crate::pulls::reference(ui.ctx(), url)?;
         let colors = theme::palette(ui.ctx());
-        let state_color = match status.as_ref().map(|s| s.state.as_str()) {
+        let state_str = status.as_ref().map(|s| s.state.as_str());
+        let state_color = match state_str {
             Some("Merged") => colors.accent,
             Some("Open") => colors.green,
             Some("Closed") => colors.red,
             _ => colors.muted,
+        };
+        let state_badge = match state_str {
+            Some("Merged") => Some(ui.painter().layout_no_wrap(
+                "Merged".into(),
+                FontId::proportional(11.0),
+                state_color,
+            )),
+            Some("Closed") => Some(ui.painter().layout_no_wrap(
+                "Closed".into(),
+                FontId::proportional(11.0),
+                state_color,
+            )),
+            _ => None,
         };
         let (ci, ci_color) = match status.as_ref().map(|s| s.checks.as_str()) {
             Some("Checks passed") => ("CI passed", colors.green),
@@ -44,13 +59,22 @@ impl Capsule {
         let ci = ui
             .painter()
             .layout_no_wrap(ci.into(), FontId::proportional(11.0), ci_color);
-        let width =
-            8.0 + 14.0 + 6.0 + number.size().x + 8.0 + 1.0 + 7.0 + 12.0 + 4.0 + ci.size().x + 8.0;
-        let label = format!(
-            "#{}\u{a0}{}",
-            pull.number,
-            ci.job.text.replace(' ', "\u{a0}")
-        );
+        let badge_extra = state_badge
+            .as_ref()
+            .map_or(0.0, |badge| 6.0 + badge.size().x);
+        let width = 8.0
+            + 14.0
+            + 6.0
+            + number.size().x
+            + badge_extra
+            + 8.0
+            + 1.0
+            + 7.0
+            + 12.0
+            + 4.0
+            + ci.size().x
+            + 8.0;
+        let label = Self::copy_label(&pull, state_badge.as_deref(), &ci);
         let measured = ui
             .painter()
             .layout_no_wrap(
@@ -66,6 +90,7 @@ impl Capsule {
             pull,
             status,
             number,
+            state_badge,
             ci,
             tracking,
             state_color,
@@ -73,13 +98,22 @@ impl Capsule {
         })
     }
 
+    fn copy_label(
+        pull: &crate::pulls::Pull,
+        state_badge: Option<&egui::Galley>,
+        ci: &egui::Galley,
+    ) -> String {
+        let ci_text = ci.job.text.replace(' ', "\u{a0}");
+        if let Some(badge) = state_badge {
+            format!("#{}\u{a0}{}\u{a0}{ci_text}", pull.number, badge.job.text)
+        } else {
+            format!("#{}\u{a0}{ci_text}", pull.number)
+        }
+    }
+
     pub(super) fn append(self, job: &mut LayoutJob, links: &mut Vec<Link>, format: TextFormat) {
         let start = job.text.len();
-        let label = format!(
-            "#{}\u{a0}{}",
-            self.pull.number,
-            self.ci.job.text.replace(' ', "\u{a0}")
-        );
+        let label = Self::copy_label(&self.pull, self.state_badge.as_deref(), &self.ci);
         job.append(
             &label,
             0.0,
@@ -173,7 +207,17 @@ impl Capsule {
         }
         let number_pos = center + egui::vec2(28.0, -self.number.size().y / 2.0);
         painter.galley(number_pos, self.number.clone(), colors.text);
-        let divider = number_pos.x + self.number.size().x + 8.0;
+        let mut cursor_x = number_pos.x + self.number.size().x;
+        if let Some(badge) = &self.state_badge {
+            cursor_x += 6.0;
+            painter.galley(
+                egui::pos2(cursor_x, center.y - badge.size().y / 2.0),
+                badge.clone(),
+                self.state_color,
+            );
+            cursor_x += badge.size().x;
+        }
+        let divider = cursor_x + 8.0;
         painter.line_segment(
             [
                 egui::pos2(divider, rect.top() + 5.0),

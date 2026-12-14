@@ -374,6 +374,7 @@ impl Pui {
                             layout.hidden.insert(Card::BackgroundTasks);
                         }
                         let mut open_pr_from_card = false;
+                        let mut refresh_bound_pr = false;
                         let action = inspector::stack_actions(
                             ui,
                             &mut layout,
@@ -665,15 +666,15 @@ impl Pui {
                                         bound_pr_summary
                                     {
                                         ui.horizontal(|ui| {
-                                            icons::inline(
-                                                ui,
-                                                Icon::Branch,
-                                                if auto_fix {
-                                                    colors.accent
-                                                } else {
-                                                    colors.green
-                                                },
-                                            );
+                                            let icon_color = match state.as_deref() {
+                                                Some("Merged") => colors.accent,
+                                                Some("Closed") => colors.red,
+                                                Some("Open") => colors.green,
+                                                Some("Draft") => colors.muted,
+                                                _ if auto_fix => colors.accent,
+                                                _ => colors.green,
+                                            };
+                                            icons::inline(ui, Icon::Branch, icon_color);
                                             let label = match (state.as_deref(), auto_fix) {
                                                 (Some(st), true) => {
                                                     format!("{num} · {st} · Auto-fix ON")
@@ -700,7 +701,9 @@ impl Pui {
                                         });
                                         ui.add_space(4.0);
                                     }
-                                    self.pulls.show(ui);
+                                    if self.pulls.show(ui) {
+                                        refresh_bound_pr = true;
+                                    }
                                 }
                                 Card::Changes => self.working_tree(ui),
                                 Card::BackgroundTasks => self.background_tasks_card(ui),
@@ -743,6 +746,9 @@ impl Pui {
                         } else if action == Some(Card::Connectors) {
                             self.settings_view.select("Resources");
                             self.settings_open = true;
+                        }
+                        if refresh_bound_pr {
+                            self.refresh_active_bound_pr();
                         }
                     });
     }

@@ -831,6 +831,35 @@ fn fetch_pr_detail(target_url: Option<&str>, cwd: &std::path::Path) -> Result<Pr
     Ok(detail)
 }
 
+fn pr_detail_to_pull_status(detail: &PrDetail) -> crate::pulls::Status {
+    let (passed, failed, running) = detail.check_counts();
+    let checks = if failed > 0 {
+        "Checks failed"
+    } else if running > 0 {
+        "Checks running"
+    } else if passed > 0 {
+        "Checks passed"
+    } else {
+        "No checks"
+    };
+    let review = match detail.review_decision.as_str() {
+        "APPROVED" => "Approved",
+        "CHANGES_REQUESTED" => "Changes requested",
+        "REVIEW_REQUIRED" => "Review required",
+        _ => "",
+    };
+    let updated_at = chrono::DateTime::parse_from_rfc3339(&detail.updated_at)
+        .ok()
+        .map(|dt| dt.timestamp_millis());
+    crate::pulls::Status {
+        state: detail.state.label().to_owned(),
+        checks: checks.to_owned(),
+        review: review.to_owned(),
+        updated_at,
+        error: detail.error.clone(),
+    }
+}
+
 fn spawn_pr_fetch(
     ctx: &egui::Context,
     target_url: Option<String>,
@@ -1009,6 +1038,14 @@ impl Pui {
         self.pr_pane.bound_for(&self.agents.active)
     }
 
+    pub(in crate::app) fn refresh_active_bound_pr(&mut self) {
+        let Some(bound) = self.active_bound_pr().cloned() else {
+            return;
+        };
+        let agent_id = self.agents.active.clone();
+        self.start_pr_fetch_for_agent(&agent_id, Some(bound.url), bound.cwd, false);
+    }
+
     fn bind_pr_for_agent(&mut self, agent_id: &str, url: &str) -> Result<BoundPr, String> {
         let parsed = crate::pulls::parse_url(url.trim()).ok_or_else(|| {
             "Invalid GitHub pull request URL. Expected https://github.com/<owner>/<repo>/pull/<number>."
@@ -1087,10 +1124,13 @@ impl Pui {
     }
 
     /// Processes a freshly fetched `PrDetail` for `agent_id`: updates cached detail,
-    /// disables Auto-fix when Merged/Closed, auto-archives the bound chat when opted in,
-    /// and delivers one structured wake prompt if Auto-fix is ON and a new actionable
-    /// fingerprint appeared.
+    /// mirrors the status into `self.pulls` so inline chat capsules & inspector rows
+    /// update on the same frame, disables Auto-fix when Merged/Closed, auto-archives
+    /// the bound chat when opted in, and delivers one structured wake prompt if
+    /// Auto-fix is ON and a new actionable fingerprint appeared.
     pub(in crate::app) fn apply_pr_detail_update(&mut self, agent_id: &str, mut detail: PrDetail) {
+        let external_url = detail.url.clone();
+        let external_status = pr_detail_to_pull_status(&detail);
         let (auto_fix_enabled, archive_trigger) = if let Some(binding) =
             self.pr_pane.bindings.get_mut(agent_id)
         {
@@ -1113,12 +1153,93 @@ impl Pui {
             return;
         };
 
+        self.pulls
+            .record_external_status(&self.ctx, &external_url, external_status);
+
         if let Some((number, state)) = archive_trigger {
             self.auto_archive_chat_for_pr(agent_id, number, state);
         }
 
         if auto_fix_enabled {
             self.maybe_notify_pr_autofix(agent_id);
+        }
+    }
+
+    /// Mirrors fresher `self.pulls` statuses (e.g. `Merged` / `Closed` detected by the
+    /// chat PR tracker or manual Refresh) into matching `BoundPr` bindings so the
+    /// composer PR pill, top inspector row, and Pull Request pane never lag behind.
+    pub(in crate::app) fn sync_bound_prs_from_pulls(&mut self) {
+        if self.pulls.results.is_empty() || self.pr_pane.bindings.is_empty() {
+            return;
+        }
+        let mut archive_triggers: Vec<(String, u64, PrState)> = Vec::new();
+        let mut refresh_targets: Vec<(String, String, PathBuf)> = Vec::new();
+        for (agent_id, binding) in &mut self.pr_pane.bindings {
+            let Some(status) = self.pulls.results.get(&binding.url) else {
+                continue;
+            };
+            let mapped = match status.state.as_str() {
+                "Merged" => PrState::Merged,
+                "Closed" => PrState::Closed,
+                "Draft" => PrState::Draft,
+                "Open" => PrState::Open,
+                _ => continue,
+            };
+            let state_changed = match binding.detail.as_mut() {
+                Some(detail) => {
+                    // Merge is permanent; never regress Merged back to Open.
+                    if detail.state == PrState::Merged && mapped != PrState::Merged {
+                        false
+                    } else if detail.state != mapped {
+                        detail.state = mapped;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => {
+                    let mut detail = PrDetail {
+                        url: binding.url.clone(),
+                        repo: binding.repo.clone(),
+                        number: binding.number,
+                        state: mapped,
+                        ..Default::default()
+                    };
+                    if mapped.is_terminal() {
+                        detail.auto_merge_enabled = false;
+                    }
+                    binding.detail = Some(detail);
+                    true
+                }
+            };
+            if state_changed {
+                if mapped.is_terminal() {
+                    binding.auto_fix = false;
+                    if let Some(detail) = binding.detail.as_mut() {
+                        detail.auto_merge_enabled = false;
+                    }
+                    if binding.auto_archive_on_close && binding.auto_archived_at.is_none() {
+                        archive_triggers.push((agent_id.clone(), binding.number, mapped));
+                    }
+                }
+                if !self.demo
+                    && !cfg!(test)
+                    && !binding.loading
+                    && !self.pr_pane.in_flight.contains_key(agent_id)
+                {
+                    refresh_targets.push((
+                        agent_id.clone(),
+                        binding.url.clone(),
+                        binding.cwd.clone(),
+                    ));
+                }
+            }
+        }
+        for (agent_id, number, state) in archive_triggers {
+            self.auto_archive_chat_for_pr(&agent_id, number, state);
+        }
+        for (agent_id, url, cwd) in refresh_targets {
+            self.start_pr_fetch_for_agent(&agent_id, Some(url), cwd, false);
         }
     }
 
@@ -1548,17 +1669,20 @@ impl Pui {
         }
         self.pr_pane.pending_rpcs = still_pending;
 
-        // 3. Schedule periodic background polls for all Auto-fix bindings across ALL chats.
+        // 3. Schedule periodic background polls for the active chat's bound PR plus
+        //    all Auto-fix / Auto-archive bindings across all chats (until terminal).
         if self.demo || cfg!(test) {
             return;
         }
         let mut to_poll: Vec<(String, String, PathBuf)> = Vec::new();
         let mut next_delay: Option<Duration> = None;
         for (agent_id, binding) in &self.pr_pane.bindings {
-            if !binding.auto_fix && !binding.auto_archive_on_close {
+            let is_active = agent_id == &self.agents.active;
+            if !is_active && !binding.auto_fix && !binding.auto_archive_on_close {
                 continue;
             }
-            if binding.auto_fix
+            if !is_active
+                && binding.auto_fix
                 && self.agents.nodes.get(agent_id).is_some_and(|n| n.stopped)
                 && !binding.auto_archive_on_close
             {
@@ -3935,5 +4059,54 @@ mod tests {
             )
             .contains("branch protection rules")
         );
+    }
+
+    #[test]
+    fn merged_pr_syncs_bidirectionally_between_pulls_and_bound_pr() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = test_app(&ctx);
+        let url = "https://github.com/acme/infra/pull/1067";
+        let agent = app.agents.active.clone();
+        app.bind_pr_for_agent(&agent, url).unwrap();
+        app.apply_pr_detail_update(
+            &agent,
+            PrDetail {
+                url: url.into(),
+                repo: "acme/infra".into(),
+                number: 1067,
+                state: PrState::Open,
+                checks: vec![PrCheck {
+                    name: "ci".into(),
+                    status: "IN_PROGRESS".into(),
+                    conclusion: String::new(),
+                    details_url: None,
+                }],
+                ..Default::default()
+            },
+        );
+        // BoundPr update must mirror immediately into self.pulls.results.
+        assert_eq!(
+            app.pulls.results.get(url).map(|s| s.state.as_str()),
+            Some("Open")
+        );
+        assert_eq!(
+            app.pulls.results.get(url).map(|s| s.checks.as_str()),
+            Some("Checks running")
+        );
+
+        // When self.pulls detects the PR is Merged, BoundPr must flip to Merged immediately.
+        app.pulls.results.insert(
+            url.into(),
+            crate::pulls::Status {
+                state: "Merged".into(),
+                checks: "Checks passed".into(),
+                ..Default::default()
+            },
+        );
+        app.sync_bound_prs_from_pulls();
+        let bound = app.active_bound_pr().unwrap();
+        assert_eq!(bound.detail.as_ref().unwrap().state, PrState::Merged);
+        assert!(!bound.auto_fix);
     }
 }

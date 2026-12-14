@@ -127,12 +127,19 @@ fn capsules_wrap_in_prose_lists_tables_and_rtl_without_clipping_or_losing_copy_t
                     assert!((rects[0].height() - HEIGHT).abs() < 0.1);
                     let painted = texts(&output);
                     assert!(painted.iter().any(|t| t.galley.job.text == "#220"));
+                    assert!(painted.iter().any(|t| t.galley.job.text == "Merged"));
                     assert!(painted.iter().any(|t| t.galley.job.text == "CI failed"));
                     let prose = painted
                         .iter()
                         .find(|t| t.galley.job.text.contains('\u{a0}'))
                         .unwrap();
-                    assert!(prose.galley.job.text.contains("#220\u{a0}CI\u{a0}failed"));
+                    assert!(
+                        prose
+                            .galley
+                            .job
+                            .text
+                            .contains("#220\u{a0}Merged\u{a0}CI\u{a0}failed")
+                    );
                     assert!(prose.galley.rows.iter().all(|r| r.size.y < 30.0));
                 }
             }
