@@ -377,15 +377,45 @@ fn oauth_connector_uses_mcp_login_and_surfaces_reload_and_signin_reasons() {
             .is_some_and(|e| e.contains("/mcp login atlassian"))
     );
 
-    // 3. Explicit login sends `/mcp login atlassian` and confirms on Pi's signed-in notice.
+    // 3. Explicit login sends `/mcp login atlassian`, confirms on Pi's signed-in notice,
+    //    and auto-dismisses the orphaned RPC loopback-fallback `ctx.ui.input` dialog.
     app.request_connector_login("atlassian");
     let cmd = commands.recv_timeout(Duration::from_secs(1)).unwrap();
     assert_eq!(cmd["message"], "/mcp login atlassian");
+    app.state.apply(json!({
+        "type": "extension_ui_request",
+        "id": "oauth-input-1",
+        "method": "input",
+        "title": "Waiting for sign-in to \"atlassian\". If the browser cannot reach this machine, paste the URL it was redirected to.",
+        "placeholder": "http://127.0.0.1:.../callback?code=..."
+    }));
+    assert_eq!(app.state.dialogs.len(), 1);
     let r3 = receipt(&app);
     let signed_in = json!({"type":"extension_ui_request", "method":"notify", "notifyType":"info",
         "message":"Signed in to MCP server \"atlassian\" (14 tools)."});
     assert!(app.connector_reconnect_record(&signed_in));
+    assert!(
+        app.state.dialogs.is_empty(),
+        "OAuth fallback input dialog must auto-dismiss once loopback sign-in completes"
+    );
     assert!(app.connector_reconnect_record(&r3));
     assert!(app.resource_reload.connector_reconnected("atlassian"));
     assert!(app.state.error.is_none());
+
+    // 4. Manual `/mcp login` typed in chat also auto-dismisses the dialog via State::apply.
+    app.state.apply(json!({
+        "type": "extension_ui_request",
+        "id": "oauth-input-2",
+        "method": "input",
+        "title": "Waiting for sign-in to \"slack\". If the browser cannot reach this machine, paste the URL it was redirected to.",
+        "placeholder": "http://127.0.0.1:.../callback?code=..."
+    }));
+    assert_eq!(app.state.dialogs.len(), 1);
+    app.state.apply(json!({
+        "type": "extension_ui_request",
+        "method": "notify",
+        "notifyType": "info",
+        "message": "Signed in to MCP server \"slack\" (8 tools)."
+    }));
+    assert!(app.state.dialogs.is_empty());
 }

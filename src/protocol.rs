@@ -857,12 +857,47 @@ impl State {
             }
             "extension_ui_request" => match string(&event, "method") {
                 "confirm" | "select" | "input" | "editor" => self.dialogs.push_back(event),
-                "notify" => self.add_diagnostic(string(&event, "message").into()),
+                "notify" => {
+                    let message = string(&event, "message");
+                    dismiss_completed_mcp_signin_dialogs(&mut self.dialogs, message);
+                    self.add_diagnostic(message.into());
+                }
                 _ => {}
             },
             _ => {}
         }
     }
+}
+
+/// Pi's RPC mode aborts `ctx.ui.input` silently when loopback OAuth finishes,
+/// so dismiss the orphaned `"Waiting for sign-in to \"<name>\"."` dialog once
+/// Pi emits the terminal sign-in notification.
+pub(crate) fn dismiss_completed_mcp_signin_dialogs(
+    dialogs: &mut std::collections::VecDeque<Value>,
+    notify_message: &str,
+) {
+    if let Some(rest) = notify_message.strip_prefix("Signed in to MCP server \"")
+        && let Some((name, _)) = rest.split_once('"')
+    {
+        dismiss_mcp_signin_dialog_for(dialogs, name);
+        return;
+    }
+    if notify_message == "Sign-in cancelled."
+        || notify_message.starts_with("Sign-in failed:")
+        || notify_message.starts_with("Signed in, but ")
+    {
+        dialogs.retain(|d| {
+            !(d["method"] == "input" && string(d, "title").starts_with("Waiting for sign-in to \""))
+        });
+    }
+}
+
+pub(crate) fn dismiss_mcp_signin_dialog_for(
+    dialogs: &mut std::collections::VecDeque<Value>,
+    server_name: &str,
+) {
+    let prefix = format!("Waiting for sign-in to \"{server_name}\".");
+    dialogs.retain(|d| !(d["method"] == "input" && string(d, "title").starts_with(&prefix)));
 }
 
 /// Reconstruct a finalized history on a worker, with O(1) tool-result lookup.

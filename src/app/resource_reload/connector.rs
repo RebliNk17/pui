@@ -172,7 +172,9 @@ impl Pui {
             let login_prefix = format!("Signed in to MCP server \"{}\" (", request.name);
             if record["notifyType"] == "info" {
                 if msg.starts_with(&login_prefix) {
+                    let name = request.name.clone();
                     request.confirmed = true;
+                    protocol::dismiss_mcp_signin_dialog_for(&mut self.state.dialogs, &name);
                     return true;
                 }
                 if msg.starts_with(&reconnect_prefix) {
@@ -198,6 +200,9 @@ impl Pui {
             return false;
         }
         let request = self.resource_reload.connector_pending.take().unwrap();
+        if request.login {
+            protocol::dismiss_mcp_signin_dialog_for(&mut self.state.dialogs, &request.name);
+        }
         if record["success"] == true
             && record["data"]["disposition"] == "handled"
             && request.confirmed
