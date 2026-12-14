@@ -336,3 +336,56 @@ fn pending_reconnect_polls_in_background_blocks_retirement_and_clears_only_owned
     assert!(app.connector_reconnect_record(&second_receipt));
     assert_eq!(app.state.error.as_deref(), Some("Unrelated error"));
 }
+
+#[test]
+fn oauth_connector_uses_mcp_login_and_surfaces_reload_and_signin_reasons() {
+    assert!(connector_needs_login("atlassian: needs sign-in"));
+    assert!(connector_needs_login("HTTP 401 Unauthorized"));
+    assert!(!connector_needs_login("Connection timed out"));
+
+    let ctx = egui::Context::default();
+    let (mut app, commands) = app(&ctx);
+
+    // 1. Newly added server not yet loaded in Pi surfaces the /reload hint.
+    app.request_connector_reconnect("atlassian");
+    let _ = commands.recv_timeout(Duration::from_secs(1)).unwrap();
+    let r1 = receipt(&app);
+    let missing = json!({"type":"extension_ui_request", "method":"notify", "notifyType":"error",
+        "message":"No MCP server named \"atlassian\"."});
+    assert!(!app.connector_reconnect_record(&missing));
+    assert!(app.connector_reconnect_record(&r1));
+    assert!(
+        app.state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("/reload") && e.contains("not confirmed"))
+    );
+
+    // 2. Reconnect reporting `(needs sign-in)` is not falsely confirmed as connected.
+    app.request_connector_reconnect("atlassian");
+    let _ = commands.recv_timeout(Duration::from_secs(1)).unwrap();
+    let r2 = receipt(&app);
+    let needs_auth = json!({"type":"extension_ui_request", "method":"notify", "notifyType":"info",
+        "message":"Reconnected to MCP server \"atlassian\" (needs sign-in)."});
+    assert!(!app.connector_reconnect_record(&needs_auth));
+    assert!(app.connector_reconnect_record(&r2));
+    assert!(!app.resource_reload.connector_reconnected("atlassian"));
+    assert!(
+        app.state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("/mcp login atlassian"))
+    );
+
+    // 3. Explicit login sends `/mcp login atlassian` and confirms on Pi's signed-in notice.
+    app.request_connector_login("atlassian");
+    let cmd = commands.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(cmd["message"], "/mcp login atlassian");
+    let r3 = receipt(&app);
+    let signed_in = json!({"type":"extension_ui_request", "method":"notify", "notifyType":"info",
+        "message":"Signed in to MCP server \"atlassian\" (14 tools)."});
+    assert!(app.connector_reconnect_record(&signed_in));
+    assert!(app.connector_reconnect_record(&r3));
+    assert!(app.resource_reload.connector_reconnected("atlassian"));
+    assert!(app.state.error.is_none());
+}

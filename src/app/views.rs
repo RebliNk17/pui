@@ -853,7 +853,7 @@ impl Pui {
             ui.label(theme::small(ui, "No MCP connectors configured."));
         } else {
             let blocked = self.connector_reconnect_blocked();
-            let mut reconnect = None;
+            let mut connector_action: Option<(String, bool)> = None;
             for conn in connectors {
                 ui.push_id(&conn.name, |ui| {
                     // Allocate the action first, from the shared right edge. A
@@ -866,15 +866,31 @@ impl Pui {
                         egui::pos2(row.right() - action_width, row.top()), row.max);
                     let reconnected = self.resource_reload.connector_reconnected(&conn.name);
                     let pending = self.resource_reload.connector_connecting(&conn.name);
-                    let action_label = if pending { "Connecting…" } else { "Reconnect" };
+                    let needs_login = !reconnected
+                        && conn
+                            .error
+                            .as_deref()
+                            .is_some_and(resource_reload::connector_needs_login);
+                    let action_label = if pending {
+                        "Connecting…"
+                    } else if needs_login {
+                        "Sign in"
+                    } else {
+                        "Reconnect"
+                    };
+                    let tip = if needs_login {
+                        "Sign in to this OAuth MCP connector in your browser (/mcp login) without restarting the chat."
+                    } else {
+                        "Reconnect only this connector without restarting the chat. Active requests using it may fail; configuration is not reloaded."
+                    };
                     let action = ui.scope_builder(egui::UiBuilder::new().max_rect(action_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
                         ui.add_enabled(blocked.is_none(),
                             egui::Button::new(RichText::new(action_label).size(10.5)
                                 .color(if conn.error.is_some() && !reconnected { colors.amber } else { colors.muted }))
                                 .frame(false))
-                    }).inner.on_hover_text(blocked.unwrap_or("Reconnect only this connector without restarting the chat. Active requests using it may fail; configuration is not reloaded."))
+                    }).inner.on_hover_text(blocked.unwrap_or(tip))
                         .on_disabled_hover_text(blocked.unwrap_or("Reconnect unavailable."));
-                    if action.clicked() { reconnect = Some(conn.name.clone()); }
+                    if action.clicked() { connector_action = Some((conn.name.clone(), needs_login)); }
                     let dot_center = row.left_center() + egui::vec2(4.0, 0.0);
                     ui.painter().circle_filled(dot_center, 3.0,
                         if pending || (conn.error.is_some() && !reconnected) { colors.amber } else if self.connected { colors.green } else { colors.dim });
@@ -898,8 +914,12 @@ impl Pui {
                     });
                 });
             }
-            if let Some(name) = reconnect {
-                self.request_connector_reconnect(&name);
+            if let Some((name, login)) = connector_action {
+                if login {
+                    self.request_connector_login(&name);
+                } else {
+                    self.request_connector_reconnect(&name);
+                }
             }
             ui.label(theme::small(ui, "Reconnect affects one connector, not the chat. Use /reload when idle to load configuration changes."));
         }
