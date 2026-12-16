@@ -556,6 +556,13 @@ impl Pui {
         if let Some(wrap_up) = &self.turn_ux.wrap_up
             && !wrap_up.dismissed
         {
+            if can_send
+                && !wrap_up.options.is_empty()
+                && self.wrap_up_number_shortcuts_allowed(ctx)
+                && let Some(idx) = consume_wrap_up_number_key(ctx, wrap_up.options.len())
+            {
+                action = TurnUxAction::WrapUpReply(idx);
+            }
             match render_wrap_up_box(ui, wrap_up, can_send) {
                 WrapUpEvent::None => {}
                 WrapUpEvent::Dismiss => action = TurnUxAction::DismissWrapUp,
@@ -583,6 +590,33 @@ impl Pui {
         }
 
         self.apply_turn_ux_action(ctx, action);
+    }
+
+    fn wrap_up_number_shortcuts_allowed(&self, ctx: &egui::Context) -> bool {
+        if self.settings_open
+            || self.search_open
+            || self.kanban.open
+            || self.automation.open
+            || self.tasks.open
+            || self.model_picker_open
+            || self.effort_picker_open
+            || self.attention.open
+            || self.composer_rail.branch_popup_open
+            || self.quick_entry.is_open()
+            || !self.state.dialogs.is_empty()
+            || self.rename_chat.is_some()
+            || self.deletion.confirming()
+            || self.resource_reload.confirming()
+        {
+            return false;
+        }
+        if !ctx.wants_keyboard_input() {
+            return true;
+        }
+        let composer_id = composer_text::widget_id(ctx, "composer");
+        ctx.memory(|m| m.has_focus(composer_id))
+            && self.draft.is_empty()
+            && self.draft_images.is_empty()
     }
 
     fn apply_turn_ux_action(&mut self, ctx: &egui::Context, action: TurnUxAction) {
@@ -886,54 +920,479 @@ enum WrapUpEvent {
     Reply(usize),
 }
 
+fn consume_wrap_up_number_key(ctx: &egui::Context, option_count: usize) -> Option<usize> {
+    if option_count == 0 {
+        return None;
+    }
+    let keys = [
+        (egui::Key::Num1, "1", 0usize),
+        (egui::Key::Num2, "2", 1usize),
+        (egui::Key::Num3, "3", 2usize),
+        (egui::Key::Num4, "4", 3usize),
+    ];
+    ctx.input_mut(|input| {
+        for (key, digit, idx) in keys {
+            if idx >= option_count {
+                break;
+            }
+            let pressed = input.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key {
+                        key: k,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if *k == key
+                        && !modifiers.command
+                        && !modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.shift
+                )
+            });
+            if pressed {
+                input.consume_key(egui::Modifiers::NONE, key);
+                input
+                    .events
+                    .retain(|ev| !matches!(ev, egui::Event::Text(text) if text == digit));
+                return Some(idx);
+            }
+        }
+        None
+    })
+}
+
+/// Lightweight inline Markdown layout for wrap-up recap text: renders `` `code` ``
+/// with themed inline code pills and `**bold**` with crisp emphasis so raw backticks
+/// never leak into the UI.
+fn wrap_up_recap_job(text: &str, colors: &theme::Palette, dark: bool) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let prose_color = if dark {
+        colors.text.gamma_multiply(0.88)
+    } else {
+        colors.text.gamma_multiply(0.92)
+    };
+    let normal_fmt = egui::TextFormat {
+        font_id: FontId::proportional(12.6),
+        color: prose_color,
+        line_height: Some(19.0),
+        ..Default::default()
+    };
+    let bold_fmt = egui::TextFormat {
+        font_id: FontId::new(12.6, egui::FontFamily::Name("body-bold".into())),
+        color: colors.text,
+        line_height: Some(19.0),
+        ..Default::default()
+    };
+    let code_fmt = egui::TextFormat {
+        font_id: FontId::monospace(11.6),
+        color: colors.inline_code_text,
+        background: colors.inline_code_bg,
+        line_height: Some(19.0),
+        ..Default::default()
+    };
+
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut plain_start = 0;
+    let flush_plain = |job: &mut egui::text::LayoutJob, start: usize, end: usize| {
+        if end > start {
+            job.append(&text[start..end], 0.0, normal_fmt.clone());
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'`'
+            && let Some(rel_end) = text[i + 1..].find('`')
+            && rel_end > 0
+        {
+            flush_plain(&mut job, plain_start, i);
+            let code = &text[i + 1..i + 1 + rel_end];
+            job.append(&format!(" {code} "), 0.0, code_fmt.clone());
+            i = i + 1 + rel_end + 1;
+            plain_start = i;
+            continue;
+        }
+        if bytes[i] == b'*'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'*'
+            && let Some(rel_end) = text[i + 2..].find("**")
+            && rel_end > 0
+        {
+            flush_plain(&mut job, plain_start, i);
+            let bold = &text[i + 2..i + 2 + rel_end];
+            job.append(bold, 0.0, bold_fmt.clone());
+            i = i + 2 + rel_end + 2;
+            plain_start = i;
+            continue;
+        }
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    flush_plain(&mut job, plain_start, bytes.len());
+    job
+}
+
+fn blend_color(base: Color32, tint: Color32, alpha: f32) -> Color32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    Color32::from_rgb(
+        (base.r() as f32 * inv + tint.r() as f32 * a).round() as u8,
+        (base.g() as f32 * inv + tint.g() as f32 * a).round() as u8,
+        (base.b() as f32 * inv + tint.b() as f32 * a).round() as u8,
+    )
+}
+
+fn render_wrap_up_tile(
+    ui: &mut egui::Ui,
+    index: usize,
+    label: &str,
+    hue: Color32,
+    enabled: bool,
+    width: f32,
+) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let dark = ui.visuals().dark_mode;
+    let primary = index == 0;
+    let badge_size = 22.0;
+    let pad_x = 10.0;
+    let pad_y = 8.0;
+    let arrow_w = 16.0;
+    let gap = 8.0;
+    let text_w = (width - pad_x * 2.0 - badge_size - gap - arrow_w - gap).max(40.0);
+
+    let text_color = if !enabled {
+        colors.dim
+    } else if primary {
+        colors.text
+    } else {
+        colors.text.gamma_multiply(0.94)
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = text_w;
+    job.append(
+        label,
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(12.3),
+            color: text_color,
+            line_height: Some(16.5),
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    let height = (galley.size().y + pad_y * 2.0).max(36.0);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            enabled,
+            format!("{}. {label}", index + 1),
+        )
+    });
+
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && (response.hovered() || response.has_focus());
+        let fill = if !enabled {
+            colors.surface
+        } else if primary {
+            if hovered {
+                blend_color(colors.surface, hue, if dark { 0.24 } else { 0.16 })
+            } else {
+                blend_color(colors.surface, hue, if dark { 0.14 } else { 0.09 })
+            }
+        } else if hovered {
+            blend_color(colors.surface, hue, if dark { 0.15 } else { 0.10 })
+        } else {
+            blend_color(
+                colors.surface,
+                if dark { Color32::WHITE } else { colors.bg },
+                if dark { 0.025 } else { 0.35 },
+            )
+        };
+        let border = if !enabled {
+            colors.border
+        } else if primary {
+            hue.gamma_multiply(if hovered { 0.62 } else { 0.38 })
+        } else if hovered {
+            hue.gamma_multiply(0.45)
+        } else {
+            colors.border
+        };
+        ui.painter().rect(
+            rect,
+            9,
+            fill,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let badge_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + pad_x + badge_size / 2.0, rect.center().y),
+            Vec2::splat(badge_size),
+        );
+        let badge_fill = if enabled {
+            hue.gamma_multiply(if dark { 0.18 } else { 0.14 })
+        } else {
+            colors.border.gamma_multiply(0.4)
+        };
+        let badge_fg = if enabled { hue } else { colors.dim };
+        ui.painter().rect_filled(badge_rect, 6, badge_fill);
+        ui.painter().text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("{}", index + 1),
+            FontId::new(11.0, egui::FontFamily::Name("body-bold".into())),
+            badge_fg,
+        );
+
+        let text_pos = egui::pos2(
+            badge_rect.right() + gap,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(text_pos, galley, text_color);
+
+        let arrow_color = if !enabled {
+            colors.dim
+        } else if primary || hovered {
+            hue
+        } else {
+            colors.muted
+        };
+        ui.painter().text(
+            egui::pos2(rect.right() - pad_x - 4.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "→",
+            FontId::proportional(12.5),
+            arrow_color,
+        );
+    }
+
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 fn render_wrap_up_box(ui: &mut egui::Ui, wrap_up: &WrapUpBox, can_send: bool) -> WrapUpEvent {
     let colors = theme::palette(ui.ctx());
+    let dark = ui.visuals().dark_mode;
     let mut event = WrapUpEvent::None;
+    let has_footer = wrap_up.question.is_some() || !wrap_up.options.is_empty();
 
-    prompt_ui::compact_inline(ui.ctx()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        prompt_ui::style(ui);
-        ui.horizontal_top(|ui| {
-            let text_w = (ui.available_width() - 34.0).max(80.0);
-            ui.vertical(|ui| {
-                ui.set_width(text_w);
-                ui.add(
-                    egui::Label::new(RichText::new(&wrap_up.recap).size(12.5).color(colors.text))
-                        .wrap(),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                if prompt_ui::icon_action(ui, Icon::Close, "Dismiss wrap-up", true).clicked() {
-                    event = WrapUpEvent::Dismiss;
-                }
-            });
+    let card_border = blend_color(colors.border, colors.accent, if dark { 0.24 } else { 0.18 });
+    let header_fill = blend_color(
+        colors.surface,
+        colors.green,
+        if dark { 0.045 } else { 0.04 },
+    );
+    let footer_fill = if dark {
+        blend_color(colors.bg, colors.surface, 0.45)
+    } else {
+        blend_color(colors.bg, colors.surface, 0.35)
+    };
+
+    egui::Frame::new()
+        .fill(header_fill)
+        .stroke(Stroke::new(1.0_f32, card_border))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            prompt_ui::style(ui);
+
+            // Top section (Option C): green ✓ badge + rich Markdown recap + close button.
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(egui::Margin {
+                    left: 14,
+                    right: 12,
+                    top: 12,
+                    bottom: if has_footer { 11 } else { 12 },
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (badge_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        ui.painter().rect(
+                            badge_rect,
+                            7,
+                            colors.green.gamma_multiply(if dark { 0.16 } else { 0.14 }),
+                            Stroke::new(
+                                1.0_f32,
+                                colors.green.gamma_multiply(if dark { 0.38 } else { 0.35 }),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        icons::draw(ui, badge_rect.shrink(4.5), Icon::Check, colors.green);
+
+                        let text_w = (ui.available_width() - 36.0).max(80.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(text_w);
+                            let job = wrap_up_recap_job(&wrap_up.recap, colors, dark);
+                            ui.add(egui::Label::new(job).wrap());
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            if prompt_ui::icon_action(ui, Icon::Close, "Dismiss wrap-up", true)
+                                .clicked()
+                            {
+                                event = WrapUpEvent::Dismiss;
+                            }
+                        });
+                    });
+                });
+
+            // Footer deck (Option C tint + Option B 2×2 numbered color-badged tiles).
+            if has_footer {
+                let (sep, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep, 0, colors.border);
+
+                egui::Frame::new()
+                    .fill(footer_fill)
+                    .corner_radius(egui::CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 11,
+                        se: 11,
+                    })
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 14,
+                        top: 10,
+                        bottom: 12,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let option_count = wrap_up.options.len();
+                        let show_hint =
+                            can_send && option_count > 0 && ui.available_width() >= 380.0;
+                        if let Some(question) = &wrap_up.question {
+                            ui.horizontal(|ui| {
+                                let q_color = if dark {
+                                    blend_color(colors.text, colors.accent, 0.35)
+                                } else {
+                                    colors.text
+                                };
+                                let q_w = if show_hint {
+                                    (ui.available_width() - 110.0).max(100.0)
+                                } else {
+                                    ui.available_width()
+                                };
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(q_w, 18.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(question)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(q_color),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                                if show_hint {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let hint = if option_count == 1 {
+                                            "Press 1 or click".to_owned()
+                                        } else {
+                                            format!("Press 1–{option_count} or click")
+                                        };
+                                        ui.label(RichText::new(hint).size(10.5).color(colors.dim));
+                                    });
+                                }
+                            });
+                        } else if show_hint {
+                            ui.horizontal(|ui| {
+                                let hint = if option_count == 1 {
+                                    "Press 1 or click".to_owned()
+                                } else {
+                                    format!("Press 1–{option_count} or click")
+                                };
+                                ui.label(RichText::new(hint).size(10.5).color(colors.dim));
+                            });
+                        }
+
+                        if !wrap_up.options.is_empty() {
+                            ui.add_space(9.0);
+                            let hues = [colors.accent, colors.green, colors.blue, colors.amber];
+                            let gap = 8.0;
+                            let avail = ui.available_width();
+                            let two_cols = avail >= 420.0 && wrap_up.options.len() >= 2;
+                            if two_cols {
+                                let col_w = ((avail - gap) / 2.0).max(120.0);
+                                ui.spacing_mut().item_spacing.y = gap;
+                                for row_idx in (0..wrap_up.options.len()).step_by(2) {
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        let remaining = wrap_up.options.len() - row_idx;
+                                        if remaining == 1 {
+                                            let opt = &wrap_up.options[row_idx];
+                                            if render_wrap_up_tile(
+                                                ui,
+                                                row_idx,
+                                                &opt.label,
+                                                hues[row_idx % hues.len()],
+                                                can_send,
+                                                avail,
+                                            )
+                                            .clicked()
+                                            {
+                                                event = WrapUpEvent::Reply(row_idx);
+                                            }
+                                        } else {
+                                            for offset in 0..2 {
+                                                let idx = row_idx + offset;
+                                                let opt = &wrap_up.options[idx];
+                                                if render_wrap_up_tile(
+                                                    ui,
+                                                    idx,
+                                                    &opt.label,
+                                                    hues[idx % hues.len()],
+                                                    can_send,
+                                                    col_w,
+                                                )
+                                                .clicked()
+                                                {
+                                                    event = WrapUpEvent::Reply(idx);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            } else {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                for (idx, opt) in wrap_up.options.iter().enumerate() {
+                                    if render_wrap_up_tile(
+                                        ui,
+                                        idx,
+                                        &opt.label,
+                                        hues[idx % hues.len()],
+                                        can_send,
+                                        avail,
+                                    )
+                                    .clicked()
+                                    {
+                                        event = WrapUpEvent::Reply(idx);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            }
         });
-        if let Some(question) = &wrap_up.question {
-            ui.add_space(6.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(question)
-                        .size(12.5)
-                        .strong()
-                        .color(colors.text),
-                )
-                .wrap(),
-            );
-        }
-        if !wrap_up.options.is_empty() {
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                for (idx, opt) in wrap_up.options.iter().enumerate() {
-                    if prompt_ui::button(ui, &opt.label, prompt_ui::Button::Secondary, can_send)
-                        .clicked()
-                    {
-                        event = WrapUpEvent::Reply(idx);
-                    }
-                }
-            });
-        }
-    });
     event
 }
 
@@ -1576,5 +2035,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wrap_up_parses_inline_markdown_and_supports_number_shortcuts_safely() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let colors = theme::palette(&ctx);
+        let job = wrap_up_recap_job("Committed **Phase 1** (`6910e74`) in `hub/`.", colors, true);
+        assert!(job.text.contains("Phase 1"));
+        assert!(job.text.contains("6910e74"));
+        assert!(job.text.contains("hub/"));
+        assert!(!job.text.contains('`'));
+        assert!(!job.text.contains("**"));
+
+        let mut app = test_app(&ctx);
+        app.demo = false;
+        let (client, _events, commands) = rpc::Client::stub_with_records();
+        app.client = Some(client);
+        app.connected = true;
+        let source = app.agents.active.clone();
+        app.agent_control(
+            &source,
+            &json!({
+                "action": "turn_wrap_up",
+                "recap": "Finished `hub/` work.",
+                "question": "What next?",
+                "options": [
+                    { "label": "Polish UI", "prompt": "Proceed with UI polish" },
+                    { "label": "Run tests", "prompt": "Run full test suite" }
+                ]
+            }),
+        )
+        .unwrap();
+
+        let press_digit = |key: egui::Key, text: &str| {
+            vec![
+                egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text(text.into()),
+            ]
+        };
+
+        // Typing into a non-empty focused composer must NEVER trigger wrap-up shortcuts.
+        let composer_id = composer_text::widget_id(&ctx, "composer");
+        ctx.memory_mut(|m| m.request_focus(composer_id));
+        app.draft = "14 ".into();
+        let _ = render_frame(
+            &ctx,
+            &mut app,
+            Vec2::new(760.0, 600.0),
+            press_digit(egui::Key::Num2, "2"),
+        );
+        assert!(!app.turn_ux.wrap_up.as_ref().unwrap().dismissed);
+        assert!(commands.try_recv().is_err());
+
+        // With an empty focused composer, pressing `1` immediately selects option 1.
+        app.draft.clear();
+        let _ = render_frame(
+            &ctx,
+            &mut app,
+            Vec2::new(760.0, 600.0),
+            press_digit(egui::Key::Num1, "1"),
+        );
+        assert!(app.turn_ux.wrap_up.is_none());
+        let sent = commands
+            .try_recv()
+            .expect("option 1 should send immediately");
+        assert_eq!(sent["message"], "Proceed with UI polish");
     }
 }
