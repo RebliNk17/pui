@@ -83,6 +83,8 @@ impl QueueFilter {
 #[derive(Default)]
 pub(in crate::app) struct IntentDraft {
     pub open: bool,
+    pub raw_intake: String,
+    pub refining_agent: Option<String>,
     pub title: String,
     pub objective: String,
     pub constraints: String,
@@ -121,6 +123,66 @@ impl IntentDraft {
             checks_lines: default_checks.join("\n"),
             ..Default::default()
         };
+    }
+
+    pub fn apply_structured(
+        &mut self,
+        s: crate::factory::intent::StructuredIntent,
+        valid_blueprints: &[crate::factory::intent::Blueprint],
+    ) {
+        if !s.title.trim().is_empty() {
+            self.title = s.title.trim().to_owned();
+        }
+        if !s.objective.trim().is_empty() {
+            self.objective = s.objective.trim().to_owned();
+        }
+        if !s.constraints.trim().is_empty() {
+            self.constraints = s.constraints.trim().to_owned();
+        }
+        if !s.non_goals.trim().is_empty() {
+            self.non_goals = s.non_goals.trim().to_owned();
+        }
+        if let Some(bp_id) = s.blueprint_id.as_deref()
+            && let Some(bp) = valid_blueprints.iter().find(|b| b.id == bp_id)
+        {
+            self.blueprint_id = bp.id.clone();
+            self.risk_tier = bp.default_risk;
+            self.autonomy = bp.default_autonomy;
+        }
+        if let Some(risk) = s.risk_tier {
+            self.risk_tier = risk;
+        }
+        if let Some(ticket) = s.trigger_ticket.filter(|t| !t.trim().is_empty()) {
+            self.trigger_ticket = ticket.trim().to_owned();
+        }
+        if !s.acceptance_criteria.is_empty() {
+            self.criteria_lines = s
+                .acceptance_criteria
+                .into_iter()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if !s.frozen_checks.is_empty() {
+            self.checks_lines = s
+                .frozen_checks
+                .into_iter()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if !s.holdout_scenarios.is_empty() {
+            self.holdout_lines = s
+                .holdout_scenarios
+                .into_iter()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        self.error = None;
     }
 }
 

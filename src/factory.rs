@@ -616,4 +616,41 @@ mod tests {
         assert!(triggers::handle_scheduled_signal(&mut store, &job_sig, 3005).is_none());
         assert_eq!(store.intents.len(), 2);
     }
+
+    #[test]
+    fn structured_intent_parser_extracts_fenced_json_and_builds_refiner_prompt() {
+        let prompt = intent::build_intent_refiner_prompt(
+            "ALTM-15402: Add rate limiter",
+            "Rust service",
+            &["cargo test --offline".into()],
+            &builtin_blueprints(),
+        );
+        assert!(prompt.contains("ALTM-15402"));
+        assert!(prompt.contains("holdout_scenarios"));
+        assert!(prompt.contains("cargo test --offline"));
+
+        let llm_reply = "I inspected the repo and ticket.\n\n```json\n{\n\
+            \"title\": \"Add token-bucket rate limiter\",\n\
+            \"objective\": \"Enforce per-tenant rate limits on /v1/events.\",\n\
+            \"constraints\": \"Zero new runtime dependencies\",\n\
+            \"non_goals\": \"Distributed Redis state\",\n\
+            \"blueprint_id\": \"feature-delivery\",\n\
+            \"risk_tier\": \"medium\",\n\
+            \"trigger_ticket\": \"ALTM-15402\",\n\
+            \"acceptance_criteria\": [\"Return 429 with Retry-After\"],\n\
+            \"frozen_checks\": [\"cargo test --offline -- rate_limit\"],\n\
+            \"holdout_scenarios\": [\"Burst 500 concurrent requests without panic\"]\n\
+        }\n```\n";
+        let parsed = intent::parse_structured_intent(llm_reply).unwrap();
+        assert_eq!(parsed.title, "Add token-bucket rate limiter");
+        assert_eq!(parsed.blueprint_id.as_deref(), Some("feature-delivery"));
+        assert_eq!(parsed.risk_tier, Some(RiskTier::Medium));
+        assert_eq!(parsed.trigger_ticket.as_deref(), Some("ALTM-15402"));
+        assert_eq!(parsed.acceptance_criteria.len(), 1);
+        assert_eq!(
+            parsed.frozen_checks,
+            vec!["cargo test --offline -- rate_limit"]
+        );
+        assert_eq!(parsed.holdout_scenarios.len(), 1);
+    }
 }

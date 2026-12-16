@@ -493,3 +493,129 @@ impl Intent {
         Ok(())
     }
 }
+
+/// Structured output produced by the 1-click "Structure with AI" Intent Refiner.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredIntent {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
+    pub constraints: String,
+    #[serde(default)]
+    pub non_goals: String,
+    #[serde(default)]
+    pub blueprint_id: Option<String>,
+    #[serde(default)]
+    pub risk_tier: Option<RiskTier>,
+    #[serde(default)]
+    pub trigger_ticket: Option<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub frozen_checks: Vec<String>,
+    #[serde(default)]
+    pub holdout_scenarios: Vec<String>,
+}
+
+/// Builds a read-only Pi prompt that inspects the repo (and any referenced Jira/GitHub
+/// ticket via available tools/MCP) to synthesize a complete Executable Intent JSON object.
+pub fn build_intent_refiner_prompt(
+    raw_input: &str,
+    context_bundle: &str,
+    default_checks: &[String],
+    blueprints: &[Blueprint],
+) -> String {
+    let bp_list: Vec<String> = blueprints
+        .iter()
+        .map(|b| format!("- `{}`: {}", b.id, b.description))
+        .collect();
+    let checks_hint = if default_checks.is_empty() {
+        "(none configured yet — inspect the repo to pick exact local build/test/lint commands)"
+            .to_owned()
+    } else {
+        default_checks.join(", ")
+    };
+
+    format!(
+        "# Pui Software Factory — Executable Intent Refiner (Read-Only)\n\n\
+         Turn the user's rough request or Jira/GitHub ticket below into a crisp, complete, machine-readable Executable Intent.\n\
+         If the input references a Jira key (e.g. `ALTM-12345`), GitHub issue/PR URL, or local file path, inspect it using your available read-only tools (MCP, `gh`, `read`, `rg`) before finalizing the spec.\n\n\
+         ## Raw User Input / Ticket\n{}\n\n\
+         ## Shared Engineering Context\n{}\n\n\
+         ## Known Default Repo Checks\n{}\n\n\
+         ## Available Blueprints\n{}\n\n\
+         ## Output Format (STRICT)\n\
+         Respond with a single fenced ```json code block matching this exact schema (no trailing commentary after the closing fence):\n\
+         ```json\n\
+         {{\n\
+           \"title\": \"Short imperative title (<= 80 chars)\",\n\
+           \"objective\": \"Clear, unambiguous technical specification with exact files/behaviors\",\n\
+           \"constraints\": \"Hard constraints, invariants, compatibility requirements\",\n\
+           \"non_goals\": \"Explicit scope exclusions so the Build agent stays focused\",\n\
+           \"blueprint_id\": \"feature-delivery | bug-incident | security-remediation | app-modernization | maintenance-deps\",\n\
+           \"risk_tier\": \"low | medium | high | critical\",\n\
+           \"trigger_ticket\": \"Optional Jira key or GitHub issue URL if referenced, else null\",\n\
+           \"acceptance_criteria\": [\"Concrete verifiable requirement 1\", \"Concrete verifiable requirement 2\"],\n\
+           \"frozen_checks\": [\"exact local test/lint/build command 1\"],\n\
+           \"holdout_scenarios\": [\"Adversarial/edge-case verification hidden from Build agent\"]\n\
+         }}\n\
+         ```\n",
+        raw_input.trim(),
+        if context_bundle.trim().is_empty() {
+            "(no shared context recorded yet)"
+        } else {
+            context_bundle.trim()
+        },
+        checks_hint,
+        bp_list.join("\n"),
+    )
+}
+
+/// Extracts and deserializes a `StructuredIntent` from raw LLM output, tolerating
+/// fenced ```json blocks or surrounding prose.
+pub fn parse_structured_intent(raw: &str) -> Result<StructuredIntent, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("AI refiner returned an empty response.".into());
+    }
+    if let Ok(parsed) = serde_json::from_str::<StructuredIntent>(trimmed)
+        && (!parsed.title.trim().is_empty() || !parsed.objective.trim().is_empty())
+    {
+        return Ok(parsed);
+    }
+
+    // Check fenced ```json ... ``` or ``` ... ``` blocks from last to first.
+    let mut search = trimmed;
+    let mut fenced_candidates = Vec::new();
+    while let Some(start) = search.find("```") {
+        let after = &search[start + 3..];
+        let body_start = after.find('\n').map(|i| i + 1).unwrap_or(0);
+        let body = &after[body_start..];
+        if let Some(end) = body.find("```") {
+            fenced_candidates.push(body[..end].trim());
+            search = &body[end + 3..];
+        } else {
+            break;
+        }
+    }
+    for cand in fenced_candidates.into_iter().rev() {
+        if let Ok(parsed) = serde_json::from_str::<StructuredIntent>(cand)
+            && (!parsed.title.trim().is_empty() || !parsed.objective.trim().is_empty())
+        {
+            return Ok(parsed);
+        }
+    }
+
+    // Fallback: locate the outermost `{ ... }` slice.
+    if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && close > open
+        && let Ok(parsed) = serde_json::from_str::<StructuredIntent>(&trimmed[open..=close])
+        && (!parsed.title.trim().is_empty() || !parsed.objective.trim().is_empty())
+    {
+        return Ok(parsed);
+    }
+
+    Err("Could not parse structured JSON intent from AI response.".into())
+}

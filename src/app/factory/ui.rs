@@ -1046,6 +1046,69 @@ impl Pui {
                     });
                     ui.add_space(8.0);
 
+                    // Quick AI Intake box: paste a rough prompt, Jira key, or GitHub issue URL
+                    let refining = self.factory.draft.refining_agent.is_some();
+                    let mut trigger_refine = false;
+                    let mut cancel_refine = false;
+                    egui::Frame::new()
+                        .fill(colors.accent.gamma_multiply(0.08))
+                        .stroke(Stroke::new(1.0_f32, colors.accent.gamma_multiply(0.30)))
+                        .corner_radius(9)
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                icons::inline(ui, Icon::Spark, colors.accent);
+                                ui.label(
+                                    RichText::new("Quick Intake · Rough prompt or Jira / GitHub ticket")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(colors.text),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if refining {
+                                        if action_pill(ui, "Cancel", colors.red, false, true)
+                                            .clicked()
+                                        {
+                                            cancel_refine = true;
+                                        }
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("Structuring…")
+                                                .size(11.5)
+                                                .color(colors.accent),
+                                        );
+                                    } else if action_pill(
+                                        ui,
+                                        "✦ Structure with AI",
+                                        colors.accent,
+                                        true,
+                                        true,
+                                    )
+                                    .on_hover_text(
+                                        "Inspects the repo & referenced ticket in read-only mode to populate title, objective, constraints, acceptance criteria, frozen checks, and holdout scenarios.",
+                                    )
+                                    .clicked()
+                                    {
+                                        trigger_refine = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            factory_input(
+                                ui,
+                                &mut self.factory.draft.raw_intake,
+                                "Paste a rough idea, Jira key (e.g. ALTM-15402), GitHub issue URL, or full ticket text, then click \"✦ Structure with AI\"…",
+                                true,
+                            );
+                        });
+                    if trigger_refine {
+                        self.start_intent_structuring();
+                    } else if cancel_refine {
+                        self.cancel_intent_structuring();
+                    }
+                    ui.add_space(10.0);
+
                     ui.label(RichText::new("Title").size(11.5).color(colors.muted));
                     factory_input(
                         ui,
@@ -1062,6 +1125,31 @@ impl Pui {
                         "Describe the desired behavior, inputs/outputs, edge cases, and rationale…",
                         true,
                     );
+                    ui.add_space(6.0);
+
+                    ui.horizontal_top(|ui| {
+                        let half = ((ui.available_width() - 8.0) / 2.0).max(120.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(half);
+                            ui.label(RichText::new("Constraints").size(11.5).color(colors.muted));
+                            factory_input(
+                                ui,
+                                &mut self.factory.draft.constraints,
+                                "Invariants, compatibility, performance limits…",
+                                false,
+                            );
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(half);
+                            ui.label(RichText::new("Non-goals").size(11.5).color(colors.muted));
+                            factory_input(
+                                ui,
+                                &mut self.factory.draft.non_goals,
+                                "Explicit out-of-scope items…",
+                                false,
+                            );
+                        });
+                    });
                     ui.add_space(8.0);
 
                     // Blueprint selector

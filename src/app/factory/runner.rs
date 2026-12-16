@@ -22,6 +22,129 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_OUTPUT_BYTES: u64 = 16 * 1024;
 
 impl Pui {
+    /// Launches a read-only Pi RPC worker to expand a rough prompt or Jira/GitHub
+    /// ticket into a structured Executable Intent inside Intent Studio.
+    pub(in crate::app) fn start_intent_structuring(&mut self) {
+        let raw = if !self.factory.draft.raw_intake.trim().is_empty() {
+            self.factory.draft.raw_intake.trim().to_owned()
+        } else {
+            let mut parts = Vec::new();
+            if !self.factory.draft.trigger_ticket.trim().is_empty() {
+                parts.push(format!(
+                    "Ticket: {}",
+                    self.factory.draft.trigger_ticket.trim()
+                ));
+            }
+            if !self.factory.draft.title.trim().is_empty() {
+                parts.push(format!("Title: {}", self.factory.draft.title.trim()));
+            }
+            if !self.factory.draft.objective.trim().is_empty() {
+                parts.push(format!(
+                    "Objective: {}",
+                    self.factory.draft.objective.trim()
+                ));
+            }
+            parts.join("\n")
+        };
+        if raw.trim().is_empty() {
+            self.factory.draft.error = Some(
+                "Paste a rough prompt, Jira key (e.g. ALTM-15402), or GitHub issue URL first."
+                    .into(),
+            );
+            return;
+        }
+        self.factory.draft.error = None;
+
+        if self.demo {
+            let structured = crate::factory::intent::StructuredIntent {
+                title: crate::factory::context::truncate_utf8(
+                    raw.lines()
+                        .next()
+                        .unwrap_or("Structured factory intent")
+                        .trim(),
+                    72,
+                ),
+                objective: format!(
+                    "Structured executable specification derived from intake:\n{raw}"
+                ),
+                constraints:
+                    "Keep diff scoped strictly to the ticket; preserve backward compatibility."
+                        .into(),
+                non_goals: "Unrelated refactors or infrastructure changes outside scope.".into(),
+                blueprint_id: Some("feature-delivery".into()),
+                risk_tier: Some(crate::factory::intent::RiskTier::Medium),
+                trigger_ticket: None,
+                acceptance_criteria: vec![
+                    "Core behavior matches ticket requirements with clear error handling".into(),
+                    "Unit and integration tests cover primary and edge cases".into(),
+                ],
+                frozen_checks: self
+                    .factory
+                    .store
+                    .context_for(&self.prefs.cwd)
+                    .map(|c| c.default_checks.clone())
+                    .unwrap_or_default(),
+                holdout_scenarios: vec![
+                    "Verify concurrent/boundary inputs do not corrupt state or leak secrets".into(),
+                ],
+            };
+            let bps = self.factory.store.blueprints.clone();
+            self.factory.draft.apply_structured(structured, &bps);
+            self.factory.notice = Some("Structured intent populated (design preview).".into());
+            return;
+        }
+
+        if let Some(prev) = self.factory.draft.refining_agent.take() {
+            self.stop_agent_tree(&prev);
+        }
+        let cwd = self.prefs.cwd.clone();
+        let (context_bundle, default_checks) =
+            if let Some(pack) = self.factory.store.context_for(&cwd) {
+                (
+                    pack.compile_prompt_bundle(Capability::Understand, 3500),
+                    pack.default_checks.clone(),
+                )
+            } else {
+                (String::new(), Vec::new())
+            };
+        let prompt = crate::factory::intent::build_intent_refiner_prompt(
+            &raw,
+            &context_bundle,
+            &default_checks,
+            &self.factory.store.blueprints,
+        );
+        let source = self.ensure_agent();
+        let req = json!({
+            "action": "spawn_background",
+            "name": "Factory · Structure Intent with AI",
+            "task": prompt,
+            "access": "read-only",
+            "cwd": cwd.to_string_lossy().to_string(),
+        });
+        match self.agent_control(&source, &req) {
+            Ok(resp) => {
+                if let Some(aid) = resp["agent_id"].as_str().map(str::to_owned) {
+                    if let Some(node) = self.agents.nodes.get_mut(&aid) {
+                        node.needs_report = false;
+                    }
+                    self.factory.draft.refining_agent = Some(aid);
+                    self.factory.notice =
+                        Some("Structuring executable intent with read-only AI worker…".into());
+                }
+            }
+            Err(err) => {
+                self.factory.draft.error = Some(format!("Could not start AI refiner: {err}"));
+            }
+        }
+    }
+
+    pub(in crate::app) fn cancel_intent_structuring(&mut self) {
+        if let Some(aid) = self.factory.draft.refining_agent.take() {
+            self.stop_agent_tree(&aid);
+            self.factory.notice = Some("Cancelled AI intent structuring.".into());
+        }
+    }
+
     pub(in crate::app) fn notify_factory_pr_signal(
         &mut self,
         signal: &crate::factory::triggers::PrFailureSignal,
@@ -260,6 +383,58 @@ impl Pui {
         if self.demo {
             return;
         }
+        // 0. Poll any in-flight "Structure with AI" Intent Refiner worker.
+        if let Some(refiner_id) = self.factory.draft.refining_agent.clone() {
+            let result = self.agents.nodes.get(&refiner_id).and_then(|node| {
+                if !node.settled && !node.stopped {
+                    return None;
+                }
+                let text = if refiner_id == self.agents.active {
+                    self.state
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
+                        .map(|m| m.text.clone())
+                        .unwrap_or_default()
+                } else {
+                    self.agents
+                        .parked
+                        .get(&refiner_id)
+                        .and_then(|c| {
+                            c.state
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
+                                .map(|m| m.text.clone())
+                        })
+                        .unwrap_or_default()
+                };
+                Some((node.failure.clone(), text))
+            });
+            if let Some((failure, text)) = result {
+                self.factory.draft.refining_agent = None;
+                if let Some(err) = failure {
+                    self.factory.draft.error = Some(format!("AI refiner failed: {err}"));
+                } else {
+                    match crate::factory::intent::parse_structured_intent(&text) {
+                        Ok(structured) => {
+                            let bps = self.factory.store.blueprints.clone();
+                            self.factory.draft.apply_structured(structured, &bps);
+                            self.factory.notice = Some(
+                                "Structured executable intent populated — review and launch when ready."
+                                    .into(),
+                            );
+                        }
+                        Err(err) => {
+                            self.factory.draft.error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
         // 1. Drain completed host background jobs (worktree creation, frozen checks, release, operate).
         let mut completed_jobs = Vec::new();
         self.factory.host_rx.retain(|rx| match rx.try_recv() {
