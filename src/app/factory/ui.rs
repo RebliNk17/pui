@@ -156,6 +156,14 @@ impl Pui {
                                 self.factory.store.policy.default_autonomy.label(),
                                 colors.accent,
                             );
+                            let active_triggers = self.factory.store.triggers.active_rule_count();
+                            if active_triggers > 0 {
+                                status_pill(
+                                    ui,
+                                    &format!("{active_triggers} trigger{}", if active_triggers == 1 { "" } else { "s" }),
+                                    colors.green,
+                                );
+                            }
                         });
                         ui.label(
                             RichText::new(
@@ -1887,6 +1895,266 @@ impl Pui {
                 }
             });
 
+        ui.add_space(12.0);
+
+        // Continuous Execution Triggers (PR/CI Monitors & Scheduled Tasks)
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(11)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Continuous Execution Triggers (PR/CI & Scheduled Tasks)")
+                            .size(13.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    let count = self.factory.store.triggers.active_rule_count();
+                    let pill_label = if count > 0 {
+                        format!("{count} active")
+                    } else {
+                        "Off".into()
+                    };
+                    status_pill(
+                        ui,
+                        &pill_label,
+                        if count > 0 { colors.green } else { colors.muted },
+                    );
+                });
+                ui.label(
+                    RichText::new(
+                        "Automatically enqueue deduplicated Software Factory intents when bound PRs fail CI/reviews or when Scheduled Tasks & shell monitors fire.",
+                    )
+                    .size(11.5)
+                    .color(colors.muted),
+                );
+                ui.add_space(8.0);
+
+                // PR / CI failure triggers
+                ui.label(
+                    RichText::new("GitHub PR & CI Failure Monitor")
+                        .size(12.0)
+                        .strong()
+                        .color(colors.text),
+                );
+                ui.add_space(4.0);
+                let prev_ci = self.factory.store.triggers.pr_ci_failures_enabled;
+                let prev_conf = self.factory.store.triggers.pr_merge_conflicts_enabled;
+                let prev_rev = self.factory.store.triggers.pr_review_changes_enabled;
+                let prev_auto = self.factory.store.triggers.pr_auto_launch;
+                ui.checkbox(
+                    &mut self.factory.store.triggers.pr_ci_failures_enabled,
+                    "Enqueue Factory intent when a bound PR has failing CI checks",
+                );
+                ui.checkbox(
+                    &mut self.factory.store.triggers.pr_merge_conflicts_enabled,
+                    "Enqueue Factory intent when a bound PR has merge conflicts",
+                );
+                ui.checkbox(
+                    &mut self.factory.store.triggers.pr_review_changes_enabled,
+                    "Enqueue Factory intent when reviewers request changes",
+                );
+                ui.checkbox(
+                    &mut self.factory.store.triggers.pr_auto_launch,
+                    "Auto-launch PR trigger intents immediately (up to lane concurrency cap)",
+                );
+                if self.factory.store.triggers.pr_ci_failures_enabled != prev_ci
+                    || self.factory.store.triggers.pr_merge_conflicts_enabled != prev_conf
+                    || self.factory.store.triggers.pr_review_changes_enabled != prev_rev
+                    || self.factory.store.triggers.pr_auto_launch != prev_auto
+                {
+                    changed = true;
+                }
+                ui.add_space(6.0);
+                let bps = self.factory.store.blueprints.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("PR blueprint:").size(11.5).color(colors.muted));
+                    for bp in &bps {
+                        let active = self.factory.store.triggers.pr_blueprint_id == bp.id;
+                        if action_pill(ui, &bp.name, colors.accent, active, true).clicked() {
+                            self.factory.store.triggers.pr_blueprint_id = bp.id.clone();
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("PR autonomy:").size(11.5).color(colors.muted));
+                    for mode in AutonomyMode::ALL {
+                        let active = self.factory.store.triggers.pr_autonomy == mode;
+                        if action_pill(ui, mode.label(), colors.blue, active, true).clicked() {
+                            self.factory.store.triggers.pr_autonomy = mode;
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // Scheduled Tasks & Monitors rules
+                ui.label(
+                    RichText::new("Scheduled Tasks & Monitors → Factory Rules")
+                        .size(12.0)
+                        .strong()
+                        .color(colors.text),
+                );
+                ui.add_space(4.0);
+
+                // Quick-bind any existing Scheduled Task or Monitor in Pui
+                let live_jobs = self.automation.job_summaries();
+                if !live_jobs.is_empty() {
+                    ui.label(
+                        RichText::new("Bind an existing Scheduled Task / Monitor:")
+                            .size(11.0)
+                            .color(colors.muted),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for (jid, jname) in &live_jobs {
+                            let already = self
+                                .factory
+                                .store
+                                .triggers
+                                .scheduled_rules
+                                .iter()
+                                .any(|r| r.job_id.as_deref() == Some(jid.as_str()));
+                            let label = if already {
+                                format!("✓ {jname}")
+                            } else {
+                                format!("+ Bind \"{jname}\"")
+                            };
+                            if action_pill(ui, &label, colors.green, already, !already).clicked() {
+                                self.factory.store.triggers.scheduled_rules.push(
+                                    crate::factory::triggers::ScheduledTriggerRule {
+                                        id: format!(
+                                            "rule-{}",
+                                            &uuid::Uuid::new_v4().to_string()[..6]
+                                        ),
+                                        enabled: true,
+                                        job_id: Some(jid.clone()),
+                                        job_name_filter: jname.clone(),
+                                        blueprint_id: self.factory.new_trigger_blueprint.clone(),
+                                        risk_tier: RiskTier::Medium,
+                                        autonomy: self.factory.store.policy.default_autonomy,
+                                        auto_launch: false,
+                                        budget_usd: self.factory.store.policy.default_run_budget_usd,
+                                        trigger_count: 0,
+                                        last_triggered_at: None,
+                                    },
+                                );
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+
+                let mut remove_rule = None;
+                for (idx, rule) in self
+                    .factory
+                    .store
+                    .triggers
+                    .scheduled_rules
+                    .iter_mut()
+                    .enumerate()
+                {
+                    egui::Frame::new()
+                        .fill(colors.bg)
+                        .stroke(Stroke::new(1.0_f32, colors.border))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                let prev = rule.enabled;
+                                ui.checkbox(&mut rule.enabled, "");
+                                if rule.enabled != prev {
+                                    changed = true;
+                                }
+                                let match_desc = if rule.job_id.is_some() {
+                                    format!("Job \"{}\"", rule.job_name_filter)
+                                } else {
+                                    format!("Name contains \"{}\"", rule.job_name_filter)
+                                };
+                                ui.label(
+                                    RichText::new(match_desc)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(colors.text),
+                                );
+                                status_pill(ui, &rule.blueprint_id, colors.accent);
+                                status_pill(ui, rule.autonomy.label(), colors.blue);
+                                let prev_al = rule.auto_launch;
+                                ui.checkbox(&mut rule.auto_launch, "Auto-launch");
+                                if rule.auto_launch != prev_al {
+                                    changed = true;
+                                }
+                                ui.label(
+                                    RichText::new(format!("{} fired", rule.trigger_count))
+                                        .size(10.5)
+                                        .color(colors.dim),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if action_pill(ui, "Remove", colors.red, false, true).clicked()
+                                    {
+                                        remove_rule = Some(idx);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+                if let Some(idx) = remove_rule {
+                    self.factory.store.triggers.scheduled_rules.remove(idx);
+                    changed = true;
+                }
+
+                // Add custom name-pattern rule
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.allocate_ui(Vec2::new(220.0, 28.0), |ui| {
+                        factory_input(
+                            ui,
+                            &mut self.factory.new_trigger_filter,
+                            "Job name filter (e.g. cve, nightly, *)",
+                            false,
+                        );
+                    });
+                    for bp in &bps {
+                        let sel = self.factory.new_trigger_blueprint == bp.id;
+                        if action_pill(ui, &bp.name, colors.muted, sel, true).clicked() {
+                            self.factory.new_trigger_blueprint = bp.id.clone();
+                        }
+                    }
+                    if action_pill(ui, "+ Add rule", colors.green, true, true).clicked()
+                        && !self.factory.new_trigger_filter.trim().is_empty()
+                    {
+                        self.factory.store.triggers.scheduled_rules.push(
+                            crate::factory::triggers::ScheduledTriggerRule {
+                                id: format!("rule-{}", &uuid::Uuid::new_v4().to_string()[..6]),
+                                enabled: true,
+                                job_id: None,
+                                job_name_filter: self.factory.new_trigger_filter.trim().to_owned(),
+                                blueprint_id: self.factory.new_trigger_blueprint.clone(),
+                                risk_tier: RiskTier::Medium,
+                                autonomy: self.factory.store.policy.default_autonomy,
+                                auto_launch: false,
+                                budget_usd: self.factory.store.policy.default_run_budget_usd,
+                                trigger_count: 0,
+                                last_triggered_at: None,
+                            },
+                        );
+                        self.factory.new_trigger_filter.clear();
+                        changed = true;
+                    }
+                });
+            });
+
         if changed {
             self.factory.persist();
         }
@@ -2120,5 +2388,51 @@ mod tests {
                 .iter()
                 .any(|ev| ev.actor == AuditActor::Human && ev.kind == "gate_approved")
         );
+    }
+
+    #[test]
+    fn pr_ci_failure_monitor_automatically_enqueues_deduplicated_factory_intent() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = Pui::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            crate::Options {
+                demo: false,
+                ..Default::default()
+            },
+        );
+        app.factory.store.triggers.pr_ci_failures_enabled = true;
+        let agent = app.ensure_agent();
+        let url = "https://github.com/acme/pui/pull/999";
+        let _ = app.pr_control(&agent, &json!({ "action": "pr_bind", "url": url }));
+
+        let failing_detail = pr_pane::PrDetail {
+            url: url.into(),
+            repo: "acme/pui".into(),
+            number: 999,
+            head_branch: "feat/factory".into(),
+            state: pr_pane::PrState::Open,
+            checks: vec![pr_pane::PrCheck {
+                name: "rust-tests".into(),
+                status: "COMPLETED".into(),
+                conclusion: "FAILURE".into(),
+                details_url: None,
+            }],
+            ..Default::default()
+        };
+        app.apply_pr_detail_update(&agent, failing_detail.clone());
+        assert_eq!(app.factory.store.intents.len(), 1);
+        assert!(app.factory.store.intents[0].title.contains("PR #999"));
+        assert!(
+            app.factory
+                .store
+                .audit
+                .iter()
+                .any(|ev| ev.kind == "trigger_pr_enqueued")
+        );
+
+        // Second identical poll must NOT enqueue a duplicate intent.
+        app.apply_pr_detail_update(&agent, failing_detail);
+        assert_eq!(app.factory.store.intents.len(), 1);
     }
 }

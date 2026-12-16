@@ -22,6 +22,42 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_OUTPUT_BYTES: u64 = 16 * 1024;
 
 impl Pui {
+    pub(in crate::app) fn notify_factory_pr_signal(
+        &mut self,
+        signal: &crate::factory::triggers::PrFailureSignal,
+    ) {
+        if self.demo {
+            return;
+        }
+        let now = crate::factory::now_secs();
+        if let Some(outcome) =
+            crate::factory::triggers::handle_pr_signal(&mut self.factory.store, signal, now)
+        {
+            if outcome.auto_launch {
+                self.start_factory_run_for_intent(&outcome.intent_id);
+            }
+            self.factory.persist();
+        }
+    }
+
+    pub(in crate::app) fn notify_factory_scheduled_signal(
+        &mut self,
+        signal: &crate::factory::triggers::ScheduledJobSignal,
+    ) {
+        if self.demo {
+            return;
+        }
+        let now = crate::factory::now_secs();
+        if let Some(outcome) =
+            crate::factory::triggers::handle_scheduled_signal(&mut self.factory.store, signal, now)
+        {
+            if outcome.auto_launch {
+                self.start_factory_run_for_intent(&outcome.intent_id);
+            }
+            self.factory.persist();
+        }
+    }
+
     pub(in crate::app) fn start_factory_run_for_intent(&mut self, intent_id: &str) {
         let Some(intent) = self
             .factory

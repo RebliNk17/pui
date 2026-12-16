@@ -1132,6 +1132,42 @@ impl Pui {
     pub(in crate::app) fn apply_pr_detail_update(&mut self, agent_id: &str, mut detail: PrDetail) {
         let external_url = detail.url.clone();
         let external_status = pr_detail_to_pull_status(&detail);
+        let pr_trigger_signal = if !detail.state.is_terminal()
+            && self.factory.store.triggers.any_pr_trigger_enabled()
+        {
+            actionable_fingerprint(&detail).map(|(fp, summary)| {
+                let cwd = self
+                    .pr_pane
+                    .bindings
+                    .get(agent_id)
+                    .map(|b| b.cwd.clone())
+                    .unwrap_or_else(|| self.prefs.cwd.clone());
+                crate::factory::triggers::PrFailureSignal {
+                    repo: detail.repo.clone(),
+                    number: detail.number,
+                    url: detail.url.clone(),
+                    cwd,
+                    head_branch: detail.head_branch.clone(),
+                    failed_checks: summary
+                        .failing_checks
+                        .iter()
+                        .map(|(name, concl)| {
+                            if concl.is_empty() {
+                                name.clone()
+                            } else {
+                                format!("{name} ({concl})")
+                            }
+                        })
+                        .collect(),
+                    has_conflict: summary.has_conflict,
+                    changes_requested: summary.changes_requested,
+                    fingerprint: fp,
+                }
+            })
+        } else {
+            None
+        };
+
         let (auto_fix_enabled, archive_trigger) = if let Some(binding) =
             self.pr_pane.bindings.get_mut(agent_id)
         {
@@ -1159,6 +1195,10 @@ impl Pui {
 
         if let Some((number, state)) = archive_trigger {
             self.auto_archive_chat_for_pr(agent_id, number, state);
+        }
+
+        if let Some(signal) = pr_trigger_signal {
+            self.notify_factory_pr_signal(&signal);
         }
 
         if auto_fix_enabled {

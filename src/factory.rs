@@ -7,6 +7,7 @@ pub mod governance;
 pub mod intent;
 pub mod orchestrator;
 pub mod telemetry;
+pub mod triggers;
 
 use assurance::{AssuranceScorecard, CheckEvidence, DiffSummary, EvidencePack, GateStatus};
 use context::ContextPack;
@@ -43,6 +44,8 @@ pub struct FactoryStore {
     #[serde(default)]
     pub policy: GovernancePolicy,
     #[serde(default)]
+    pub triggers: triggers::TriggerConfig,
+    #[serde(default)]
     pub audit: Vec<AuditEvent>,
 }
 
@@ -59,6 +62,7 @@ impl Default for FactoryStore {
             runs: Vec::new(),
             contexts: BTreeMap::new(),
             policy: GovernancePolicy::default(),
+            triggers: triggers::TriggerConfig::default(),
             audit: Vec::new(),
         }
     }
@@ -548,5 +552,68 @@ mod tests {
         assert!(reloaded.blueprint("feature-delivery").is_some());
         assert!(reloaded.context_for(&tmp).is_some());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pr_and_scheduled_triggers_enqueue_deduplicated_intents_and_record_audit() {
+        let mut store = FactoryStore::default();
+        store.triggers.pr_ci_failures_enabled = true;
+        store.triggers.pr_auto_launch = true;
+
+        let pr_sig = triggers::PrFailureSignal {
+            repo: "acme/infra".into(),
+            number: 1067,
+            url: "https://github.com/acme/infra/pull/1067".into(),
+            cwd: PathBuf::from("/tmp/infra"),
+            head_branch: "fix/ci".into(),
+            failed_checks: vec!["unit-tests (FAILURE)".into()],
+            has_conflict: false,
+            changes_requested: false,
+            fingerprint: "ci:unit-tests".into(),
+        };
+        let first = triggers::handle_pr_signal(&mut store, &pr_sig, 2000).unwrap();
+        assert!(first.auto_launch);
+        assert_eq!(store.intents.len(), 1);
+        assert!(store.intents[0].title.contains("PR #1067"));
+
+        // Duplicate poll with same fingerprint must NOT enqueue a second intent.
+        assert!(triggers::handle_pr_signal(&mut store, &pr_sig, 2030).is_none());
+        assert_eq!(store.intents.len(), 1);
+
+        // Scheduled monitor matching rule enqueues once per firing timestamp.
+        store
+            .triggers
+            .scheduled_rules
+            .push(triggers::ScheduledTriggerRule {
+                id: "rule-1".into(),
+                enabled: true,
+                job_id: None,
+                job_name_filter: "cve".into(),
+                blueprint_id: "security-remediation".into(),
+                risk_tier: RiskTier::High,
+                autonomy: AutonomyMode::GateOnRelease,
+                auto_launch: false,
+                budget_usd: 10.0,
+                trigger_count: 0,
+                last_triggered_at: None,
+            });
+        let job_sig = triggers::ScheduledJobSignal {
+            job_id: "job-99".into(),
+            job_name: "Nightly CVE scanner".into(),
+            is_monitor: true,
+            cwd: PathBuf::from("/tmp/infra"),
+            message: "Patch newly detected CVE".into(),
+            output_excerpt: "CVE-2026-9999 detected in openssl".into(),
+            fired_at: 3000,
+        };
+        let sched = triggers::handle_scheduled_signal(&mut store, &job_sig, 3000).unwrap();
+        assert!(!sched.auto_launch);
+        assert_eq!(store.intents.len(), 2);
+        assert_eq!(store.intents[0].blueprint_id, "security-remediation");
+        assert_eq!(store.triggers.scheduled_rules[0].trigger_count, 1);
+
+        // Same firing timestamp deduplicates.
+        assert!(triggers::handle_scheduled_signal(&mut store, &job_sig, 3005).is_none());
+        assert_eq!(store.intents.len(), 2);
     }
 }
