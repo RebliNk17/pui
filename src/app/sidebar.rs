@@ -1207,15 +1207,11 @@ impl Pui {
             }
         } else {
             let is_cloud = cloud_meta.is_some() || node.is_some_and(|n| n.cloud_host.is_some());
-            let show_origin = row_origin.as_ref().is_some_and(|o| o.platform.is_remote());
             let mut title_left = 32.0;
             if is_cloud {
+                let icon_y = if compact { rect.height() / 2.0 } else { 15.0 };
                 let icon_rect = egui::Rect::from_center_size(
-                    rect.min
-                        + egui::vec2(
-                            title_left + 2.0,
-                            if compact { rect.height() / 2.0 } else { 15.0 },
-                        ),
+                    rect.min + egui::vec2(title_left + 2.0, icon_y),
                     Vec2::splat(13.0),
                 );
                 icons::draw(ui, icon_rect, Icon::Cloud, colors.accent);
@@ -1237,6 +1233,24 @@ impl Pui {
                 )
                 .on_hover_text(cloud_tip);
                 title_left += 15.0;
+
+                if let Some(origin) = row_origin
+                    .as_ref()
+                    .filter(|o| o.platform == crate::remote::OriginPlatform::Slack)
+                {
+                    let slack_rect = egui::Rect::from_center_size(
+                        rect.min + egui::vec2(title_left + 1.0, icon_y),
+                        Vec2::splat(12.0),
+                    );
+                    icons::draw(ui, slack_rect, Icon::Slack, colors.accent);
+                    ui.interact(
+                        slack_rect.expand(3.0),
+                        ui.make_persistent_id(("chat-slack-origin", &path)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(origin.badge_tooltip());
+                    title_left += 14.0;
+                }
             } else if let Some(origin) = row_origin.as_ref().filter(|o| o.platform.is_remote()) {
                 let icon_rect = egui::Rect::from_center_size(
                     rect.min
@@ -1246,10 +1260,10 @@ impl Pui {
                         ),
                     Vec2::splat(13.0),
                 );
-                let origin_icon = if origin.platform == crate::remote::OriginPlatform::Web {
-                    Icon::Globe
-                } else {
-                    Icon::Phone
+                let origin_icon = match origin.platform {
+                    crate::remote::OriginPlatform::Web => Icon::Globe,
+                    crate::remote::OriginPlatform::Slack => Icon::Slack,
+                    _ => Icon::Phone,
                 };
                 icons::draw(ui, icon_rect, origin_icon, colors.accent);
                 ui.interact(
@@ -1260,7 +1274,6 @@ impl Pui {
                 .on_hover_text(origin.badge_tooltip());
                 title_left += 14.0;
             }
-            let _ = show_origin;
             let elided = paint_text(
                 ui,
                 &title,
@@ -1292,10 +1305,18 @@ impl Pui {
             );
         }
         if !compact {
-            let prefix = if let Some(cm) = cloud_meta.as_ref() {
-                format!("{} · {}", cm.host.name, sessions::project_name(&s.project))
-            } else {
-                sessions::project_name(&s.project)
+            let is_slack_origin = row_origin
+                .as_ref()
+                .is_some_and(|o| o.platform == crate::remote::OriginPlatform::Slack);
+            let prefix = match (cloud_meta.as_ref(), is_slack_origin) {
+                (Some(cm), true) => {
+                    format!("{} · Slack · {}", cm.host.name, sessions::project_name(&s.project))
+                }
+                (Some(cm), false) => {
+                    format!("{} · {}", cm.host.name, sessions::project_name(&s.project))
+                }
+                (None, true) => format!("Slack · {}", sessions::project_name(&s.project)),
+                (None, false) => sessions::project_name(&s.project),
             };
             paint_text(
                 ui,

@@ -22,6 +22,7 @@ pub enum Icon {
     ArrowRight,
     Globe,
     Cloud,
+    Slack,
     Desktop,
     Tablet,
     Phone,
@@ -184,6 +185,13 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
                 ],
                 s,
             ));
+        }
+        Icon::Slack => {
+            // Crisp tilted hash mark recognizable at 12–16px.
+            line((-1.8, -5.5), (-3.0, 5.5));
+            line((3.0, -5.5), (1.8, 5.5));
+            line((-5.5, -2.0), (5.5, -2.0));
+            line((-5.5, 2.2), (5.5, 2.2));
         }
         Icon::Desktop => {
             outline(-7.0, -6.0, 14.0, 10.0, 2);

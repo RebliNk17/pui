@@ -139,6 +139,38 @@ fn session_origin_roundtrips_through_jsonl_entry() {
     assert_eq!(parsed.badge_tooltip(), "Started from Android (Pixel 9 Pro)");
 }
 
+#[test]
+fn slack_session_origin_roundtrips_and_formats_clean_tooltip() {
+    let dm_origin = SessionOrigin {
+        platform: OriginPlatform::Slack,
+        device: Some("Slack (DM)".into()),
+        client: Some("pui-slack-hub".into()),
+        created_at: Some(1_763_913_600_000),
+    };
+    assert!(dm_origin.platform.is_remote());
+    assert_eq!(dm_origin.badge_tooltip(), "Started from Slack (DM)");
+
+    let entry = dm_origin.custom_jsonl_entry();
+    let parsed = SessionOrigin::from_jsonl_entry(&entry).expect("parse slack origin");
+    assert_eq!(parsed, dm_origin);
+
+    let channel_origin = SessionOrigin {
+        platform: OriginPlatform::Slack,
+        device: Some("Slack (#C01ENG)".into()),
+        client: Some("pui-slack-hub".into()),
+        created_at: None,
+    };
+    assert_eq!(channel_origin.badge_tooltip(), "Started from Slack (#C01ENG)");
+
+    let bare_origin = SessionOrigin {
+        platform: OriginPlatform::Slack,
+        device: Some("Slack".into()),
+        client: None,
+        created_at: None,
+    };
+    assert_eq!(bare_origin.badge_tooltip(), "Started from Slack");
+}
+
 fn send_http(addr: SocketAddr, request: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect remote server");
     stream

@@ -44,6 +44,37 @@ pub struct CloudCatalogProject {
     pub path: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CloudHostHealth {
+    pub host_type: Option<String>,
+    pub driver: Option<String>,
+    pub slack_enabled: bool,
+}
+
+impl CloudHostHealth {
+    pub fn is_cloud_hub(&self) -> bool {
+        self.host_type.as_deref() == Some("cloud_hub")
+    }
+
+    pub fn sandbox_summary(&self) -> String {
+        match self.driver.as_deref() {
+            Some("k8s") => "Kubernetes · per-dev Pod & PVC".to_owned(),
+            Some("docker") => "Docker · per-dev container & volume".to_owned(),
+            Some("process") => "Process · per-dev local sandbox".to_owned(),
+            _ => "Multi-developer Cloud Hub".to_owned(),
+        }
+    }
+
+    pub fn slack_summary(&self) -> String {
+        if self.slack_enabled {
+            "Socket Mode · @Pui & /pui active".to_owned()
+        } else {
+            "Disabled on hub (set SLACK_* tokens)".to_owned()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct CloudAdminStatus {
@@ -62,6 +93,8 @@ pub struct CloudAdminStatus {
     pub catalog_projects: Vec<CloudCatalogProject>,
     pub projects: Vec<String>,
     pub workspaces_dir: String,
+    /// Populated from `GET /v1/health` so Desktop can detect a `pui-hub` cluster + Slack Bot.
+    pub health: CloudHostHealth,
 }
 
 #[derive(Clone, Debug)]
@@ -303,6 +336,108 @@ fn decode_chunked_body(raw: &str) -> String {
     out
 }
 
+fn https_request_json_via_curl(
+    cfg: &CloudHostConfig,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Value), String> {
+    let url = if cfg.port == 443 {
+        format!("https://{}{path}", cfg.host)
+    } else {
+        format!("https://{}:{}{path}", cfg.host, cfg.port)
+    };
+    let payload = body
+        .map(|b| serde_json::to_vec(b).unwrap_or_default())
+        .unwrap_or_default();
+
+    // Pass Authorization header via a 0600 temp curl config file so the token is never in `ps`.
+    let cfg_file = std::env::temp_dir().join(format!(
+        "pui-cloud-curl-{}-{}.cfg",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut cfg_contents = format!("header = \"Authorization: Bearer {}\"\n", cfg.token);
+    if body.is_some() {
+        cfg_contents.push_str("header = \"Content-Type: application/json\"\n");
+    }
+    std::fs::write(&cfg_file, cfg_contents)
+        .map_err(|e| format!("Could not prepare HTTPS request config: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o600));
+    }
+
+    let mut cmd = std::process::Command::new("/usr/bin/curl");
+    cmd.args([
+        "-sS",
+        "--max-time",
+        "30",
+        "-X",
+        method,
+        "-K",
+        cfg_file.to_string_lossy().as_ref(),
+        "-w",
+        "\n%{http_code}",
+    ]);
+    if body.is_some() {
+        cmd.args(["--data-binary", "@-"]);
+    }
+    cmd.arg(&url)
+        .stdin(if body.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let child_res = cmd.spawn();
+    let output_res = match child_res {
+        Ok(mut child) => {
+            if body.is_some()
+                && let Some(mut stdin) = child.stdin.take()
+            {
+                let _ = stdin.write_all(&payload);
+            }
+            child
+                .wait_with_output()
+                .map_err(|e| format!("HTTPS request failed: {e}"))
+        }
+        Err(e) => Err(format!("Could not invoke /usr/bin/curl for HTTPS sync: {e}")),
+    };
+    let _ = std::fs::remove_file(&cfg_file);
+    let output = output_res?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("Could not connect to {url} over HTTPS.")
+        } else {
+            format!("HTTPS request to {} failed: {stderr}", cfg.host)
+        });
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let (body_str, code_str) = raw.rsplit_once('\n').unwrap_or(("", raw.trim()));
+    let status = code_str.trim().parse::<u16>().unwrap_or(500);
+    let trimmed = body_str.trim();
+    let parsed: Value = if trimmed.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid JSON response from cloud host (HTTP {status}): {e}"))?
+    };
+    if !(200..300).contains(&status) {
+        let msg = parsed["error"]
+            .as_str()
+            .unwrap_or("Cloud host returned an unexpected response.");
+        return Err(format!("HTTP {status}: {msg}"));
+    }
+    Ok((status, parsed))
+}
+
 fn http_request_json(
     cfg: &CloudHostConfig,
     method: &str,
@@ -310,9 +445,7 @@ fn http_request_json(
     body: Option<&Value>,
 ) -> Result<(u16, Value), String> {
     if cfg.tls {
-        return Err(
-            "Direct HTTPS cloud host sync requires plain HTTP over Tailscale (`tls=0`).".into(),
-        );
+        return https_request_json_via_curl(cfg, method, path, body);
     }
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let mut stream = TcpStream::connect(&addr)
@@ -385,15 +518,28 @@ fn http_request_json(
     Ok((status, parsed))
 }
 
+pub fn fetch_health(cfg: &CloudHostConfig) -> CloudHostHealth {
+    http_request_json(cfg, "GET", "/v1/health", None)
+        .ok()
+        .and_then(|(_, val)| serde_json::from_value::<CloudHostHealth>(val).ok())
+        .unwrap_or_default()
+}
+
 pub fn fetch_status(cfg: &CloudHostConfig) -> Result<CloudAdminStatus, String> {
     let (_, val) = http_request_json(cfg, "GET", "/v1/admin/status", None)?;
-    serde_json::from_value(val).map_err(|e| format!("Invalid cloud status payload: {e}"))
+    let mut status: CloudAdminStatus = serde_json::from_value(val)
+        .map_err(|e| format!("Invalid cloud status payload: {e}"))?;
+    status.health = fetch_health(cfg);
+    Ok(status)
 }
 
 /// Like [`fetch_status`] but asks the daemon to re-probe GitHub SSH access immediately.
 pub fn fetch_status_fresh(cfg: &CloudHostConfig) -> Result<CloudAdminStatus, String> {
     let (_, val) = http_request_json(cfg, "GET", "/v1/admin/status?refresh=1", None)?;
-    serde_json::from_value(val).map_err(|e| format!("Invalid cloud status payload: {e}"))
+    let mut status: CloudAdminStatus = serde_json::from_value(val)
+        .map_err(|e| format!("Invalid cloud status payload: {e}"))?;
+    status.health = fetch_health(cfg);
+    Ok(status)
 }
 
 fn candidate_pi_agent_dirs() -> Vec<PathBuf> {
@@ -1558,5 +1704,79 @@ mod tests {
 
         assert!(parse_pairing_uri("https://example.com").is_err());
         assert!(parse_pairing_uri("pui://pair?v=1&host=100.84.93.31").is_err());
+    }
+
+    #[test]
+    fn parses_cloud_hub_health_metadata_and_summaries() {
+        let hub_k8s: CloudHostHealth = serde_json::from_value(json!({
+            "ok": true,
+            "protocol_version": 1,
+            "host_type": "cloud_hub",
+            "driver": "k8s",
+            "slack_enabled": true
+        }))
+        .unwrap();
+        assert!(hub_k8s.is_cloud_hub());
+        assert!(hub_k8s.sandbox_summary().contains("Kubernetes"));
+        assert!(hub_k8s.slack_summary().contains("Socket Mode"));
+
+        let hub_no_slack: CloudHostHealth = serde_json::from_value(json!({
+            "ok": true,
+            "host_type": "cloud_hub",
+            "driver": "docker",
+            "slack_enabled": false
+        }))
+        .unwrap();
+        assert!(hub_no_slack.is_cloud_hub());
+        assert!(hub_no_slack.sandbox_summary().contains("Docker"));
+        assert!(hub_no_slack.slack_summary().contains("Disabled"));
+
+        let standalone: CloudHostHealth = serde_json::from_value(json!({
+            "ok": true,
+            "host_type": "cloud_daemon"
+        }))
+        .unwrap();
+        assert!(!standalone.is_cloud_hub());
+    }
+
+    #[test]
+    fn fetch_status_enriches_cloud_hub_health_over_http() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/health ") {
+                    r#"{"ok":true,"protocol_version":1,"host_type":"cloud_hub","driver":"k8s","slack_enabled":true}"#
+                } else {
+                    r#"{"has_pi_auth":true,"pi_auth_providers":["anthropic"],"has_git_ssh_key":true,"skills":[],"mcp_servers":[],"service_creds":[],"catalog_projects":[],"projects":[],"workspaces_dir":"/home/pui/workspaces"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let cfg = CloudHostConfig {
+            name: "Pui Cloud".into(),
+            host: "127.0.0.1".into(),
+            port,
+            token: "dev-tok".into(),
+            tls: false,
+        };
+        let status = fetch_status(&cfg).expect("fetch status");
+        handle.join().unwrap();
+
+        assert!(status.has_pi_auth);
+        assert!(status.health.is_cloud_hub());
+        assert_eq!(status.health.driver.as_deref(), Some("k8s"));
+        assert!(status.health.slack_enabled);
     }
 }

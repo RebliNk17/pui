@@ -44,3 +44,30 @@ fn refresh_is_a_smooth_scaled_vector_arc_in_both_themes() {
         }
     }
 }
+
+#[test]
+fn slack_icon_draws_four_hash_strokes_in_both_themes() {
+    for mode in [crate::theme::Theme::Light, crate::theme::Theme::Dark] {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        mode.apply(&ctx);
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = Rect::from_center_size(Pos2::new(40.0, 40.0), Vec2::splat(16.0));
+                draw(ui, rect, Icon::Slack, Color32::BLUE);
+            });
+        });
+        let lines = output
+            .shapes
+            .iter()
+            .filter(|shape| {
+                matches!(
+                    &shape.shape,
+                    egui::Shape::LineSegment { stroke, .. }
+                        if stroke.color == Color32::BLUE
+                )
+            })
+            .count();
+        assert_eq!(lines, 4);
+    }
+}

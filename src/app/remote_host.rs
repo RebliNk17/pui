@@ -1340,8 +1340,12 @@ impl Pui {
                             );
                             if busy {
                                 status_pill(ui, "Working…", colors.amber);
-                            } else if status_opt.is_some() {
-                                status_pill(ui, "Online · 24/7", colors.green);
+                            } else if let Some(ref st) = status_opt {
+                                if st.health.is_cloud_hub() {
+                                    status_pill(ui, "Cloud Hub · Online", colors.green);
+                                } else {
+                                    status_pill(ui, "Online · 24/7", colors.green);
+                                }
                             } else if error.is_some() {
                                 status_pill(ui, "Unreachable", colors.red);
                             }
@@ -1547,6 +1551,25 @@ impl Pui {
                                         },
                                     );
                                 });
+                                if st.health.is_cloud_hub() {
+                                    ui.add_space(gap);
+                                    let hub_summary = st.health.sandbox_summary();
+                                    let slack_summary = st.health.slack_summary();
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        draw_tile(ui, "Cloud Hub", &hub_summary, colors.green);
+                                        draw_tile(
+                                            ui,
+                                            "Slack Bot",
+                                            &slack_summary,
+                                            if st.health.slack_enabled {
+                                                colors.green
+                                            } else {
+                                                colors.dim
+                                            },
+                                        );
+                                    });
+                                }
                             } else {
                                 draw_tile(
                                     ui,
@@ -1582,6 +1605,23 @@ impl Pui {
                                         colors.dim
                                     },
                                 );
+                                if st.health.is_cloud_hub() {
+                                    ui.add_space(gap);
+                                    let hub_summary = st.health.sandbox_summary();
+                                    let slack_summary = st.health.slack_summary();
+                                    draw_tile(ui, "Cloud Hub", &hub_summary, colors.green);
+                                    ui.add_space(gap);
+                                    draw_tile(
+                                        ui,
+                                        "Slack Bot",
+                                        &slack_summary,
+                                        if st.health.slack_enabled {
+                                            colors.green
+                                        } else {
+                                            colors.dim
+                                        },
+                                    );
+                                }
                             }
                         }
 
@@ -1796,8 +1836,8 @@ impl Pui {
 
                 settings::page_row(
                     ui,
-                    "Pair cloud daemon",
-                    "Paste the `pui://pair?...` link from `pui-daemon` (`npm run --silent pair` on your server). Nothing is synced until you choose what to push.",
+                    "Pair cloud host",
+                    "Paste the `pui://pair?...` link from `/pui connect` in Slack (Cloud Hub) or `pui-daemon` (`npm run --silent pair`). Nothing is synced until you choose what to push.",
                     |ui| {
                         ui.horizontal(|ui| {
                             let w = (ui.available_width() - 90.0).clamp(160.0, 320.0);
@@ -2822,10 +2862,10 @@ fn device_pill(ui: &mut egui::Ui, dev: &crate::remote::ConnectedDevice) {
         Stroke::new(1.0_f32, colors.border),
         egui::StrokeKind::Inside,
     );
-    let icon = if dev.platform == OriginPlatform::Web {
-        Icon::Globe
-    } else {
-        Icon::Phone
+    let icon = match dev.platform {
+        OriginPlatform::Web => Icon::Globe,
+        OriginPlatform::Slack => Icon::Slack,
+        _ => Icon::Phone,
     };
     icons::draw(
         ui,
