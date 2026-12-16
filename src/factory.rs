@@ -109,6 +109,133 @@ impl FactoryStore {
         }
     }
 
+    /// Opt-in save of custom blueprints to `<repo>/.pui/factory/blueprints.json`.
+    pub fn save_blueprints_to_repo(&self, repo: &Path) -> Result<PathBuf, String> {
+        let dir = repo.join(".pui").join("factory");
+        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+        let custom: Vec<&Blueprint> = self.blueprints.iter().filter(|b| !b.builtin).collect();
+        let json = serde_json::to_string_pretty(&custom)
+            .map_err(|e| format!("Failed to serialize blueprints.json: {e}"))?;
+        let path = dir.join("blueprints.json");
+        fs::write(&path, json).map_err(|e| format!("Failed to write blueprints.json: {e}"))?;
+        Ok(path)
+    }
+
+    /// Opt-in load of custom blueprints from `<repo>/.pui/factory/blueprints.json`.
+    pub fn load_blueprints_from_repo(&mut self, repo: &Path) -> Result<usize, String> {
+        let path = repo.join(".pui").join("factory").join("blueprints.json");
+        if !path.is_file() {
+            return Ok(0);
+        }
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        let loaded: Vec<Blueprint> =
+            serde_json::from_str(&raw).map_err(|e| format!("Invalid {}: {e}", path.display()))?;
+        let mut count = 0usize;
+        for mut bp in loaded {
+            if bp.id.trim().is_empty() || bp.name.trim().is_empty() || bp.capabilities.is_empty() {
+                continue;
+            }
+            bp.builtin = false;
+            if let Some(existing) = self
+                .blueprints
+                .iter_mut()
+                .find(|existing| existing.id == bp.id && !existing.builtin)
+            {
+                *existing = bp;
+                count += 1;
+            } else if !self.blueprints.iter().any(|existing| existing.id == bp.id) {
+                self.blueprints.push(bp);
+                count += 1;
+            }
+        }
+        self.ensure_builtins();
+        Ok(count)
+    }
+
+    pub fn upsert_custom_blueprint(
+        &mut self,
+        editing_id: Option<&str>,
+        mut bp: Blueprint,
+    ) -> Result<String, String> {
+        bp.name = bp.name.trim().to_owned();
+        bp.description = bp.description.trim().to_owned();
+        if bp.name.is_empty() {
+            return Err("Blueprint name cannot be empty.".into());
+        }
+        if bp.capabilities.is_empty() {
+            return Err("Add at least one capability to the blueprint sequence.".into());
+        }
+        if bp.capabilities.len() > 12 {
+            return Err("Blueprints may contain at most 12 capability stages.".into());
+        }
+        let id = if let Some(existing_id) = editing_id {
+            existing_id.to_owned()
+        } else {
+            let mut slug: String = bp
+                .name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            while slug.contains("--") {
+                slug = slug.replace("--", "-");
+            }
+            let base = slug.trim_matches('-');
+            let base = if base.is_empty() { "custom" } else { base };
+            let mut candidate = format!("custom-{base}");
+            let mut n = 2usize;
+            while self.blueprints.iter().any(|b| b.id == candidate) {
+                candidate = format!("custom-{base}-{n}");
+                n += 1;
+            }
+            candidate
+        };
+        let saved_name = bp.name.clone();
+        bp.id = id.clone();
+        bp.builtin = false;
+        if let Some(slot) = self
+            .blueprints
+            .iter_mut()
+            .find(|existing| existing.id == id && !existing.builtin)
+        {
+            *slot = bp;
+        } else {
+            self.blueprints.push(bp);
+        }
+        self.record_audit(
+            AuditActor::Human,
+            "blueprint_saved",
+            format!("Saved custom blueprint \"{saved_name}\" (`{id}`)"),
+            None,
+            None,
+            None,
+        );
+        Ok(id)
+    }
+
+    pub fn delete_custom_blueprint(&mut self, id: &str) -> bool {
+        let before = self.blueprints.len();
+        self.blueprints.retain(|b| b.builtin || b.id != id);
+        let removed = self.blueprints.len() < before;
+        if removed {
+            self.record_audit(
+                AuditActor::Human,
+                "blueprint_deleted",
+                format!("Deleted custom blueprint `{id}`"),
+                None,
+                None,
+                None,
+            );
+        }
+        removed
+    }
+
     pub fn blueprint(&self, id: &str) -> Option<&Blueprint> {
         self.blueprints.iter().find(|b| b.id == id)
     }
@@ -652,5 +779,52 @@ mod tests {
             vec!["cargo test --offline -- rate_limit"]
         );
         assert_eq!(parsed.holdout_scenarios.len(), 1);
+    }
+
+    #[test]
+    fn custom_blueprints_upsert_delete_and_sync_to_repo() {
+        let tmp = std::env::temp_dir().join(format!("pui-bp-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut store = FactoryStore::default();
+        let id = store
+            .upsert_custom_blueprint(
+                None,
+                Blueprint {
+                    id: String::new(),
+                    name: "Fast Hotfix".into(),
+                    description: "Rapid diagnose, fix, verify, release, and smoke check.".into(),
+                    capabilities: vec![
+                        Capability::Understand,
+                        Capability::Build,
+                        Capability::Evaluate,
+                        Capability::Release,
+                        Capability::Operate,
+                    ],
+                    default_risk: RiskTier::High,
+                    default_autonomy: AutonomyMode::GateOnRelease,
+                    default_checks: vec!["cargo test --offline".into()],
+                    builtin: false,
+                },
+            )
+            .unwrap();
+        assert!(id.starts_with("custom-"));
+        assert!(store.blueprint(&id).is_some());
+
+        store.save_blueprints_to_repo(&tmp).unwrap();
+        let mut reloaded = FactoryStore::default();
+        let loaded = reloaded.load_blueprints_from_repo(&tmp).unwrap();
+        assert_eq!(loaded, 1);
+        let bp = reloaded.blueprint(&id).unwrap();
+        assert_eq!(bp.name, "Fast Hotfix");
+        assert_eq!(bp.capabilities.len(), 5);
+        assert!(!bp.builtin);
+
+        assert!(reloaded.delete_custom_blueprint(&id));
+        assert!(reloaded.blueprint(&id).is_none());
+        // Built-in blueprints cannot be deleted.
+        assert!(!reloaded.delete_custom_blueprint("feature-delivery"));
+        assert!(reloaded.blueprint("feature-delivery").is_some());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

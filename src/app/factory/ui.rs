@@ -1460,9 +1460,19 @@ impl Pui {
                         .load_from_repo(&cwd)
                     {
                         Ok(true) => {
+                            let bp_count = self
+                                .factory
+                                .store
+                                .load_blueprints_from_repo(&cwd)
+                                .unwrap_or(0);
                             changed = true;
-                            self.factory.notice =
-                                Some("Loaded shared context from .pui/factory/.".into());
+                            self.factory.notice = Some(if bp_count > 0 {
+                                format!(
+                                    "Loaded shared context + {bp_count} custom blueprint(s) from .pui/factory/."
+                                )
+                            } else {
+                                "Loaded shared context from .pui/factory/.".into()
+                            });
                         }
                         Ok(false) => {
                             self.factory.notice = Some(
@@ -1480,9 +1490,10 @@ impl Pui {
                         .save_to_repo(&cwd, now)
                     {
                         Ok(dir) => {
+                            let _ = self.factory.store.save_blueprints_to_repo(&cwd);
                             changed = true;
                             self.factory.notice = Some(format!(
-                                "Saved shared context to {} (opt-in repo sync).",
+                                "Saved shared context & custom blueprints to {} (opt-in repo sync).",
                                 dir.display()
                             ));
                         }
@@ -1781,6 +1792,399 @@ impl Pui {
                     changed = true;
                 }
             });
+
+        ui.add_space(16.0);
+
+        // Visual Blueprint Editor & Custom Capability Sequences
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("SDLC Blueprints & Visual Pipeline Editor")
+                    .size(13.0)
+                    .strong()
+                    .color(colors.text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_pill(ui, "+ New blueprint", colors.accent, true, true).clicked() {
+                    let default_autonomy = self.factory.store.policy.default_autonomy;
+                    self.factory.blueprint_draft.new_blank(default_autonomy);
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        if self.factory.blueprint_draft.open {
+            egui::Frame::new()
+                .fill(colors.surface)
+                .stroke(Stroke::new(1.0_f32, colors.accent.gamma_multiply(0.45)))
+                .corner_radius(11)
+                .inner_margin(egui::Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let heading = if self.factory.blueprint_draft.editing_id.is_some() {
+                            "Edit Custom Blueprint"
+                        } else {
+                            "Create Custom Blueprint"
+                        };
+                        ui.label(
+                            RichText::new(heading)
+                                .size(13.0)
+                                .strong()
+                                .color(colors.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_pill(ui, "Close", colors.muted, false, true).clicked() {
+                                self.factory.blueprint_draft.open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    ui.label(
+                        RichText::new("Blueprint name")
+                            .size(11.5)
+                            .color(colors.muted),
+                    );
+                    factory_input(
+                        ui,
+                        &mut self.factory.blueprint_draft.name,
+                        "e.g., Fast Hotfix & Canary Check",
+                        false,
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Description").size(11.5).color(colors.muted));
+                    factory_input(
+                        ui,
+                        &mut self.factory.blueprint_draft.description,
+                        "When should engineers or triggers use this blueprint?",
+                        false,
+                    );
+                    ui.add_space(8.0);
+
+                    // Capability palette to append stages
+                    ui.label(
+                        RichText::new("Add capability stage (click to append to sequence):")
+                            .size(11.5)
+                            .color(colors.muted),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        let can_add = self.factory.blueprint_draft.capabilities.len() < 12;
+                        for cap in Capability::ALL {
+                            if action_pill(
+                                ui,
+                                &format!("+ {}", cap.label()),
+                                cap_color(cap, colors),
+                                false,
+                                can_add,
+                            )
+                            .clicked()
+                            {
+                                self.factory.blueprint_draft.capabilities.push(cap);
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    // Ordered pipeline strip with reorder ← / → and remove ×
+                    ui.label(
+                        RichText::new(format!(
+                            "Ordered Pipeline Sequence ({} stage{}):",
+                            self.factory.blueprint_draft.capabilities.len(),
+                            if self.factory.blueprint_draft.capabilities.len() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(colors.text),
+                    );
+                    ui.add_space(4.0);
+                    let mut move_left: Option<usize> = None;
+                    let mut move_right: Option<usize> = None;
+                    let mut remove_step: Option<usize> = None;
+                    let len = self.factory.blueprint_draft.capabilities.len();
+                    if len == 0 {
+                        ui.label(
+                            RichText::new(
+                                "No stages yet — click capabilities above to build a pipeline.",
+                            )
+                            .size(11.5)
+                            .color(colors.amber),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for (idx, cap) in
+                                self.factory.blueprint_draft.capabilities.iter().enumerate()
+                            {
+                                let hue = cap_color(*cap, colors);
+                                egui::Frame::new()
+                                    .fill(hue.gamma_multiply(0.14))
+                                    .stroke(Stroke::new(1.0_f32, hue.gamma_multiply(0.38)))
+                                    .corner_radius(8)
+                                    .inner_margin(egui::Margin::symmetric(8, 4))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}. {}",
+                                                    idx + 1,
+                                                    cap.label()
+                                                ))
+                                                .size(11.5)
+                                                .strong()
+                                                .color(hue),
+                                            );
+                                            if idx > 0
+                                                && ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("←")
+                                                                .size(10.5)
+                                                                .color(colors.muted),
+                                                        )
+                                                        .frame(false),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                            {
+                                                move_left = Some(idx);
+                                            }
+                                            if idx + 1 < len
+                                                && ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("→")
+                                                                .size(10.5)
+                                                                .color(colors.muted),
+                                                        )
+                                                        .frame(false),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                            {
+                                                move_right = Some(idx);
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("×")
+                                                            .size(11.0)
+                                                            .color(colors.red),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                remove_step = Some(idx);
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+                    }
+                    if let Some(i) = move_left {
+                        self.factory.blueprint_draft.capabilities.swap(i - 1, i);
+                    } else if let Some(i) = move_right {
+                        self.factory.blueprint_draft.capabilities.swap(i, i + 1);
+                    } else if let Some(i) = remove_step {
+                        self.factory.blueprint_draft.capabilities.remove(i);
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Default risk:")
+                                .size(11.5)
+                                .color(colors.muted),
+                        );
+                        for tier in RiskTier::ALL {
+                            let active = self.factory.blueprint_draft.default_risk == tier;
+                            if action_pill(ui, tier.label(), colors.amber, active, true).clicked() {
+                                self.factory.blueprint_draft.default_risk = tier;
+                            }
+                        }
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Default autonomy:")
+                                .size(11.5)
+                                .color(colors.muted),
+                        );
+                        for mode in AutonomyMode::ALL {
+                            let active = self.factory.blueprint_draft.default_autonomy == mode;
+                            if action_pill(ui, mode.label(), colors.accent, active, true).clicked()
+                            {
+                                self.factory.blueprint_draft.default_autonomy = mode;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Default frozen checks (optional, one command per line)")
+                            .size(11.5)
+                            .color(colors.muted),
+                    );
+                    factory_input(
+                        ui,
+                        &mut self.factory.blueprint_draft.default_checks_lines,
+                        "cargo test --offline",
+                        true,
+                    );
+
+                    if let Some(err) = &self.factory.blueprint_draft.error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).size(11.5).color(colors.red));
+                    }
+
+                    ui.add_space(8.0);
+                    let mut save_mode: Option<bool> = None; // false = local, true = local + repo
+                    ui.horizontal_wrapped(|ui| {
+                        if action_pill(ui, "Save blueprint", colors.green, true, true).clicked() {
+                            save_mode = Some(false);
+                        }
+                        if action_pill(ui, "Save & sync to .pui/factory/", colors.blue, false, true)
+                            .clicked()
+                        {
+                            save_mode = Some(true);
+                        }
+                    });
+                    if let Some(sync_repo) = save_mode {
+                        let checks: Vec<String> = self
+                            .factory
+                            .blueprint_draft
+                            .default_checks_lines
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        let edit_id = self.factory.blueprint_draft.editing_id.clone();
+                        let name = self.factory.blueprint_draft.name.clone();
+                        let desc = self.factory.blueprint_draft.description.clone();
+                        let caps = self.factory.blueprint_draft.capabilities.clone();
+                        let risk = self.factory.blueprint_draft.default_risk;
+                        let auto = self.factory.blueprint_draft.default_autonomy;
+                        match self.factory.store.upsert_custom_blueprint(
+                            edit_id.as_deref(),
+                            crate::factory::intent::Blueprint {
+                                id: String::new(),
+                                name,
+                                description: desc,
+                                capabilities: caps,
+                                default_risk: risk,
+                                default_autonomy: auto,
+                                default_checks: checks,
+                                builtin: false,
+                            },
+                        ) {
+                            Ok(id) => {
+                                self.factory.blueprint_draft.open = false;
+                                self.factory.blueprint_draft.error = None;
+                                changed = true;
+                                if sync_repo {
+                                    match self.factory.store.save_blueprints_to_repo(&cwd) {
+                                        Ok(path) => {
+                                            self.factory.notice = Some(format!(
+                                                "Saved blueprint `{id}` and synced to {}.",
+                                                path.display()
+                                            ));
+                                        }
+                                        Err(e) => self.factory.error = Some(e),
+                                    }
+                                } else {
+                                    self.factory.notice =
+                                        Some(format!("Saved custom blueprint `{id}`."));
+                                }
+                            }
+                            Err(e) => self.factory.blueprint_draft.error = Some(e),
+                        }
+                    }
+                });
+            ui.add_space(10.0);
+        }
+
+        // Blueprint catalog cards
+        let all_bps = self.factory.store.blueprints.clone();
+        let mut edit_bp = None;
+        let mut dup_bp = None;
+        let mut del_bp = None;
+        for bp in &all_bps {
+            egui::Frame::new()
+                .fill(colors.surface)
+                .stroke(Stroke::new(1.0_f32, colors.border))
+                .corner_radius(9)
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(&bp.name)
+                                .size(12.5)
+                                .strong()
+                                .color(colors.text),
+                        );
+                        status_pill(
+                            ui,
+                            if bp.builtin { "Built-in" } else { "Custom" },
+                            if bp.builtin {
+                                colors.muted
+                            } else {
+                                colors.green
+                            },
+                        );
+                        status_pill(ui, bp.default_risk.label(), colors.amber);
+                        status_pill(ui, bp.default_autonomy.label(), colors.accent);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !bp.builtin
+                                && action_pill(ui, "Delete", colors.red, false, true).clicked()
+                            {
+                                del_bp = Some(bp.id.clone());
+                            }
+                            if !bp.builtin
+                                && action_pill(ui, "Edit", colors.blue, false, true).clicked()
+                            {
+                                edit_bp = Some(bp.clone());
+                            }
+                            if action_pill(ui, "Duplicate", colors.muted, false, true).clicked() {
+                                dup_bp = Some(bp.clone());
+                            }
+                        });
+                    });
+                    if !bp.description.is_empty() {
+                        ui.label(
+                            RichText::new(&bp.description)
+                                .size(11.5)
+                                .color(colors.muted),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for (idx, cap) in bp.capabilities.iter().enumerate() {
+                            if idx > 0 {
+                                ui.label(RichText::new("→").size(10.5).color(colors.dim));
+                            }
+                            status_pill(ui, cap.label(), cap_color(*cap, colors));
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+        if let Some(bp) = edit_bp {
+            self.factory.blueprint_draft.load_existing(&bp, false);
+        } else if let Some(bp) = dup_bp {
+            self.factory.blueprint_draft.load_existing(&bp, true);
+        } else if let Some(id) = del_bp
+            && self.factory.store.delete_custom_blueprint(&id)
+        {
+            changed = true;
+            self.factory.notice = Some(format!("Deleted custom blueprint `{id}`."));
+        }
 
         if changed {
             self.factory.persist();
@@ -2399,6 +2803,10 @@ mod tests {
                     app.factory.tab = tab;
                     if tab == FactoryTab::Queue {
                         app.factory.draft.open = true;
+                    } else if tab == FactoryTab::Context {
+                        app.factory
+                            .blueprint_draft
+                            .new_blank(AutonomyMode::GateOnRelease);
                     }
                     let _ = ctx.run(
                         egui::RawInput {

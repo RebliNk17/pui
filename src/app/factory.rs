@@ -200,6 +200,56 @@ pub(in crate::app) struct ServiceDraft {
     pub runbook: String,
 }
 
+#[derive(Default)]
+pub(in crate::app) struct BlueprintDraft {
+    pub open: bool,
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub description: String,
+    pub capabilities: Vec<Capability>,
+    pub default_risk: RiskTier,
+    pub default_autonomy: AutonomyMode,
+    pub default_checks_lines: String,
+    pub error: Option<String>,
+}
+
+impl BlueprintDraft {
+    pub fn new_blank(&mut self, default_autonomy: AutonomyMode) {
+        *self = Self {
+            open: true,
+            editing_id: None,
+            capabilities: vec![
+                Capability::Understand,
+                Capability::Build,
+                Capability::Evaluate,
+                Capability::Secure,
+                Capability::Release,
+            ],
+            default_risk: RiskTier::Medium,
+            default_autonomy,
+            ..Default::default()
+        };
+    }
+
+    pub fn load_existing(&mut self, bp: &crate::factory::intent::Blueprint, duplicate: bool) {
+        *self = Self {
+            open: true,
+            editing_id: (!duplicate && !bp.builtin).then(|| bp.id.clone()),
+            name: if duplicate {
+                format!("{} (Copy)", bp.name)
+            } else {
+                bp.name.clone()
+            },
+            description: bp.description.clone(),
+            capabilities: bp.capabilities.clone(),
+            default_risk: bp.default_risk,
+            default_autonomy: bp.default_autonomy,
+            default_checks_lines: bp.default_checks.join("\n"),
+            error: None,
+        };
+    }
+}
+
 pub(in crate::app) enum HostJobResult {
     WorktreeReady {
         run_id: String,
@@ -234,6 +284,7 @@ pub(in crate::app) struct Factory {
     pub store: FactoryStore,
     pub store_dir: Option<PathBuf>,
     pub draft: IntentDraft,
+    pub blueprint_draft: BlueprintDraft,
     pub adr_draft: AdrDraft,
     pub service_draft: ServiceDraft,
     pub new_protected_glob: String,
@@ -260,6 +311,7 @@ impl Default for Factory {
             store: FactoryStore::default(),
             store_dir: None,
             draft: IntentDraft::default(),
+            blueprint_draft: BlueprintDraft::default(),
             adr_draft: AdrDraft::default(),
             service_draft: ServiceDraft::default(),
             new_protected_glob: String::new(),
@@ -341,6 +393,7 @@ impl Pui {
             pack.default_checks = checks;
             pack.last_scanned_at = Some(now);
             let _ = pack.load_from_repo(&cwd);
+            let _ = self.factory.store.load_blueprints_from_repo(&cwd);
             self.factory.persist();
         }
     }
