@@ -1166,6 +1166,7 @@ impl Pui {
         let unread = self.saved_unread(&path);
         let deleting = self.deletion.deleting_chat(&path);
         let selected = !self.kanban.open
+            && !self.factory.open
             && !self.automation.open
             && !self.tasks.open
             && (self
@@ -2656,8 +2657,13 @@ mod tests {
                 frame(&ctx, &mut app, vec![]);
             }
             let title = labels.iter().find(|(s, _)| s == "Agents board").unwrap().1;
-            let navigation = ["Agents board", "Scheduled tasks", "Settings"]
-                .map(|label| labels.iter().find(|(s, _)| s == label).unwrap().1);
+            let navigation = [
+                "Agents board",
+                "Software Factory",
+                "Scheduled tasks",
+                "Settings",
+            ]
+            .map(|label| labels.iter().find(|(s, _)| s == label).unwrap().1);
             assert!(!labels.iter().any(|(s, _)| s == "Search sessions"));
             let heading = labels.iter().find(|(s, _)| s == "SESSIONS").unwrap().1;
             assert!(!labels.iter().any(|(s, _)| matches!(
@@ -2672,11 +2678,11 @@ mod tests {
                 );
             }
             assert_eq!(title, navigation[0]);
-            assert!(navigation[0].bottom() < navigation[1].top());
-            assert!(navigation[1].bottom() < navigation[2].top());
-            assert!(navigation[1].center().y - navigation[0].center().y <= 31.0);
-            assert!(navigation[2].center().y - navigation[1].center().y <= 31.0);
-            assert!(navigation[2].bottom() < heading.top());
+            for pair in navigation.windows(2) {
+                assert!(pair[0].bottom() < pair[1].top());
+                assert!(pair[1].center().y - pair[0].center().y <= 31.0);
+            }
+            assert!(navigation.last().unwrap().bottom() < heading.top());
             let (controls, [view, search]) = controls_frame(&ctx, &mut app, vec![]);
             assert!(search.right() <= view.left());
             assert!((search.center().y - view.center().y).abs() <= 1.0 / zoom);

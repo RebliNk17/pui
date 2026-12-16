@@ -1,0 +1,391 @@
+//! Pillar 3: Adaptive Life Cycle Orchestration — run state machine, adaptive
+//! feedback/repair loops, human escalation gates, and capability prompt builder.
+use super::{
+    assurance::EvidencePack,
+    governance::{GateDecision, GovernancePolicy},
+    intent::{Blueprint, Capability, Intent},
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageStatus {
+    #[default]
+    Pending,
+    Running,
+    Passed,
+    Failed,
+    WaitingHuman,
+    Skipped,
+}
+
+impl StageStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Running => "Running",
+            Self::Passed => "Passed",
+            Self::Failed => "Failed",
+            Self::WaitingHuman => "Awaiting human",
+            Self::Skipped => "Skipped",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StageExecution {
+    pub capability: Capability,
+    pub status: StageStatus,
+    pub attempt: u8,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub artifact: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl StageExecution {
+    pub fn pending(capability: Capability) -> Self {
+        Self {
+            capability,
+            status: StageStatus::Pending,
+            attempt: 0,
+            agent_id: None,
+            started_at: None,
+            finished_at: None,
+            cost_usd: 0.0,
+            summary: String::new(),
+            artifact: String::new(),
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HumanGate {
+    pub capability: Capability,
+    pub reason: String,
+    pub requested_at: u64,
+    #[serde(default)]
+    pub resolved_at: Option<u64>,
+    #[serde(default)]
+    pub approved: Option<bool>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    #[default]
+    Queued,
+    Running,
+    NeedsHuman,
+    Shipped,
+    Failed,
+    Cancelled,
+}
+
+impl RunStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::NeedsHuman => "Needs human",
+            Self::Shipped => "Shipped",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FactoryRun {
+    pub id: String,
+    pub intent_id: String,
+    pub intent_title: String,
+    pub blueprint_id: String,
+    pub repo: PathBuf,
+    #[serde(default)]
+    pub worktree: Option<PathBuf>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    pub status: RunStatus,
+    pub current_stage_idx: usize,
+    pub stages: Vec<StageExecution>,
+    pub repairs_used: u8,
+    pub total_cost_usd: f64,
+    pub evidence: EvidencePack,
+    #[serde(default)]
+    pub pending_gate: Option<HumanGate>,
+    #[serde(default)]
+    pub gate_history: Vec<HumanGate>,
+    #[serde(default)]
+    pub revision_feedback: Option<String>,
+    pub started_at: u64,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl FactoryRun {
+    pub fn from_intent(intent: &Intent, blueprint: &Blueprint, now: u64) -> Self {
+        let stages = blueprint
+            .capabilities
+            .iter()
+            .copied()
+            .map(StageExecution::pending)
+            .collect();
+        Self {
+            id: format!("run-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            intent_id: intent.id.clone(),
+            intent_title: intent.title.clone(),
+            blueprint_id: blueprint.id.clone(),
+            repo: intent.repo.clone(),
+            worktree: None,
+            branch: None,
+            pr_url: None,
+            status: RunStatus::Queued,
+            current_stage_idx: 0,
+            stages,
+            repairs_used: 0,
+            total_cost_usd: 0.0,
+            evidence: EvidencePack::default(),
+            pending_gate: None,
+            gate_history: Vec::new(),
+            revision_feedback: None,
+            started_at: now,
+            finished_at: None,
+            error: None,
+        }
+    }
+
+    pub fn current_capability(&self) -> Option<Capability> {
+        self.stages
+            .get(self.current_stage_idx)
+            .map(|s| s.capability)
+    }
+
+    pub fn artifact_for(&self, cap: Capability) -> Option<&str> {
+        self.stages
+            .iter()
+            .rev()
+            .find(|s| s.capability == cap && !s.artifact.trim().is_empty())
+            .map(|s| s.artifact.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NextAction {
+    /// Start executing `stages[stage_idx]`.
+    RunStage(usize),
+    /// Loop back to Build (`stage_idx`) for bounded self-healing repair.
+    RepairInBuild { build_idx: usize, reason: String },
+    /// Pause for deliberate human sign-off at `stage_idx`.
+    PauseForHuman { stage_idx: usize, reason: String },
+    /// All stages passed — run is Shipped!
+    CompleteShipped,
+    /// Unrecoverable failure.
+    FailRun(String),
+}
+
+/// Deterministic adaptive orchestrator step function.
+pub fn decide_next_action(
+    run: &FactoryRun,
+    intent: &Intent,
+    policy: &GovernancePolicy,
+    daily_spend_usd: f64,
+    gate_already_approved: bool,
+) -> NextAction {
+    if run.current_stage_idx >= run.stages.len() {
+        return NextAction::CompleteShipped;
+    }
+    let stage = &run.stages[run.current_stage_idx];
+
+    // If the current stage just failed, decide whether an adaptive repair loop back to Build is valid.
+    if stage.status == StageStatus::Failed {
+        if matches!(stage.capability, Capability::Evaluate | Capability::Secure)
+            && run.repairs_used < intent.max_repairs
+            && run.total_cost_usd < intent.budget_usd
+            && let Some(build_idx) = run
+                .stages
+                .iter()
+                .enumerate()
+                .take(run.current_stage_idx)
+                .rev()
+                .find(|(_, s)| s.capability == Capability::Build)
+                .map(|(i, _)| i)
+        {
+            let reason = stage.error.clone().unwrap_or_else(|| {
+                format!("{} checks or findings failed", stage.capability.label())
+            });
+            return NextAction::RepairInBuild { build_idx, reason };
+        }
+        return NextAction::PauseForHuman {
+            stage_idx: run.current_stage_idx,
+            reason: stage.error.clone().unwrap_or_else(|| {
+                format!(
+                    "{} failed after {} repair cycle(s). Human decision required.",
+                    stage.capability.label(),
+                    run.repairs_used
+                )
+            }),
+        };
+    }
+
+    if !gate_already_approved {
+        match policy.evaluate_gate(
+            intent,
+            stage.capability,
+            &run.evidence.scorecard,
+            &run.evidence.diff,
+            run.total_cost_usd,
+            daily_spend_usd,
+        ) {
+            GateDecision::AutoProceed => {}
+            GateDecision::RequireHuman { reason } => {
+                return NextAction::PauseForHuman {
+                    stage_idx: run.current_stage_idx,
+                    reason,
+                };
+            }
+            GateDecision::Block { reason } => {
+                return NextAction::FailRun(reason);
+            }
+        }
+    }
+
+    NextAction::RunStage(run.current_stage_idx)
+}
+
+/// Builds a rich, grounded prompt for a single capability worker, injecting
+/// Executable Intent, Shared Engineering Context, prior stage artifacts, and repair feedback.
+pub fn build_capability_prompt(
+    intent: &Intent,
+    run: &FactoryRun,
+    capability: Capability,
+    context_bundle: &str,
+) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(&format!(
+        "# Pui Software Factory — {} Capability (Run `{}`)\n\n",
+        capability.label(),
+        run.id
+    ));
+    prompt.push_str(&format!("## Executable Intent: {}\n", intent.title));
+    prompt.push_str(&format!("**Objective**: {}\n", intent.objective));
+    if !intent.constraints.trim().is_empty() {
+        prompt.push_str(&format!("**Constraints**: {}\n", intent.constraints.trim()));
+    }
+    if !intent.non_goals.trim().is_empty() {
+        prompt.push_str(&format!("**Non-goals**: {}\n", intent.non_goals.trim()));
+    }
+    prompt.push_str(&format!(
+        "**Risk tier**: {} | **Autonomy**: {}\n\n",
+        intent.risk_tier.label(),
+        intent.autonomy.label()
+    ));
+
+    // Hide holdout criteria from Build so the coding agent cannot game acceptance checks.
+    let visible_criteria: Vec<_> = intent
+        .acceptance_criteria
+        .iter()
+        .filter(|c| capability != Capability::Build || !c.holdout)
+        .collect();
+    if !visible_criteria.is_empty() {
+        prompt.push_str("## Acceptance Criteria\n");
+        for c in visible_criteria {
+            let tag = if c.holdout { " [HOLDOUT]" } else { "" };
+            prompt.push_str(&format!("- **{}**{tag}: {}", c.id, c.description));
+            if let Some(cmd) = &c.command {
+                prompt.push_str(&format!(" (check: `{cmd}`)"));
+            }
+            prompt.push('\n');
+        }
+        prompt.push('\n');
+    }
+
+    if !context_bundle.trim().is_empty() {
+        prompt.push_str(context_bundle.trim());
+        prompt.push_str("\n\n");
+    }
+
+    // Carry forward concise prior stage artifacts so context flows seamlessly without human handoffs.
+    for prior in [Capability::Understand, Capability::Plan, Capability::Design] {
+        if prior == capability {
+            break;
+        }
+        if let Some(art) = run.artifact_for(prior) {
+            prompt.push_str(&format!(
+                "## Prior {} Output\n{}\n\n",
+                prior.label(),
+                super::context::truncate_utf8(art.trim(), 2200)
+            ));
+        }
+    }
+
+    if let Some(feedback) = &run.revision_feedback {
+        prompt.push_str(&format!(
+            "## Revision / Repair Feedback (Address Every Point)\n{}\n\n",
+            feedback.trim()
+        ));
+    }
+
+    if capability == Capability::Build && !run.evidence.checks.is_empty() {
+        let failed: Vec<_> = run.evidence.checks.iter().filter(|c| !c.passed).collect();
+        if !failed.is_empty() {
+            prompt.push_str("## Failed Frozen Checks to Fix\n");
+            for chk in failed {
+                prompt.push_str(&format!(
+                    "- `{}` (exit {}):\n```\n{}\n```\n",
+                    chk.command,
+                    chk.exit_code,
+                    super::context::truncate_utf8(&chk.output_excerpt, 1000)
+                ));
+            }
+            prompt.push('\n');
+        }
+    }
+
+    prompt.push_str("## Stage Instructions\n");
+    match capability {
+        Capability::Understand => prompt.push_str(
+            "You are in **read-only** mode. Inspect the repository to map the exact files, dependencies, edge cases, and risks relevant to the objective. Produce a concise, concrete Understanding Brief.",
+        ),
+        Capability::Plan => prompt.push_str(
+            "You are in **read-only** mode. Produce an ordered implementation plan listing exact files to edit, test coverage to add, and concrete build/test/lint check commands.",
+        ),
+        Capability::Design => prompt.push_str(
+            "You are in **read-only** mode. Specify the component/API design, data invariants, failure modes, and a short ADR summary (title + rationale) for the Shared Context Decision Log.",
+        ),
+        Capability::Build => prompt.push_str(
+            "You are working in an **isolated Git worktree**. Implement the solution cleanly, follow all shared engineering policies, add/update automated tests, and run focused local checks before finishing. Summarize the exact files changed and test results.",
+        ),
+        Capability::Evaluate => prompt.push_str(
+            "You are an **independent read-only evaluator**. Inspect `git diff` and the test results critically against EVERY acceptance criterion (including holdout criteria). Never trust builder self-reports. End your report with an explicit line: `VERDICT: PASS` or `VERDICT: FAIL` followed by concrete evidence.",
+        ),
+        Capability::Secure => prompt.push_str(
+            "You are a **read-only security & policy auditor**. Review `git diff` for vulnerabilities (injection, authz bypass, secret exposure, unsafe defaults, supply-chain/dependency risks, policy violations). End your report with an explicit line: `SECURITY_VERDICT: PASS` or `SECURITY_VERDICT: FAIL` and list any findings with severity.",
+        ),
+        Capability::Release => prompt.push_str(
+            "Prepare the verified branch for release: verify clean working tree, commit all verified changes with a concise conventional commit message, and prepare PR title & summary.",
+        ),
+        Capability::Operate => prompt.push_str(
+            "You are in **read-only** mode. Verify post-release health/CI/smoke status and summarize operational readiness or any regression requiring remediation.",
+        ),
+    }
+    prompt
+}

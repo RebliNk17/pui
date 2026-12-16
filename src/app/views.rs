@@ -87,6 +87,7 @@ impl Pui {
                         }
                         if response.clicked() {
                             self.kanban.open = false;
+                            self.factory.open = false;
                             self.automation.open = false;
                             self.terminals.toggle(ctx, &self.prefs.cwd, self.demo);
                             self.focus_composer = !self.terminals.is_open();
@@ -102,6 +103,7 @@ impl Pui {
                         }
                         if response.clicked() {
                             self.kanban.open = false;
+                            self.factory.open = false;
                             self.automation.open = false;
                             self.diff_rx = None; // explicit navigation abandons the pending review open
                             self.files.toggle_browser(ctx, &self.prefs.cwd);
@@ -120,6 +122,7 @@ impl Pui {
                         }
                         if response.clicked() {
                             self.kanban.open = false;
+                            self.factory.open = false;
                             self.automation.open = false;
                             self.diff_rx = None;
                             self.files.toggle(ctx, &self.prefs.cwd);
@@ -138,6 +141,7 @@ impl Pui {
                         }
                         if response.clicked() {
                             self.kanban.open = false;
+                            self.factory.open = false;
                             self.automation.open = false;
                             self.files.close();
                             self.background_tasks.open = false;

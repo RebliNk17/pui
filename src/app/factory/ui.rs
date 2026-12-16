@@ -1,0 +1,2124 @@
+//! Native Software Factory Control Plane UI — 5 cohesive tabs covering all 6 Gartner pillars:
+//! 1. Factory floor (KPIs, visual 8-Capability Network, Human Escalation Inbox, Live Runs + Inspector)
+//! 2. Intent queue & Intent Studio
+//! 3. Shared Engineering Context & 8 Reusable Capabilities
+//! 4. Governance & Assurance Matrix
+//! 5. Observability & Immutable Audit Trail
+use super::*;
+use crate::factory::{
+    assurance::{AssuranceDimension, GateStatus, Severity},
+    context::{self, ServiceEntry},
+    governance::PermissionScope,
+    intent::{AutonomyMode, Capability, IntentStatus, RiskTier},
+    orchestrator::{FactoryRun, RunStatus, StageStatus},
+    telemetry::{self, AuditActor},
+};
+
+fn cap_color(cap: Capability, colors: &theme::Palette) -> Color32 {
+    match cap {
+        Capability::Understand => colors.blue,
+        Capability::Plan => colors.accent,
+        Capability::Design => colors.accent,
+        Capability::Build => colors.green,
+        Capability::Evaluate => colors.amber,
+        Capability::Secure => colors.red,
+        Capability::Release => colors.green,
+        Capability::Operate => colors.blue,
+    }
+}
+
+fn run_status_color(status: RunStatus, colors: &theme::Palette) -> Color32 {
+    match status {
+        RunStatus::Running => colors.accent,
+        RunStatus::NeedsHuman => colors.amber,
+        RunStatus::Shipped => colors.green,
+        RunStatus::Failed => colors.red,
+        RunStatus::Queued | RunStatus::Cancelled => colors.muted,
+    }
+}
+
+fn gate_color(status: GateStatus, colors: &theme::Palette) -> Color32 {
+    match status {
+        GateStatus::Pass => colors.green,
+        GateStatus::Warn | GateStatus::Overridden => colors.amber,
+        GateStatus::Fail => colors.red,
+        GateStatus::Pending => colors.muted,
+    }
+}
+
+fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.14))
+        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.32)))
+        .corner_radius(99)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(10.5).strong().color(color));
+        });
+}
+
+fn action_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    hue: Color32,
+    primary: bool,
+    enabled: bool,
+) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let fill = if !enabled {
+        colors.surface
+    } else if primary {
+        hue.gamma_multiply(0.20)
+    } else {
+        colors.surface
+    };
+    let stroke = if !enabled {
+        colors.border
+    } else if primary {
+        hue.gamma_multiply(0.45)
+    } else {
+        colors.border
+    };
+    let fg = if !enabled { colors.dim } else { colors.text };
+    let resp = ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).size(11.5).color(fg))
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, stroke))
+            .corner_radius(7)
+            .min_size(Vec2::new(0.0, 26.0)),
+    );
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn factory_input(ui: &mut egui::Ui, value: &mut String, hint: &str, multiline: bool) {
+    let colors = theme::palette(ui.ctx());
+    egui::Frame::new()
+        .fill(colors.bg)
+        .stroke(Stroke::new(1.0_f32, colors.border))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(9, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if multiline {
+                ui.add(
+                    egui::TextEdit::multiline(value)
+                        .hint_text(hint)
+                        .frame(false)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .font(FontId::proportional(12.0)),
+                );
+            } else {
+                ui.add(
+                    egui::TextEdit::singleline(value)
+                        .hint_text(hint)
+                        .frame(false)
+                        .desired_width(f32::INFINITY)
+                        .font(FontId::proportional(12.0)),
+                );
+            }
+        });
+}
+
+impl Pui {
+    pub(in crate::app) fn factory_panel(&mut self, ctx: &egui::Context) {
+        let colors = theme::palette(ctx);
+        let now = crate::factory::now_secs();
+        let metrics =
+            telemetry::compute_metrics(&self.factory.store.intents, &self.factory.store.runs, now);
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(colors.bg)
+                    .inner_margin(egui::Margin::symmetric(24, 16)),
+            )
+            .show(ctx, |ui| {
+                // Header row
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            icons::inline(ui, Icon::Spark, colors.accent);
+                            ui.label(
+                                RichText::new("Software Factory")
+                                    .size(18.0)
+                                    .strong()
+                                    .color(colors.text),
+                            );
+                            status_pill(
+                                ui,
+                                self.factory.store.policy.default_autonomy.label(),
+                                colors.accent,
+                            );
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Integrated 6-pillar agentic SDLC · Executable intent, shared context, 8-capability orchestration, assurance & governance",
+                            )
+                            .size(11.5)
+                            .color(colors.muted),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if action_pill(ui, "+ New intent", colors.accent, true, true).clicked() {
+                            let default_autonomy = self.factory.store.policy.default_autonomy;
+                            let default_budget = self.factory.store.policy.default_run_budget_usd;
+                            let default_checks = self
+                                .factory
+                                .store
+                                .context_for(&self.prefs.cwd)
+                                .map(|c| c.default_checks.clone())
+                                .unwrap_or_default();
+                            self.factory.draft.reset(
+                                default_autonomy,
+                                default_budget,
+                                &default_checks,
+                            );
+                            self.factory.tab = FactoryTab::Queue;
+                        }
+                        if action_pill(ui, "Back to chat", colors.muted, false, true).clicked() {
+                            self.factory.open = false;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // Tab bar
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for tab in FactoryTab::ALL {
+                        let selected = self.factory.tab == tab;
+                        let label = if tab == FactoryTab::Floor && metrics.needs_human > 0 {
+                            format!("{} ({})", tab.label(), metrics.needs_human)
+                        } else if tab == FactoryTab::Queue && metrics.queued_intents > 0 {
+                            format!("{} ({})", tab.label(), metrics.queued_intents)
+                        } else {
+                            tab.label().to_owned()
+                        };
+                        let resp = ui
+                            .add(
+                                egui::Button::new(RichText::new(label).size(12.0).color(
+                                    if selected {
+                                        colors.text
+                                    } else {
+                                        colors.muted
+                                    },
+                                ))
+                                .fill(if selected {
+                                    colors.accent_bg
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(7)
+                                .min_size(Vec2::new(0.0, 28.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            self.factory.tab = tab;
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // Notice / Error banner
+                if let Some(err) = self.factory.error.clone() {
+                    egui::Frame::new()
+                        .fill(colors.red.gamma_multiply(0.12))
+                        .stroke(Stroke::new(1.0_f32, colors.red.gamma_multiply(0.35)))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&err).size(12.0).color(colors.red));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if action_pill(ui, "Dismiss", colors.red, false, true).clicked() {
+                                        self.factory.error = None;
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                } else if let Some(note) = self.factory.notice.clone() {
+                    egui::Frame::new()
+                        .fill(colors.green.gamma_multiply(0.11))
+                        .stroke(Stroke::new(1.0_f32, colors.green.gamma_multiply(0.30)))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&note).size(12.0).color(colors.green));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if action_pill(ui, "Dismiss", colors.green, false, true)
+                                        .clicked()
+                                    {
+                                        self.factory.notice = None;
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt(("factory-scroll", self.factory.tab))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match self.factory.tab {
+                            FactoryTab::Floor => self.render_factory_floor(ui, &metrics),
+                            FactoryTab::Queue => self.render_factory_queue(ui),
+                            FactoryTab::Context => self.render_factory_context(ui),
+                            FactoryTab::Governance => self.render_factory_governance(ui),
+                            FactoryTab::Observability => {
+                                self.render_factory_observability(ui, &metrics, now)
+                            }
+                        }
+                        ui.add_space(20.0);
+                    });
+            });
+    }
+
+    fn render_factory_floor(&mut self, ui: &mut egui::Ui, metrics: &telemetry::FactoryMetrics) {
+        let colors = theme::palette(ui.ctx());
+        let max_lanes = self.factory.store.policy.max_concurrent_lanes;
+        let avail = ui.available_width();
+
+        // 1. KPI strip (5 compact colorful cards)
+        let kpis = [
+            (
+                "Active lanes",
+                format!("{}/{}", metrics.active_lanes, max_lanes),
+                if metrics.active_lanes > 0 {
+                    colors.accent
+                } else {
+                    colors.muted
+                },
+            ),
+            (
+                "Needs human",
+                metrics.needs_human.to_string(),
+                if metrics.needs_human > 0 {
+                    colors.amber
+                } else {
+                    colors.green
+                },
+            ),
+            ("Shipped", metrics.shipped.to_string(), colors.green),
+            (
+                "First-pass assurance",
+                format!("{:.0}%", metrics.first_pass_assurance_pct),
+                colors.blue,
+            ),
+            (
+                "Spend (24h / total)",
+                format!(
+                    "${:.2} / ${:.2}",
+                    metrics.today_spend_usd, metrics.total_spend_usd
+                ),
+                if metrics.today_spend_usd >= self.factory.store.policy.daily_budget_usd * 0.8 {
+                    colors.amber
+                } else {
+                    colors.text
+                },
+            ),
+        ];
+        let cols = if avail >= 760.0 {
+            5
+        } else if avail >= 480.0 {
+            3
+        } else {
+            2
+        };
+        let gap = 8.0;
+        let card_w = ((avail - gap * (cols - 1) as f32) / cols as f32).max(110.0);
+        for chunk in kpis.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (title, value, hue) in chunk {
+                    egui::Frame::new()
+                        .fill(colors.surface)
+                        .stroke(Stroke::new(1.0_f32, colors.border))
+                        .corner_radius(10)
+                        .inner_margin(egui::Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(card_w - 26.0);
+                            ui.label(RichText::new(*title).size(10.5).color(colors.muted));
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(value).size(16.0).strong().color(*hue));
+                        });
+                }
+            });
+            ui.add_space(gap);
+        }
+
+        ui.add_space(4.0);
+
+        // 2. Gartner 8-Capability Network Strip
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(11)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("8-Capability SDLC Network")
+                            .size(12.5)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let hint = if let Some(b) = metrics.bottleneck {
+                            format!("Active bottleneck: {}", b.label())
+                        } else {
+                            "Click any capability to configure its recipe".into()
+                        };
+                        ui.label(RichText::new(hint).size(10.5).color(colors.muted));
+                    });
+                });
+                ui.add_space(8.0);
+                let inner_w = ui.available_width();
+                let cap_cols = if inner_w >= 760.0 {
+                    8
+                } else if inner_w >= 460.0 {
+                    4
+                } else {
+                    2
+                };
+                let tile_w = ((inner_w - 6.0 * (cap_cols - 1) as f32) / cap_cols as f32).max(76.0);
+                for row in Capability::ALL.chunks(cap_cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for cap in row {
+                            let active =
+                                metrics.active_by_capability.get(cap).copied().unwrap_or(0);
+                            let waiting =
+                                metrics.waiting_by_capability.get(cap).copied().unwrap_or(0);
+                            let hue = cap_color(*cap, colors);
+                            let fill = if active > 0 || waiting > 0 {
+                                hue.gamma_multiply(0.14)
+                            } else {
+                                colors.bg
+                            };
+                            let border = if active > 0 || waiting > 0 {
+                                hue.gamma_multiply(0.42)
+                            } else {
+                                colors.border
+                            };
+                            let resp = egui::Frame::new()
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0_f32, border))
+                                .corner_radius(8)
+                                .inner_margin(egui::Margin::symmetric(8, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width((tile_w - 18.0).max(52.0));
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(cap.short())
+                                                .size(9.5)
+                                                .strong()
+                                                .color(hue),
+                                        );
+                                        if active > 0 {
+                                            ui.label(
+                                                RichText::new(format!("• {active}"))
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .color(colors.green),
+                                            );
+                                        }
+                                        if waiting > 0 {
+                                            ui.label(
+                                                RichText::new(format!("! {waiting}"))
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .color(colors.amber),
+                                            );
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(cap.label())
+                                            .size(11.5)
+                                            .strong()
+                                            .color(colors.text),
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click())
+                                .on_hover_text(cap.description())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                self.factory.selected_capability = *cap;
+                                self.factory.tab = FactoryTab::Context;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+
+        ui.add_space(12.0);
+
+        // 3. Human Escalation & Gate Inbox
+        let gated_runs: Vec<FactoryRun> = self
+            .factory
+            .store
+            .runs
+            .iter()
+            .filter(|r| r.status == RunStatus::NeedsHuman)
+            .cloned()
+            .collect();
+        if !gated_runs.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Human Escalations & Release Gates")
+                        .size(13.5)
+                        .strong()
+                        .color(colors.amber),
+                );
+                status_pill(
+                    ui,
+                    &format!("{} awaiting judgment", gated_runs.len()),
+                    colors.amber,
+                );
+            });
+            ui.add_space(6.0);
+            for run in gated_runs {
+                self.render_escalation_card(ui, &run);
+                ui.add_space(8.0);
+            }
+            ui.add_space(6.0);
+        }
+
+        // 4. Production Runs + Run Inspector
+        ui.label(
+            RichText::new("Production Runs & Evidence Inspector")
+                .size(13.5)
+                .strong()
+                .color(colors.text),
+        );
+        ui.add_space(6.0);
+        if self.factory.store.runs.is_empty() {
+            egui::Frame::new()
+                .fill(colors.surface)
+                .stroke(Stroke::new(1.0_f32, colors.border))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(16, 16))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("No factory runs yet.")
+                            .size(13.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Click \"+ New intent\" to queue an executable specification and run it through the 8-capability SDLC pipeline.",
+                        )
+                        .size(12.0)
+                        .color(colors.muted),
+                    );
+                });
+            return;
+        }
+
+        let runs_snapshot = self.factory.store.runs.clone();
+        if self.factory.selected_run.is_none() {
+            self.factory.selected_run = runs_snapshot.first().map(|r| r.id.clone());
+        }
+        let selected_id = self.factory.selected_run.clone();
+        let wide = avail >= 860.0;
+        if wide {
+            let left_w = (avail * 0.44).clamp(320.0, 460.0);
+            let right_w = (avail - left_w - 12.0).max(320.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    for run in &runs_snapshot {
+                        let is_sel = selected_id.as_deref() == Some(run.id.as_str());
+                        self.render_run_list_card(ui, run, is_sel);
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(right_w);
+                    if let Some(run) = runs_snapshot
+                        .iter()
+                        .find(|r| Some(r.id.as_str()) == selected_id.as_deref())
+                    {
+                        self.render_run_inspector(ui, run);
+                    }
+                });
+            });
+        } else {
+            for run in &runs_snapshot {
+                let is_sel = selected_id.as_deref() == Some(run.id.as_str());
+                self.render_run_list_card(ui, run, is_sel);
+                ui.add_space(6.0);
+            }
+            if let Some(run) = runs_snapshot
+                .iter()
+                .find(|r| Some(r.id.as_str()) == selected_id.as_deref())
+            {
+                ui.add_space(8.0);
+                self.render_run_inspector(ui, run);
+            }
+        }
+    }
+
+    fn render_escalation_card(&mut self, ui: &mut egui::Ui, run: &FactoryRun) {
+        let colors = theme::palette(ui.ctx());
+        let gate_cap = run
+            .pending_gate
+            .as_ref()
+            .map(|g| g.capability)
+            .or_else(|| run.current_capability())
+            .unwrap_or(Capability::Release);
+        let reason = run
+            .pending_gate
+            .as_ref()
+            .map(|g| g.reason.as_str())
+            .unwrap_or("Awaiting human sign-off");
+        let ready = run.evidence.scorecard.release_ready();
+
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.amber.gamma_multiply(0.45)))
+            .corner_radius(11)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    status_pill(ui, &format!("{} Gate", gate_cap.label()), colors.amber);
+                    ui.label(
+                        RichText::new(&run.intent_title)
+                            .size(13.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    if let Some(branch) = &run.branch {
+                        ui.label(
+                            RichText::new(branch)
+                                .size(11.0)
+                                .monospace()
+                                .color(colors.muted),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(RichText::new(reason).size(12.0).color(colors.muted)).wrap(),
+                );
+                ui.add_space(6.0);
+
+                // Compact 5-dimension assurance strip
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    for dim in AssuranceDimension::ALL {
+                        let res = run.evidence.scorecard.get(dim);
+                        let col = gate_color(res.status, colors);
+                        status_pill(
+                            ui,
+                            &format!("{}: {}", dim.label(), res.status.label()),
+                            col,
+                        );
+                    }
+                    if run.evidence.diff.files_changed > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} files (+{} -{})",
+                                run.evidence.diff.files_changed,
+                                run.evidence.diff.lines_added,
+                                run.evidence.diff.lines_removed
+                            ))
+                            .size(11.0)
+                            .color(colors.muted),
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                let note = self
+                    .factory
+                    .gate_note_inputs
+                    .entry(run.id.clone())
+                    .or_default();
+                factory_input(
+                    ui,
+                    note,
+                    "Optional approval note, override rationale, or revision feedback…",
+                    false,
+                );
+                let current_note = note.clone();
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    if ready {
+                        if action_pill(
+                            ui,
+                            &format!("Approve & run {}", gate_cap.label()),
+                            colors.green,
+                            true,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.approve_factory_gate(&run.id, false, current_note.clone());
+                            self.factory.gate_note_inputs.remove(&run.id);
+                        }
+                    } else if action_pill(
+                        ui,
+                        "Record audited override & advance",
+                        colors.amber,
+                        true,
+                        !current_note.trim().is_empty(),
+                    )
+                    .on_disabled_hover_text("Enter an audit rationale above to override a failing/pending assurance gate.")
+                    .clicked()
+                    {
+                        self.approve_factory_gate(&run.id, true, current_note.clone());
+                        self.factory.gate_note_inputs.remove(&run.id);
+                    }
+                    if action_pill(ui, "Request revision", colors.accent, false, true).clicked() {
+                        self.request_factory_revision(&run.id, current_note.clone());
+                        self.factory.gate_note_inputs.remove(&run.id);
+                    }
+                    if action_pill(ui, "Inspect evidence", colors.muted, false, true).clicked() {
+                        self.factory.selected_run = Some(run.id.clone());
+                    }
+                    if action_pill(ui, "Cancel run", colors.red, false, true).clicked() {
+                        self.cancel_factory_run(&run.id);
+                    }
+                });
+            });
+    }
+
+    fn render_run_list_card(&mut self, ui: &mut egui::Ui, run: &FactoryRun, selected: bool) {
+        let colors = theme::palette(ui.ctx());
+        let hue = run_status_color(run.status, colors);
+        let fill = if selected {
+            colors.accent_bg
+        } else {
+            colors.surface
+        };
+        let border = if selected {
+            colors.accent.gamma_multiply(0.45)
+        } else {
+            colors.border
+        };
+
+        let resp = egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    status_pill(ui, run.status.label(), hue);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("${:.2}", run.total_cost_usd))
+                                .size(11.0)
+                                .color(colors.muted),
+                        );
+                        if run.repairs_used > 0 {
+                            ui.label(
+                                RichText::new(format!("{} repair", run.repairs_used))
+                                    .size(10.5)
+                                    .color(colors.amber),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&run.intent_title)
+                            .size(12.5)
+                            .strong()
+                            .color(colors.text),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                // Segmented stage progress bar
+                let bar_w = ui.available_width();
+                let seg_count = run.stages.len().max(1);
+                let gap = 3.0;
+                let seg_w = ((bar_w - gap * (seg_count - 1) as f32) / seg_count as f32).max(8.0);
+                let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 5.0), Sense::hover());
+                for (i, st) in run.stages.iter().enumerate() {
+                    let x = bar_rect.left() + i as f32 * (seg_w + gap);
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(x, bar_rect.top()),
+                        Vec2::new(seg_w, 5.0),
+                    );
+                    let c = match st.status {
+                        StageStatus::Passed => colors.green,
+                        StageStatus::Running => colors.accent,
+                        StageStatus::WaitingHuman => colors.amber,
+                        StageStatus::Failed => colors.red,
+                        StageStatus::Pending | StageStatus::Skipped => colors.border,
+                    };
+                    ui.painter().rect_filled(r, 2, c);
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let cur = run
+                        .current_capability()
+                        .map(|c| c.label())
+                        .unwrap_or("Completed");
+                    ui.label(
+                        RichText::new(format!("{} · {}", run.blueprint_id, cur))
+                            .size(10.5)
+                            .color(colors.muted),
+                    );
+                });
+            })
+            .response
+            .interact(Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            self.factory.selected_run = Some(run.id.clone());
+        }
+    }
+
+    fn render_run_inspector(&mut self, ui: &mut egui::Ui, run: &FactoryRun) {
+        let colors = theme::palette(ui.ctx());
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(11)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(&run.intent_title)
+                            .size(13.5)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    status_pill(ui, run.status.label(), run_status_color(run.status, colors));
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Run `{}` · Blueprint `{}` · Spend ${:.2}",
+                            run.id, run.blueprint_id, run.total_cost_usd
+                        ))
+                        .size(11.0)
+                        .color(colors.muted),
+                    );
+                    if let Some(branch) = &run.branch {
+                        ui.label(
+                            RichText::new(format!("· {branch}"))
+                                .size(11.0)
+                                .monospace()
+                                .color(colors.accent),
+                        );
+                    }
+                });
+                if let Some(pr) = &run.pr_url {
+                    ui.add_space(4.0);
+                    ui.hyperlink_to(
+                        RichText::new(format!("Open PR: {pr}"))
+                            .size(11.5)
+                            .color(colors.blue),
+                        pr,
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Assurance Scorecard")
+                        .size(12.0)
+                        .strong()
+                        .color(colors.text),
+                );
+                ui.add_space(4.0);
+                for dim in AssuranceDimension::ALL {
+                    let res = run.evidence.scorecard.get(dim);
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(96.0);
+                        ui.label(RichText::new(dim.label()).size(11.5).color(colors.muted));
+                        status_pill(ui, res.status.label(), gate_color(res.status, colors));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&res.summary).size(11.5).color(colors.text),
+                            )
+                            .wrap(),
+                        );
+                    });
+                }
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Capability Pipeline Timeline")
+                        .size(12.0)
+                        .strong()
+                        .color(colors.text),
+                );
+                ui.add_space(4.0);
+                for stage in &run.stages {
+                    let st_col = match stage.status {
+                        StageStatus::Passed => colors.green,
+                        StageStatus::Running => colors.accent,
+                        StageStatus::WaitingHuman => colors.amber,
+                        StageStatus::Failed => colors.red,
+                        StageStatus::Pending | StageStatus::Skipped => colors.dim,
+                    };
+                    egui::Frame::new()
+                        .fill(colors.bg)
+                        .stroke(Stroke::new(1.0_f32, colors.border))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(stage.capability.label())
+                                        .size(12.0)
+                                        .strong()
+                                        .color(cap_color(stage.capability, colors)),
+                                );
+                                status_pill(ui, stage.status.label(), st_col);
+                                if stage.attempt > 0 {
+                                    ui.label(
+                                        RichText::new(format!("attempt {}", stage.attempt))
+                                            .size(10.5)
+                                            .color(colors.dim),
+                                    );
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if let Some(aid) = &stage.agent_id
+                                        && self.agents.nodes.contains_key(aid)
+                                        && action_pill(
+                                            ui,
+                                            "Inspect worker",
+                                            colors.blue,
+                                            false,
+                                            true,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.factory.open = false;
+                                        self.open_background_tasks_panel(Some(aid.clone()), None);
+                                    }
+                                    if stage.cost_usd > 0.0 {
+                                        ui.label(
+                                            RichText::new(format!("${:.2}", stage.cost_usd))
+                                                .size(10.5)
+                                                .color(colors.muted),
+                                        );
+                                    }
+                                });
+                            });
+                            if !stage.summary.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&stage.summary)
+                                            .size(11.5)
+                                            .color(colors.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            if let Some(err) = &stage.error {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(err).size(11.5).color(colors.red),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+
+                // Frozen Checks & Evidence
+                if !run.evidence.checks.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Deterministic Check Evidence")
+                            .size(12.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    ui.add_space(4.0);
+                    for chk in &run.evidence.checks {
+                        let c = if chk.passed { colors.green } else { colors.red };
+                        ui.horizontal_wrapped(|ui| {
+                            status_pill(ui, if chk.passed { "PASS" } else { "FAIL" }, c);
+                            ui.label(
+                                RichText::new(&chk.command)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(colors.text),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "({}ms, exit {})",
+                                    chk.duration_ms, chk.exit_code
+                                ))
+                                .size(10.5)
+                                .color(colors.dim),
+                            );
+                        });
+                    }
+                }
+
+                if !run.evidence.findings.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Security & Policy Findings")
+                            .size(12.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    ui.add_space(4.0);
+                    for f in &run.evidence.findings {
+                        let c = match f.severity {
+                            Severity::Critical | Severity::High => colors.red,
+                            Severity::Medium => colors.amber,
+                            Severity::Low => colors.muted,
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            status_pill(ui, f.severity.label(), c);
+                            ui.label(RichText::new(&f.message).size(11.5).color(colors.text));
+                        });
+                    }
+                }
+            });
+    }
+
+    fn render_factory_queue(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::palette(ui.ctx());
+
+        // Collapsible Intent Studio form
+        if self.factory.draft.open {
+            egui::Frame::new()
+                .fill(colors.surface)
+                .stroke(Stroke::new(1.0_f32, colors.accent.gamma_multiply(0.40)))
+                .corner_radius(11)
+                .inner_margin(egui::Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Executable Intent Studio")
+                                .size(14.0)
+                                .strong()
+                                .color(colors.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_pill(ui, "Close", colors.muted, false, true).clicked() {
+                                self.factory.draft.open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    ui.label(RichText::new("Title").size(11.5).color(colors.muted));
+                    factory_input(
+                        ui,
+                        &mut self.factory.draft.title,
+                        "e.g., Add rate limiting to webhook ingress",
+                        false,
+                    );
+                    ui.add_space(6.0);
+
+                    ui.label(RichText::new("Machine-readable Objective").size(11.5).color(colors.muted));
+                    factory_input(
+                        ui,
+                        &mut self.factory.draft.objective,
+                        "Describe the desired behavior, inputs/outputs, edge cases, and rationale…",
+                        true,
+                    );
+                    ui.add_space(8.0);
+
+                    // Blueprint selector
+                    ui.label(RichText::new("SDLC Blueprint").size(11.5).color(colors.muted));
+                    let bps = self.factory.store.blueprints.clone();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for bp in &bps {
+                            let active = self.factory.draft.blueprint_id == bp.id;
+                            if action_pill(ui, &bp.name, colors.accent, active, true).clicked() {
+                                self.factory.draft.blueprint_id = bp.id.clone();
+                                self.factory.draft.risk_tier = bp.default_risk;
+                                self.factory.draft.autonomy = bp.default_autonomy;
+                            }
+                        }
+                    });
+                    if let Some(bp) = bps.iter().find(|b| b.id == self.factory.draft.blueprint_id) {
+                        let seq: Vec<&str> = bp.capabilities.iter().map(|c| c.label()).collect();
+                        ui.label(
+                            RichText::new(format!("Flow: {}", seq.join(" → ")))
+                                .size(11.0)
+                                .color(colors.muted),
+                        );
+                    }
+                    ui.add_space(8.0);
+
+                    // Risk + Autonomy + Budget row
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Risk:").size(11.5).color(colors.muted));
+                        for tier in RiskTier::ALL {
+                            let active = self.factory.draft.risk_tier == tier;
+                            let hue = match tier {
+                                RiskTier::Low => colors.green,
+                                RiskTier::Medium => colors.blue,
+                                RiskTier::High => colors.amber,
+                                RiskTier::Critical => colors.red,
+                            };
+                            if action_pill(ui, tier.label(), hue, active, true).clicked() {
+                                self.factory.draft.risk_tier = tier;
+                            }
+                        }
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Autonomy:").size(11.5).color(colors.muted));
+                        for mode in AutonomyMode::ALL {
+                            let active = self.factory.draft.autonomy == mode;
+                            if action_pill(ui, mode.label(), colors.accent, active, true)
+                                .on_hover_text(mode.summary())
+                                .clicked()
+                            {
+                                self.factory.draft.autonomy = mode;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Budget cap ($):").size(11.5).color(colors.muted));
+                        ui.allocate_ui(Vec2::new(84.0, 28.0), |ui| {
+                            factory_input(ui, &mut self.factory.draft.budget_usd, "8.00", false);
+                        });
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Ticket / Trigger:").size(11.5).color(colors.muted));
+                        ui.allocate_ui(Vec2::new(180.0, 28.0), |ui| {
+                            factory_input(
+                                ui,
+                                &mut self.factory.draft.trigger_ticket,
+                                "e.g., ALTM-15402 or GitHub URL",
+                                false,
+                            );
+                        });
+                        ui.add_space(10.0);
+                        ui.checkbox(&mut self.factory.draft.open_pr, "Open PR on Release");
+                        ui.checkbox(&mut self.factory.draft.enable_autofix, "Bind PR Auto-fix");
+                    });
+                    ui.add_space(8.0);
+
+                    ui.label(
+                        RichText::new("Acceptance Criteria (one per line)")
+                            .size(11.5)
+                            .color(colors.muted),
+                    );
+                    factory_input(
+                        ui,
+                        &mut self.factory.draft.criteria_lines,
+                        "All rate-limit responses return HTTP 429 with Retry-After header",
+                        true,
+                    );
+                    ui.add_space(6.0);
+
+                    ui.label(
+                        RichText::new("Frozen Executable Checks (shell commands run deterministically in Evaluate)")
+                            .size(11.5)
+                            .color(colors.muted),
+                    );
+                    factory_input(
+                        ui,
+                        &mut self.factory.draft.checks_lines,
+                        "cargo test --offline\ncargo clippy --all-targets -- -D warnings",
+                        true,
+                    );
+                    ui.add_space(6.0);
+
+                    ui.label(
+                        RichText::new("Holdout Scenarios (hidden from Build agent; checked only by Evaluate)")
+                            .size(11.5)
+                            .color(colors.muted),
+                    );
+                    factory_input(
+                        ui,
+                        &mut self.factory.draft.holdout_lines,
+                        "Verify concurrent burst of 50 requests does not leak memory or drop audit events",
+                        true,
+                    );
+
+                    if let Some(err) = &self.factory.draft.error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err).size(11.5).color(colors.red));
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if action_pill(ui, "Launch in factory now", colors.green, true, true)
+                            .clicked()
+                        {
+                            match self.submit_factory_intent(true) {
+                                Ok(_) => {
+                                    self.factory.tab = FactoryTab::Floor;
+                                    self.factory.notice =
+                                        Some("Intent launched in Software Factory.".into());
+                                }
+                                Err(e) => self.factory.draft.error = Some(e),
+                            }
+                        }
+                        if action_pill(ui, "Add to queue", colors.accent, false, true).clicked() {
+                            match self.submit_factory_intent(false) {
+                                Ok(_) => {
+                                    self.factory.notice =
+                                        Some("Intent queued for next available lane.".into());
+                                }
+                                Err(e) => self.factory.draft.error = Some(e),
+                            }
+                        }
+                    });
+                });
+            ui.add_space(12.0);
+        }
+
+        // Filter row
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for f in QueueFilter::ALL {
+                let active = self.factory.filter == f;
+                if action_pill(ui, f.label(), colors.accent, active, true).clicked() {
+                    self.factory.filter = f;
+                }
+            }
+            ui.allocate_ui(Vec2::new(220.0, 28.0), |ui| {
+                factory_input(ui, &mut self.factory.search, "Filter intents…", false);
+            });
+        });
+        ui.add_space(10.0);
+
+        let query = self.factory.search.trim().to_ascii_lowercase();
+        let intents: Vec<_> = self
+            .factory
+            .store
+            .intents
+            .iter()
+            .filter(|i| {
+                let status_ok = match self.factory.filter {
+                    QueueFilter::All => true,
+                    QueueFilter::NeedsHuman => i.status == IntentStatus::NeedsHuman,
+                    QueueFilter::Running => i.status == IntentStatus::Running,
+                    QueueFilter::Queued => {
+                        matches!(i.status, IntentStatus::Queued | IntentStatus::Draft)
+                    }
+                    QueueFilter::Shipped => i.status == IntentStatus::Shipped,
+                    QueueFilter::Failed => {
+                        matches!(i.status, IntentStatus::Failed | IntentStatus::Cancelled)
+                    }
+                };
+                status_ok
+                    && (query.is_empty()
+                        || i.title.to_ascii_lowercase().contains(&query)
+                        || i.objective.to_ascii_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+
+        if intents.is_empty() {
+            ui.label(
+                RichText::new("No intents match this filter.")
+                    .size(12.0)
+                    .color(colors.muted),
+            );
+            return;
+        }
+
+        let mut launch_id = None;
+        let mut delete_id = None;
+        let mut inspect_run = None;
+
+        for intent in intents {
+            let st_col = match intent.status {
+                IntentStatus::Running => colors.accent,
+                IntentStatus::NeedsHuman => colors.amber,
+                IntentStatus::Shipped => colors.green,
+                IntentStatus::Failed => colors.red,
+                IntentStatus::Draft | IntentStatus::Queued | IntentStatus::Cancelled => {
+                    colors.muted
+                }
+            };
+            egui::Frame::new()
+                .fill(colors.surface)
+                .stroke(Stroke::new(1.0_f32, colors.border))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        status_pill(ui, intent.status.label(), st_col);
+                        ui.label(
+                            RichText::new(&intent.title)
+                                .size(13.0)
+                                .strong()
+                                .color(colors.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_pill(ui, "Remove", colors.red, false, true).clicked() {
+                                delete_id = Some(intent.id.clone());
+                            }
+                            if let Some(rid) = &intent.active_run_id
+                                && action_pill(ui, "Inspect run", colors.blue, false, true)
+                                    .clicked()
+                            {
+                                inspect_run = Some(rid.clone());
+                            }
+                            if matches!(
+                                intent.status,
+                                IntentStatus::Draft
+                                    | IntentStatus::Queued
+                                    | IntentStatus::Failed
+                                    | IntentStatus::Cancelled
+                            ) && action_pill(ui, "Launch", colors.green, true, true).clicked()
+                            {
+                                launch_id = Some(intent.id.clone());
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&intent.objective).size(12.0).color(colors.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Blueprint: {} · Risk: {} · Autonomy: {} · Budget: ${:.2} · Trigger: {} · Criteria: {}",
+                            intent.blueprint_id,
+                            intent.risk_tier.label(),
+                            intent.autonomy.label(),
+                            intent.budget_usd,
+                            intent.trigger.label(),
+                            intent.acceptance_criteria.len()
+                        ))
+                        .size(10.5)
+                        .color(colors.dim),
+                    );
+                });
+            ui.add_space(6.0);
+        }
+
+        if let Some(id) = launch_id {
+            self.start_factory_run_for_intent(&id);
+            self.factory.tab = FactoryTab::Floor;
+        }
+        if let Some(rid) = inspect_run {
+            self.factory.selected_run = Some(rid);
+            self.factory.tab = FactoryTab::Floor;
+        }
+        if let Some(id) = delete_id {
+            self.factory.store.intents.retain(|i| i.id != id);
+            self.factory.persist();
+        }
+    }
+
+    fn render_factory_context(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::palette(ui.ctx());
+        let cwd = self.prefs.cwd.clone();
+        let now = crate::factory::now_secs();
+        let mut changed = false;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("Shared Engineering Context · {}", cwd.display()))
+                    .size(13.5)
+                    .strong()
+                    .color(colors.text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_pill(ui, "Load from .pui/factory/", colors.muted, false, true).clicked() {
+                    match self
+                        .factory
+                        .store
+                        .context_for_mut(&cwd)
+                        .load_from_repo(&cwd)
+                    {
+                        Ok(true) => {
+                            changed = true;
+                            self.factory.notice =
+                                Some("Loaded shared context from .pui/factory/.".into());
+                        }
+                        Ok(false) => {
+                            self.factory.notice = Some(
+                                "No .pui/factory/ directory found in this repository yet.".into(),
+                            );
+                        }
+                        Err(e) => self.factory.error = Some(e),
+                    }
+                }
+                if action_pill(ui, "Save to .pui/factory/", colors.blue, false, true).clicked() {
+                    match self
+                        .factory
+                        .store
+                        .context_for_mut(&cwd)
+                        .save_to_repo(&cwd, now)
+                    {
+                        Ok(dir) => {
+                            changed = true;
+                            self.factory.notice = Some(format!(
+                                "Saved shared context to {} (opt-in repo sync).",
+                                dir.display()
+                            ));
+                        }
+                        Err(e) => self.factory.error = Some(e),
+                    }
+                }
+                if action_pill(ui, "Auto-scan repo", colors.green, true, true).clicked() {
+                    let (arch, checks) = context::scan_repository(&cwd);
+                    let pack = self.factory.store.context_for_mut(&cwd);
+                    pack.architecture = arch;
+                    if !checks.is_empty() {
+                        pack.default_checks = checks;
+                    }
+                    pack.last_scanned_at = Some(now);
+                    changed = true;
+                    self.factory.notice =
+                        Some("Scanned repository architecture & detected default checks.".into());
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // Editable Architecture & Policies
+        {
+            let pack = self.factory.store.context_for_mut(&cwd);
+            ui.label(
+                RichText::new("Architecture & Repository Topology (injected into every stage)")
+                    .size(12.0)
+                    .strong()
+                    .color(colors.text),
+            );
+            ui.add_space(4.0);
+            let before_arch = pack.architecture.clone();
+            factory_input(
+                ui,
+                &mut pack.architecture,
+                "Key modules, data flow, runtime boundaries, invariants…",
+                true,
+            );
+            if pack.architecture != before_arch {
+                changed = true;
+            }
+
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Engineering Policies & Coding Standards")
+                    .size(12.0)
+                    .strong()
+                    .color(colors.text),
+            );
+            ui.add_space(4.0);
+            let before_pol = pack.policies.clone();
+            factory_input(
+                ui,
+                &mut pack.policies,
+                "Conventions, banned patterns, security rules, testing requirements…",
+                true,
+            );
+            if pack.policies != before_pol {
+                changed = true;
+            }
+        }
+
+        ui.add_space(12.0);
+
+        // Decision Log (ADRs)
+        ui.label(
+            RichText::new("Architecture Decision Log (ADRs)")
+                .size(12.5)
+                .strong()
+                .color(colors.text),
+        );
+        ui.add_space(4.0);
+        let decisions = self
+            .factory
+            .store
+            .context_for(&cwd)
+            .map(|c| c.decisions.clone())
+            .unwrap_or_default();
+        for adr in decisions.iter().rev().take(12) {
+            egui::Frame::new()
+                .fill(colors.surface)
+                .stroke(Stroke::new(1.0_f32, colors.border))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        status_pill(ui, &adr.id, colors.accent);
+                        ui.label(
+                            RichText::new(&adr.title)
+                                .size(12.0)
+                                .strong()
+                                .color(colors.text),
+                        );
+                    });
+                    ui.label(RichText::new(&adr.rationale).size(11.5).color(colors.muted));
+                });
+            ui.add_space(4.0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.allocate_ui(Vec2::new(220.0, 28.0), |ui| {
+                factory_input(
+                    ui,
+                    &mut self.factory.adr_draft.title,
+                    "New ADR title…",
+                    false,
+                );
+            });
+            ui.allocate_ui(Vec2::new(320.0, 28.0), |ui| {
+                factory_input(
+                    ui,
+                    &mut self.factory.adr_draft.rationale,
+                    "Rationale & trade-off…",
+                    false,
+                );
+            });
+            if action_pill(ui, "+ Record ADR", colors.accent, true, true).clicked()
+                && !self.factory.adr_draft.title.trim().is_empty()
+            {
+                let t = self.factory.adr_draft.title.trim().to_owned();
+                let r = self.factory.adr_draft.rationale.trim().to_owned();
+                self.factory
+                    .store
+                    .context_for_mut(&cwd)
+                    .add_decision(t, r, None, now);
+                self.factory.adr_draft = AdrDraft::default();
+                changed = true;
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // Service Ownership Registry
+        ui.label(
+            RichText::new("Service Ownership Registry")
+                .size(12.5)
+                .strong()
+                .color(colors.text),
+        );
+        ui.add_space(4.0);
+        let services = self
+            .factory
+            .store
+            .context_for(&cwd)
+            .map(|c| c.services.clone())
+            .unwrap_or_default();
+        for svc in &services {
+            ui.label(
+                RichText::new(format!(
+                    "• {} ({}) — Owner: {}{}",
+                    svc.name,
+                    svc.path_prefix,
+                    svc.owner,
+                    if svc.runbook.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · Runbook: {}", svc.runbook)
+                    }
+                ))
+                .size(11.5)
+                .color(colors.text),
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.allocate_ui(Vec2::new(140.0, 28.0), |ui| {
+                factory_input(
+                    ui,
+                    &mut self.factory.service_draft.name,
+                    "Service name",
+                    false,
+                );
+            });
+            ui.allocate_ui(Vec2::new(140.0, 28.0), |ui| {
+                factory_input(
+                    ui,
+                    &mut self.factory.service_draft.owner,
+                    "Owner / team",
+                    false,
+                );
+            });
+            ui.allocate_ui(Vec2::new(150.0, 28.0), |ui| {
+                factory_input(
+                    ui,
+                    &mut self.factory.service_draft.path_prefix,
+                    "Path prefix (e.g. src/api/)",
+                    false,
+                );
+            });
+            if action_pill(ui, "+ Add service", colors.blue, false, true).clicked()
+                && !self.factory.service_draft.name.trim().is_empty()
+            {
+                let entry = ServiceEntry {
+                    name: self.factory.service_draft.name.trim().to_owned(),
+                    owner: self.factory.service_draft.owner.trim().to_owned(),
+                    path_prefix: self.factory.service_draft.path_prefix.trim().to_owned(),
+                    runbook: self.factory.service_draft.runbook.trim().to_owned(),
+                };
+                self.factory
+                    .store
+                    .context_for_mut(&cwd)
+                    .services
+                    .push(entry);
+                self.factory.service_draft = ServiceDraft::default();
+                changed = true;
+            }
+        });
+
+        ui.add_space(14.0);
+
+        // 8 Reusable Capability Recipes
+        ui.label(
+            RichText::new("Reusable Capability Recipes (Compounding Improvements)")
+                .size(12.5)
+                .strong()
+                .color(colors.text),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for cap in Capability::ALL {
+                let sel = self.factory.selected_capability == cap;
+                if action_pill(ui, cap.label(), cap_color(cap, colors), sel, true).clicked() {
+                    self.factory.selected_capability = cap;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let cap = self.factory.selected_capability;
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(cap.label())
+                            .size(13.0)
+                            .strong()
+                            .color(cap_color(cap, colors)),
+                    );
+                    status_pill(ui, cap.default_access(), colors.muted);
+                });
+                ui.label(
+                    RichText::new(cap.description())
+                        .size(11.5)
+                        .color(colors.muted),
+                );
+                ui.add_space(6.0);
+                let recipe = self
+                    .factory
+                    .store
+                    .context_for_mut(&cwd)
+                    .capability_recipes
+                    .entry(cap)
+                    .or_default();
+                let before_inst = recipe.instructions.clone();
+                ui.label(
+                    RichText::new("Custom instructions appended to this capability's prompts:")
+                        .size(11.0)
+                        .color(colors.muted),
+                );
+                factory_input(
+                    ui,
+                    &mut recipe.instructions,
+                    "Add domain rules, check conventions, or architectural checklists…",
+                    true,
+                );
+                if recipe.instructions != before_inst {
+                    changed = true;
+                }
+                ui.add_space(6.0);
+                let mut model_str = recipe.model_override.clone().unwrap_or_default();
+                let before_model = model_str.clone();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Model override (optional):")
+                            .size(11.0)
+                            .color(colors.muted),
+                    );
+                    ui.allocate_ui(Vec2::new(260.0, 28.0), |ui| {
+                        factory_input(
+                            ui,
+                            &mut model_str,
+                            "e.g., anthropic/claude-sonnet-4-5",
+                            false,
+                        );
+                    });
+                });
+                if model_str != before_model {
+                    recipe.model_override =
+                        (!model_str.trim().is_empty()).then(|| model_str.trim().to_owned());
+                    changed = true;
+                }
+            });
+
+        if changed {
+            self.factory.persist();
+        }
+    }
+
+    fn render_factory_governance(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::palette(ui.ctx());
+        let mut changed = false;
+
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(11)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Autonomy Continuum & Resource Guardrails")
+                        .size(13.5)
+                        .strong()
+                        .color(colors.text),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Default autonomy:").size(12.0).color(colors.muted));
+                    for mode in AutonomyMode::ALL {
+                        let active = self.factory.store.policy.default_autonomy == mode;
+                        if action_pill(ui, mode.label(), colors.accent, active, true)
+                            .on_hover_text(mode.summary())
+                            .clicked()
+                        {
+                            self.factory.store.policy.default_autonomy = mode;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Max concurrent lanes:").size(12.0).color(colors.muted));
+                    for n in 1..=6usize {
+                        let active = self.factory.store.policy.max_concurrent_lanes == n;
+                        if action_pill(ui, &n.to_string(), colors.blue, active, true).clicked() {
+                            self.factory.store.policy.max_concurrent_lanes = n;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+
+                let before_prot = self.factory.store.policy.escalate_on_protected_paths;
+                let before_sec = self.factory.store.policy.escalate_on_high_security_finding;
+                let before_crit = self.factory.store.policy.require_human_on_critical_risk;
+                ui.checkbox(
+                    &mut self.factory.store.policy.escalate_on_protected_paths,
+                    "Escalate to Human Gate whenever a diff touches protected paths",
+                );
+                ui.checkbox(
+                    &mut self.factory.store.policy.escalate_on_high_security_finding,
+                    "Escalate to Human Gate on any High or Critical security finding",
+                );
+                ui.checkbox(
+                    &mut self.factory.store.policy.require_human_on_critical_risk,
+                    "Always require human approval before Build and Release on Critical risk intents",
+                );
+                if self.factory.store.policy.escalate_on_protected_paths != before_prot
+                    || self.factory.store.policy.escalate_on_high_security_finding != before_sec
+                    || self.factory.store.policy.require_human_on_critical_risk != before_crit
+                {
+                    changed = true;
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Default run budget: ${:.2} · Daily factory cap: ${:.2} · Blast-radius limit: {} files / {} lines",
+                            self.factory.store.policy.default_run_budget_usd,
+                            self.factory.store.policy.daily_budget_usd,
+                            self.factory.store.policy.max_files_changed,
+                            self.factory.store.policy.max_diff_lines
+                        ))
+                        .size(11.5)
+                        .color(colors.muted),
+                    );
+                });
+            });
+
+        ui.add_space(12.0);
+
+        // Protected Path Globs
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(11)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Protected Path Globs (Force Human Escalation)")
+                        .size(13.0)
+                        .strong()
+                        .color(colors.text),
+                );
+                ui.add_space(6.0);
+                let mut remove_idx = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for (idx, glob) in self
+                        .factory
+                        .store
+                        .policy
+                        .protected_path_globs
+                        .iter()
+                        .enumerate()
+                    {
+                        if action_pill(ui, &format!("{glob}  ×"), colors.amber, false, true)
+                            .clicked()
+                        {
+                            remove_idx = Some(idx);
+                        }
+                    }
+                });
+                if let Some(idx) = remove_idx {
+                    self.factory.store.policy.protected_path_globs.remove(idx);
+                    changed = true;
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui(Vec2::new(260.0, 28.0), |ui| {
+                        factory_input(
+                            ui,
+                            &mut self.factory.new_protected_glob,
+                            "e.g., db/migrations/**",
+                            false,
+                        );
+                    });
+                    if action_pill(ui, "+ Add glob", colors.amber, true, true).clicked()
+                        && !self.factory.new_protected_glob.trim().is_empty()
+                    {
+                        self.factory
+                            .store
+                            .policy
+                            .protected_path_globs
+                            .push(self.factory.new_protected_glob.trim().to_owned());
+                        self.factory.new_protected_glob.clear();
+                        changed = true;
+                    }
+                });
+            });
+
+        ui.add_space(12.0);
+
+        // Per-Capability Permission Matrix
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(11)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Governed Execution Matrix (Per-Capability Scope)")
+                        .size(13.0)
+                        .strong()
+                        .color(colors.text),
+                );
+                ui.add_space(6.0);
+                for cap in Capability::ALL {
+                    let scope = self
+                        .factory
+                        .store
+                        .policy
+                        .capability_permissions
+                        .get(&cap)
+                        .cloned()
+                        .unwrap_or(PermissionScope::ReadOnly);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{:<12}", cap.label()))
+                                .size(12.0)
+                                .strong()
+                                .color(cap_color(cap, colors)),
+                        );
+                        let hue = match scope {
+                            PermissionScope::ReadOnly => colors.blue,
+                            PermissionScope::WorktreeWrite => colors.green,
+                            PermissionScope::ReleaseGated => colors.amber,
+                        };
+                        status_pill(ui, scope.label(), hue);
+                        ui.label(
+                            RichText::new(cap.description())
+                                .size(11.0)
+                                .color(colors.muted),
+                        );
+                    });
+                    ui.add_space(3.0);
+                }
+            });
+
+        if changed {
+            self.factory.persist();
+        }
+    }
+
+    fn render_factory_observability(
+        &mut self,
+        ui: &mut egui::Ui,
+        metrics: &telemetry::FactoryMetrics,
+        now: u64,
+    ) {
+        let colors = theme::palette(ui.ctx());
+
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(11)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Factory Telemetry & Compliance Export")
+                            .size(13.5)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_pill(ui, "Export audit report (.md)", colors.accent, true, true)
+                            .clicked()
+                        {
+                            let report = telemetry::export_audit_markdown(
+                                &self.factory.store.intents,
+                                &self.factory.store.runs,
+                                &self.factory.store.audit,
+                                now,
+                            );
+                            let path = std::env::temp_dir()
+                                .join(format!("pui-factory-audit-{now}.md"));
+                            match std::fs::write(&path, report) {
+                                Ok(()) => {
+                                    self.factory.exported_report_path = Some(path.clone());
+                                    self.factory.notice =
+                                        Some(format!("Exported audit report to {}", path.display()));
+                                }
+                                Err(e) => {
+                                    self.factory.error =
+                                        Some(format!("Failed to write audit report: {e}"));
+                                }
+                            }
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let lead_min = metrics.avg_lead_time_secs / 60;
+                ui.label(
+                    RichText::new(format!(
+                        "Avg lead time: {lead_min}m · First-pass assurance: {:.0}% · Self-healing repair rate: {:.0}% · Total runs: {} · Total spend: ${:.2}",
+                        metrics.first_pass_assurance_pct,
+                        metrics.repair_rate_pct,
+                        self.factory.store.runs.len(),
+                        metrics.total_spend_usd
+                    ))
+                    .size(12.0)
+                    .color(colors.muted),
+                );
+            });
+
+        ui.add_space(12.0);
+
+        // Searchable Immutable Audit Log
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Immutable Audit Trail ({} events)",
+                    self.factory.store.audit.len()
+                ))
+                .size(13.0)
+                .strong()
+                .color(colors.text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.allocate_ui(Vec2::new(240.0, 28.0), |ui| {
+                    factory_input(
+                        ui,
+                        &mut self.factory.audit_filter,
+                        "Filter audit events…",
+                        false,
+                    );
+                });
+            });
+        });
+        ui.add_space(6.0);
+
+        let q = self.factory.audit_filter.trim().to_ascii_lowercase();
+        for ev in self.factory.store.audit.iter().rev().take(120) {
+            if !q.is_empty()
+                && !ev.summary.to_ascii_lowercase().contains(&q)
+                && !ev.kind.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+            let actor_col = match ev.actor {
+                AuditActor::Human => colors.accent,
+                AuditActor::Agent => colors.blue,
+                AuditActor::System => colors.muted,
+            };
+            egui::Frame::new()
+                .fill(colors.surface)
+                .stroke(Stroke::new(1.0_f32, colors.border))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        status_pill(ui, ev.actor.label(), actor_col);
+                        if let Some(cap) = ev.capability {
+                            status_pill(ui, cap.label(), cap_color(cap, colors));
+                        }
+                        ui.label(
+                            RichText::new(&ev.kind)
+                                .size(11.0)
+                                .monospace()
+                                .color(colors.muted),
+                        );
+                        ui.label(RichText::new(&ev.summary).size(11.5).color(colors.text));
+                    });
+                });
+            ui.add_space(4.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn software_factory_renders_all_five_tabs_cleanly_in_light_dark_and_narrow_widths() {
+        for mode in [theme::Theme::Light, theme::Theme::Dark] {
+            for size in [Vec2::new(620.0, 820.0), Vec2::new(1280.0, 860.0)] {
+                let ctx = egui::Context::default();
+                theme::install(&ctx);
+                mode.apply(&ctx);
+                let mut app = Pui::new(
+                    &eframe::CreationContext::_new_kittest(ctx.clone()),
+                    crate::Options {
+                        demo: true,
+                        ..Default::default()
+                    },
+                );
+                app.open_factory();
+                for tab in FactoryTab::ALL {
+                    app.factory.tab = tab;
+                    if tab == FactoryTab::Queue {
+                        app.factory.draft.open = true;
+                    }
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            app.factory_panel(ctx);
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn software_factory_intent_submission_gate_approval_and_revision_flow() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = Pui::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            crate::Options {
+                demo: false,
+                ..Default::default()
+            },
+        );
+        app.factory
+            .draft
+            .reset(AutonomyMode::GateOnRelease, 8.0, &[]);
+        app.factory.draft.title = "Add idempotency keys".into();
+        app.factory.draft.objective = "Reject duplicate webhook deliveries cleanly".into();
+        app.factory.draft.criteria_lines = "Duplicate keys return 200 without re-running".into();
+        app.factory.draft.checks_lines = "cargo test --offline".into();
+
+        let id = app.submit_factory_intent(true).unwrap();
+        assert_eq!(app.factory.store.intents[0].id, id);
+        assert_eq!(app.factory.store.runs.len(), 1);
+        let run_id = app.factory.store.runs[0].id.clone();
+
+        // Simulate reaching Release gate with passing scorecard -> pauses for human.
+        {
+            let run = &mut app.factory.store.runs[0];
+            run.current_stage_idx = run.stages.len() - 1;
+            for st in &mut run.stages[..run.current_stage_idx] {
+                st.status = StageStatus::Passed;
+            }
+            run.evidence.scorecard.quality.status = GateStatus::Pass;
+            run.evidence.scorecard.security.status = GateStatus::Pass;
+            run.evidence.scorecard.architecture.status = GateStatus::Pass;
+            run.evidence.scorecard.policy.status = GateStatus::Pass;
+            run.evidence.scorecard.budget.status = GateStatus::Pass;
+        }
+        app.advance_factory_run(&run_id, false);
+        assert_eq!(app.factory.store.runs[0].status, RunStatus::NeedsHuman);
+        assert!(app.factory.store.runs[0].pending_gate.is_some());
+
+        // Human requests revision -> loops cleanly back to Build with feedback.
+        app.request_factory_revision(&run_id, "Add TTL expiry test".into());
+        assert_eq!(app.factory.store.runs[0].status, RunStatus::Running);
+        assert_eq!(
+            app.factory.store.runs[0].current_capability(),
+            Some(Capability::Build)
+        );
+        assert_eq!(
+            app.factory.store.runs[0].revision_feedback.as_deref(),
+            Some("Add TTL expiry test")
+        );
+
+        // Approve gate -> logs immutable Human audit event.
+        app.approve_factory_gate(&run_id, false, "LGTM".into());
+        assert!(
+            app.factory
+                .store
+                .audit
+                .iter()
+                .any(|ev| ev.actor == AuditActor::Human && ev.kind == "gate_approved")
+        );
+    }
+}

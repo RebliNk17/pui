@@ -159,6 +159,7 @@ impl Pui {
             return;
         }
         self.automation.open = false;
+        self.factory.open = false;
         self.kanban.open = true;
         self.close_model_popovers();
         self.files.close();

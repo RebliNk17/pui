@@ -6,6 +6,7 @@ mod app;
 mod chromium;
 mod cli_link;
 mod context;
+mod factory;
 mod file_watch;
 mod git_env;
 mod hex;

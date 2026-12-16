@@ -1,0 +1,552 @@
+//! Pui Software Factory — full implementation of Gartner's 6-pillar AI Software Factory
+//! operating model (Executable Intent, Shared Engineering Context, Adaptive 8-Capability
+//! Orchestration, Governed Execution, Continuous Evaluation & Assurance, Observability & Control).
+pub mod assurance;
+pub mod context;
+pub mod governance;
+pub mod intent;
+pub mod orchestrator;
+pub mod telemetry;
+
+use assurance::{AssuranceScorecard, CheckEvidence, DiffSummary, EvidencePack, GateStatus};
+use context::ContextPack;
+use governance::GovernancePolicy;
+use intent::{
+    AcceptanceCriterion, AutonomyMode, Blueprint, Capability, Intent, IntentStatus, RiskTier,
+    TriggerSource, builtin_blueprints,
+};
+use orchestrator::{FactoryRun, HumanGate, RunStatus, StageStatus};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use telemetry::{AuditActor, AuditEvent};
+
+const SCHEMA_VERSION: u32 = 1;
+const MAX_AUDIT_EVENTS: usize = 500;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FactoryStore {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default = "builtin_blueprints")]
+    pub blueprints: Vec<Blueprint>,
+    #[serde(default)]
+    pub intents: Vec<Intent>,
+    #[serde(default)]
+    pub runs: Vec<FactoryRun>,
+    #[serde(default)]
+    pub contexts: BTreeMap<String, ContextPack>,
+    #[serde(default)]
+    pub policy: GovernancePolicy,
+    #[serde(default)]
+    pub audit: Vec<AuditEvent>,
+}
+
+fn default_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+impl Default for FactoryStore {
+    fn default() -> Self {
+        Self {
+            version: SCHEMA_VERSION,
+            blueprints: builtin_blueprints(),
+            intents: Vec::new(),
+            runs: Vec::new(),
+            contexts: BTreeMap::new(),
+            policy: GovernancePolicy::default(),
+            audit: Vec::new(),
+        }
+    }
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn default_store_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("pui").join("factory-v1"))
+}
+
+impl FactoryStore {
+    pub fn load_from(dir: &Path) -> Self {
+        let path = dir.join("state.json");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let mut store: Self = serde_json::from_str(&raw).unwrap_or_default();
+        store.ensure_builtins();
+        store
+    }
+
+    pub fn save_to(&self, dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("Cannot create factory store {}: {e}", dir.display()))?;
+        let tmp = dir.join(format!("state.{}.tmp", uuid::Uuid::new_v4()));
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| format!("Cannot encode factory state: {e}"))?;
+        fs::write(&tmp, bytes).map_err(|e| format!("Cannot write factory temp state: {e}"))?;
+        fs::rename(&tmp, dir.join("state.json"))
+            .map_err(|e| format!("Cannot finalize factory state: {e}"))
+    }
+
+    pub fn ensure_builtins(&mut self) {
+        for bp in builtin_blueprints() {
+            if !self.blueprints.iter().any(|existing| existing.id == bp.id) {
+                self.blueprints.push(bp);
+            }
+        }
+    }
+
+    pub fn blueprint(&self, id: &str) -> Option<&Blueprint> {
+        self.blueprints.iter().find(|b| b.id == id)
+    }
+
+    pub fn context_for_mut(&mut self, repo: &Path) -> &mut ContextPack {
+        let key = repo.display().to_string();
+        self.contexts
+            .entry(key)
+            .or_insert_with(|| ContextPack::for_repo(repo))
+    }
+
+    pub fn context_for(&self, repo: &Path) -> Option<&ContextPack> {
+        self.contexts.get(&repo.display().to_string())
+    }
+
+    pub fn record_audit(
+        &mut self,
+        actor: AuditActor,
+        kind: impl Into<String>,
+        summary: impl Into<String>,
+        run_id: Option<String>,
+        intent_id: Option<String>,
+        capability: Option<Capability>,
+    ) {
+        self.audit.push(AuditEvent {
+            id: format!("ev-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            timestamp: now_secs(),
+            run_id,
+            intent_id,
+            capability,
+            actor,
+            kind: kind.into(),
+            summary: summary.into(),
+        });
+        if self.audit.len() > MAX_AUDIT_EVENTS {
+            let drain = self.audit.len() - MAX_AUDIT_EVENTS;
+            self.audit.drain(0..drain);
+        }
+    }
+
+    /// Rich deterministic demo state for Design Preview & UI testing.
+    pub fn demo(repo: PathBuf) -> Self {
+        let now = now_secs();
+        let mut store = Self::default();
+        let ctx = store.context_for_mut(&repo);
+        ctx.architecture = format!(
+            "Repository: `pui` (`{}`)\nCore Rust desktop workspace + bundled Pi RPC harness + CEF browser.\n\
+             Key layers: `src/factory/` (SDLC orchestration), `src/tasks/` (isolated worktrees), `src/app/` (egui UI).",
+            repo.display()
+        );
+        ctx.default_checks = vec![
+            "cargo clippy --offline --all-targets -- -D warnings".into(),
+            "cargo test --offline --bin pui -- factory".into(),
+        ];
+        ctx.add_decision(
+            "Gate on Release by default",
+            "Keep Understand→Secure autonomous in isolated worktrees while pausing before PR merge for human judgment.",
+            None,
+            now.saturating_sub(7200),
+        );
+
+        // Intent 1: Needs human Release approval with full Evidence Pack
+        let mut i1 = Intent::new(
+            "Migrate webhook retries to bounded exponential backoff",
+            "Replace unbounded retry loops in webhook delivery with jittered exponential backoff, dead-letter recording, and metrics.",
+            repo.clone(),
+            "feature-delivery",
+            now.saturating_sub(2400),
+        );
+        i1.status = IntentStatus::NeedsHuman;
+        i1.trigger = TriggerSource::Ticket("ALTM-15402".into());
+        i1.acceptance_criteria = vec![
+            AcceptanceCriterion::new(
+                "AC-1",
+                "Retries cap at 5 attempts with jittered backoff and DLQ handoff",
+                Some("cargo test --offline -- webhook_backoff".into()),
+            ),
+            AcceptanceCriterion::new(
+                "AC-2",
+                "Zero clippy warnings across all targets",
+                Some("cargo clippy --offline --all-targets -- -D warnings".into()),
+            ),
+        ];
+        let bp1 = store.blueprint("feature-delivery").unwrap().clone();
+        let mut r1 = FactoryRun::from_intent(&i1, &bp1, now.saturating_sub(2100));
+        r1.status = RunStatus::NeedsHuman;
+        r1.branch = Some("factory/altm-15402-webhook-backoff".into());
+        r1.current_stage_idx = 6; // Release
+        for s in &mut r1.stages[..6] {
+            s.status = StageStatus::Passed;
+            s.attempt = 1;
+            s.cost_usd = 0.28;
+            s.summary = format!("{} completed cleanly", s.capability.label());
+        }
+        r1.stages[6].status = StageStatus::WaitingHuman;
+        r1.total_cost_usd = 1.68;
+        r1.evidence = EvidencePack {
+            checks: vec![
+                CheckEvidence {
+                    id: "AC-1".into(),
+                    command: "cargo test --offline -- webhook_backoff".into(),
+                    passed: true,
+                    exit_code: 0,
+                    duration_ms: 1420,
+                    output_excerpt: "test result: ok. 8 passed; 0 failed".into(),
+                    ran_at: now.saturating_sub(420),
+                },
+                CheckEvidence {
+                    id: "AC-2".into(),
+                    command: "cargo clippy --offline --all-targets -- -D warnings".into(),
+                    passed: true,
+                    exit_code: 0,
+                    duration_ms: 3180,
+                    output_excerpt: "Finished dev profile — 0 warnings".into(),
+                    ran_at: now.saturating_sub(400),
+                },
+            ],
+            findings: vec![],
+            diff: DiffSummary {
+                files_changed: 4,
+                lines_added: 148,
+                lines_removed: 34,
+                changed_files: vec![
+                    "src/webhooks/retry.rs".into(),
+                    "src/webhooks/dlq.rs".into(),
+                    "src/webhooks/metrics.rs".into(),
+                    "tests/webhook_backoff.rs".into(),
+                ],
+                protected_files_touched: vec![],
+            },
+            evaluator_summary: Some("VERDICT: PASS — All 2 acceptance criteria verified against git diff and test output.".into()),
+            security_summary: Some("SECURITY_VERDICT: PASS — No secrets, injection vectors, or policy violations found.".into()),
+            scorecard: AssuranceScorecard {
+                quality: assurance::DimensionResult { status: GateStatus::Pass, summary: "2/2 frozen checks passed".into() },
+                security: assurance::DimensionResult { status: GateStatus::Pass, summary: "Clean diff & security audit passed".into() },
+                architecture: assurance::DimensionResult { status: GateStatus::Pass, summary: "Aligned with shared architecture context".into() },
+                policy: assurance::DimensionResult { status: GateStatus::Pass, summary: "Within blast-radius & protected-path policy".into() },
+                budget: assurance::DimensionResult { status: GateStatus::Pass, summary: "$1.68 / $8.00".into() },
+                override_note: None,
+            },
+        };
+        r1.pending_gate = Some(HumanGate {
+            capability: Capability::Release,
+            reason: "Gate on Release: Evidence Pack & Assurance Scorecard ready for final release sign-off.".into(),
+            requested_at: now.saturating_sub(360),
+            resolved_at: None,
+            approved: None,
+            note: None,
+        });
+        i1.active_run_id = Some(r1.id.clone());
+
+        // Intent 2: Actively running in Build
+        let mut i2 = Intent::new(
+            "Patch CVE-2026-4119 TLS hostname verification in proxy",
+            "Enforce strict SNI + SAN hostname matching on upstream TLS handshakes and add regression tests.",
+            repo.clone(),
+            "security-remediation",
+            now.saturating_sub(900),
+        );
+        i2.risk_tier = RiskTier::High;
+        i2.status = IntentStatus::Running;
+        i2.trigger = TriggerSource::Vulnerability("CVE-2026-4119".into());
+        let bp2 = store.blueprint("security-remediation").unwrap().clone();
+        let mut r2 = FactoryRun::from_intent(&i2, &bp2, now.saturating_sub(620));
+        r2.status = RunStatus::Running;
+        r2.branch = Some("factory/cve-2026-4119-tls-san".into());
+        r2.current_stage_idx = 2; // Build
+        r2.stages[0].status = StageStatus::Passed;
+        r2.stages[1].status = StageStatus::Passed;
+        r2.stages[2].status = StageStatus::Running;
+        r2.stages[2].attempt = 1;
+        r2.total_cost_usd = 0.74;
+        i2.active_run_id = Some(r2.id.clone());
+
+        // Intent 3: Queued
+        let mut i3 = Intent::new(
+            "Upgrade OpenTelemetry SDK crates to 0.28 and remove deprecated spans",
+            "Bump opentelemetry crates, update span attribute APIs, and confirm trace export tests pass.",
+            repo.clone(),
+            "maintenance-deps",
+            now.saturating_sub(300),
+        );
+        i3.risk_tier = RiskTier::Low;
+        i3.autonomy = AutonomyMode::RiskTiered;
+        i3.status = IntentStatus::Queued;
+        i3.trigger = TriggerSource::Maintenance;
+
+        // Intent 4: Shipped
+        let mut i4 = Intent::new(
+            "Fix race condition in concurrent worktree cleanup",
+            "Serialize branch deletion lock checks so parallel worktree cleanups never contend on git ref locks.",
+            repo,
+            "bug-incident",
+            now.saturating_sub(5400),
+        );
+        i4.status = IntentStatus::Shipped;
+        let bp4 = store.blueprint("bug-incident").unwrap().clone();
+        let mut r4 = FactoryRun::from_intent(&i4, &bp4, now.saturating_sub(5300));
+        r4.status = RunStatus::Shipped;
+        r4.finished_at = Some(now.saturating_sub(4200));
+        r4.pr_url = Some("https://github.com/acme/pui/pull/412".into());
+        r4.total_cost_usd = 1.12;
+        for s in &mut r4.stages {
+            s.status = StageStatus::Passed;
+            s.attempt = 1;
+        }
+        r4.current_stage_idx = r4.stages.len();
+        i4.active_run_id = Some(r4.id.clone());
+
+        store.intents = vec![i1, i2, i3, i4];
+        store.runs = vec![r1, r2, r4];
+        store.record_audit(
+            AuditActor::System,
+            "gate_requested",
+            "Run paused at Release gate with 5/5 assurance dimensions passing",
+            Some(store.runs[0].id.clone()),
+            Some(store.intents[0].id.clone()),
+            Some(Capability::Release),
+        );
+        store.record_audit(
+            AuditActor::Agent,
+            "stage_started",
+            "Build capability running in isolated worktree for CVE-2026-4119",
+            Some(store.runs[1].id.clone()),
+            Some(store.intents[1].id.clone()),
+            Some(Capability::Build),
+        );
+        store.record_audit(
+            AuditActor::Human,
+            "release_approved",
+            "Approved Release for PR #412 (worktree cleanup race fix)",
+            Some(store.runs[2].id.clone()),
+            Some(store.intents[3].id.clone()),
+            Some(Capability::Release),
+        );
+        store
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn governance_enforces_autonomy_continuum_protected_paths_and_budget() {
+        let policy = GovernancePolicy::default();
+        let mut intent = Intent::new(
+            "Update API handler",
+            "Add pagination support",
+            PathBuf::from("/tmp/repo"),
+            "feature-delivery",
+            1000,
+        );
+        let mut passing_score = AssuranceScorecard::default();
+        passing_score.quality.status = GateStatus::Pass;
+        passing_score.security.status = GateStatus::Pass;
+        passing_score.architecture.status = GateStatus::Pass;
+        passing_score.policy.status = GateStatus::Pass;
+        passing_score.budget.status = GateStatus::Pass;
+
+        let clean_diff = DiffSummary {
+            files_changed: 3,
+            lines_added: 80,
+            lines_removed: 12,
+            changed_files: vec!["src/api.rs".into()],
+            protected_files_touched: vec![],
+        };
+
+        // GateOnRelease: auto-proceeds through Build, pauses at Release.
+        assert_eq!(
+            policy.evaluate_gate(
+                &intent,
+                Capability::Build,
+                &passing_score,
+                &clean_diff,
+                1.0,
+                2.0
+            ),
+            governance::GateDecision::AutoProceed
+        );
+        assert!(matches!(
+            policy.evaluate_gate(
+                &intent,
+                Capability::Release,
+                &passing_score,
+                &clean_diff,
+                1.0,
+                2.0
+            ),
+            governance::GateDecision::RequireHuman { .. }
+        ));
+
+        // Autonomous + Low risk auto-proceeds through Release ONLY when clean.
+        intent.autonomy = AutonomyMode::Autonomous;
+        intent.risk_tier = RiskTier::Low;
+        assert_eq!(
+            policy.evaluate_gate(
+                &intent,
+                Capability::Release,
+                &passing_score,
+                &clean_diff,
+                1.0,
+                2.0
+            ),
+            governance::GateDecision::AutoProceed
+        );
+
+        // Protected path escalates even in Autonomous mode.
+        let prod_diff = DiffSummary {
+            files_changed: 1,
+            lines_added: 10,
+            lines_removed: 2,
+            changed_files: vec![".github/workflows/deploy.yml".into()],
+            protected_files_touched: vec![".github/workflows/deploy.yml".into()],
+        };
+        assert!(matches!(
+            policy.evaluate_gate(&intent, Capability::Release, &passing_score, &prod_diff, 1.0, 2.0),
+            governance::GateDecision::RequireHuman { reason } if reason.contains("protected path")
+        ));
+
+        // Budget cap escalates immediately before launching another stage.
+        assert!(matches!(
+            policy.evaluate_gate(&intent, Capability::Build, &passing_score, &clean_diff, 8.0, 8.0),
+            governance::GateDecision::RequireHuman { reason } if reason.contains("budget cap")
+        ));
+    }
+
+    #[test]
+    fn deterministic_security_scanner_catches_leaked_keys_and_protected_paths() {
+        let policy = GovernancePolicy::default();
+        let diff = DiffSummary {
+            files_changed: 2,
+            lines_added: 5,
+            lines_removed: 0,
+            changed_files: vec!["src/config.rs".into(), "k8s/prod/deploy.yaml".into()],
+            protected_files_touched: vec![],
+        };
+        let patch = "+++ b/src/config.rs\n+const TOKEN: &str = \"ghp_1234567890abcdef\";\n";
+        let findings = assurance::scan_diff_for_security(patch, &diff, &policy);
+        assert!(findings.iter().any(
+            |f| f.severity == assurance::Severity::Critical && f.category == "Secret exposure"
+        ));
+        assert!(
+            findings.iter().any(|f| f.category == "Protected path"
+                && f.path.as_deref() == Some("k8s/prod/deploy.yaml"))
+        );
+    }
+
+    #[test]
+    fn orchestrator_loops_back_to_build_on_evaluate_failure_until_repair_budget_exhausted() {
+        let policy = GovernancePolicy::default();
+        let mut intent = Intent::new(
+            "Fix parser",
+            "Handle empty input",
+            PathBuf::from("/tmp/repo"),
+            "feature-delivery",
+            1000,
+        );
+        intent.max_repairs = 1;
+        let bp = builtin_blueprints()
+            .into_iter()
+            .find(|b| b.id == "feature-delivery")
+            .unwrap();
+        let mut run = FactoryRun::from_intent(&intent, &bp, 1000);
+        // Simulate Evaluate (idx 4) failing after Build (idx 3).
+        run.current_stage_idx = 4;
+        run.stages[4].status = StageStatus::Failed;
+        run.stages[4].error = Some("unit test failed".into());
+
+        assert!(matches!(
+            orchestrator::decide_next_action(&run, &intent, &policy, 0.0, false),
+            orchestrator::NextAction::RepairInBuild { build_idx: 3, .. }
+        ));
+
+        // Once repair budget is exhausted, escalate cleanly to human.
+        run.repairs_used = 1;
+        assert!(matches!(
+            orchestrator::decide_next_action(&run, &intent, &policy, 0.0, false),
+            orchestrator::NextAction::PauseForHuman { stage_idx: 4, .. }
+        ));
+    }
+
+    #[test]
+    fn holdout_criteria_are_hidden_from_build_prompt_but_visible_to_evaluate() {
+        let mut intent = Intent::new(
+            "Rate limiter",
+            "Add token bucket limiter",
+            PathBuf::from("/tmp/repo"),
+            "feature-delivery",
+            1000,
+        );
+        let mut holdout = AcceptanceCriterion::new("H-1", "Secret burst scenario", None);
+        holdout.holdout = true;
+        intent
+            .acceptance_criteria
+            .push(AcceptanceCriterion::new("AC-1", "Basic limit", None));
+        intent.acceptance_criteria.push(holdout);
+
+        let bp = builtin_blueprints()
+            .into_iter()
+            .find(|b| b.id == "feature-delivery")
+            .unwrap();
+        let run = FactoryRun::from_intent(&intent, &bp, 1000);
+
+        let build_prompt =
+            orchestrator::build_capability_prompt(&intent, &run, Capability::Build, "");
+        assert!(build_prompt.contains("Basic limit"));
+        assert!(!build_prompt.contains("Secret burst scenario"));
+
+        let eval_prompt =
+            orchestrator::build_capability_prompt(&intent, &run, Capability::Evaluate, "");
+        assert!(eval_prompt.contains("Secret burst scenario"));
+        assert!(eval_prompt.contains("[HOLDOUT]"));
+    }
+
+    #[test]
+    fn context_pack_persists_to_repo_and_store_roundtrips_atomically() {
+        let tmp = std::env::temp_dir().join(format!("pui-factory-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        let (arch, checks) = context::scan_repository(&tmp);
+        assert!(arch.contains("Rust (Cargo)"));
+        assert!(checks.iter().any(|c| c.contains("cargo test")));
+
+        let mut store = FactoryStore::default();
+        let pack = store.context_for_mut(&tmp);
+        pack.architecture = arch;
+        pack.default_checks = checks;
+        pack.add_decision("Use SQLite", "Zero external deps", None, 1234);
+        pack.save_to_repo(&tmp, 1234).unwrap();
+
+        let mut reloaded_pack = ContextPack::for_repo(&tmp);
+        assert!(reloaded_pack.load_from_repo(&tmp).unwrap());
+        assert_eq!(reloaded_pack.decisions.len(), 1);
+        assert_eq!(reloaded_pack.decisions[0].id, "ADR-001");
+
+        let store_dir = tmp.join("store");
+        store.save_to(&store_dir).unwrap();
+        let reloaded = FactoryStore::load_from(&store_dir);
+        assert!(reloaded.blueprint("feature-delivery").is_some());
+        assert!(reloaded.context_for(&tmp).is_some());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

@@ -22,6 +22,7 @@ mod diagnostics;
 mod dictation;
 mod diff_viewer;
 mod environments;
+mod factory;
 mod files;
 mod kanban;
 mod menu;
@@ -204,6 +205,7 @@ pub struct Pui {
     restart_pending: Vec<restart::Checkpoint>,
     tasks: tasks::Tasks,
     kanban: kanban::Board,
+    factory: factory::Factory,
     automation: automation::Automation,
     deletion: deletion::View,
     ultracode: bool,
@@ -413,6 +415,7 @@ impl Pui {
             attention_observed: Default::default(),
             attention_dock: attention::DockWindow::new(options.demo && options.demo_attention_dock),
             restart_pending: prefs.restart_checkpoints.clone(),
+            factory: factory::Factory::load(options.demo, &prefs.cwd),
             prefs,
             demo: options.demo,
             agents: Default::default(),
@@ -1194,6 +1197,7 @@ impl Pui {
             return;
         }
         self.kanban.open = false;
+        self.factory.open = false;
         self.automation.open = false;
         self.tasks.open = false;
         let path = session.path.clone();
@@ -1393,6 +1397,7 @@ impl Pui {
         self.poll_worktree_cleanup();
         self.poll_composer_rail();
         self.poll_quick_entry();
+        self.poll_factory();
         self.poll_automation();
         self.poll_views();
         self.poll_browser_auto_verify();
@@ -3150,10 +3155,12 @@ impl eframe::App for Pui {
         let leaving_board = !searching
             && !confirming
             && !self.settings_open
-            && (self.kanban.open || self.automation.open)
+            && !ctx.wants_keyboard_input()
+            && (self.kanban.open || self.factory.open || self.automation.open)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if leaving_board {
             self.kanban.open = false;
+            self.factory.open = false;
             self.automation.open = false;
             self.focus_composer = true;
         }
@@ -3163,6 +3170,7 @@ impl eframe::App for Pui {
             && !searching
             && !self.settings_open
             && !self.automation.open
+            && !self.factory.open
             && !self.kanban.open
             && !confirming
             && !terminal_input
@@ -3204,6 +3212,7 @@ impl eframe::App for Pui {
                 self.attention_panel(ctx);
             }
             let terminal_expanded = !self.kanban.open
+                && !self.factory.open
                 && !self.automation.open
                 && self.terminals.is_open()
                 && self.terminals.show(ctx, &self.prefs.cwd, self.demo);
@@ -3223,6 +3232,9 @@ impl eframe::App for Pui {
                 false
             } else if self.automation.open {
                 self.automation_panel(ctx);
+                true
+            } else if self.factory.open {
+                self.factory_panel(ctx);
                 true
             } else if self.kanban.open {
                 self.agents_board(ctx);

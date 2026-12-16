@@ -15,6 +15,7 @@ enum Page {
         tab: tasks::work_item::Tab,
     },
     Board,
+    Factory,
     Scheduled,
     Settings(String),
     Files,
@@ -98,6 +99,8 @@ impl Pui {
             Page::Settings(self.settings_view.location())
         } else if self.automation.open {
             Page::Scheduled
+        } else if self.factory.open {
+            Page::Factory
         } else if self.kanban.open {
             Page::Board
         } else if self.files.browser_open() {
@@ -283,6 +286,7 @@ impl Pui {
         }
         self.settings_open = false;
         self.kanban.open = false;
+        self.factory.open = false;
         self.automation.open = false;
         self.tasks.open = false;
         self.files.close();
@@ -303,6 +307,7 @@ impl Pui {
                 self.tasks.views.entry(task.clone()).or_default().tab = *tab;
             }
             Page::Board => self.open_agents_board(),
+            Page::Factory => self.open_factory(),
             Page::Scheduled => self.open_automation(),
             Page::Settings(page) => {
                 self.settings_view.select(page);
@@ -541,6 +546,7 @@ impl Pui {
                         Page::Chat if location.terminal.is_some() => "Terminal".to_owned(),
                         Page::Chat => location.chat.title.clone(),
                         Page::Board => "Agents board".into(),
+                        Page::Factory => "Software Factory".into(),
                         Page::Scheduled => "Scheduled tasks".into(),
                         Page::Task { .. } => self
                             .tasks
@@ -582,6 +588,7 @@ impl Pui {
             for (label, page) in [
                 ("Chat", Page::Chat),
                 ("Agents board", Page::Board),
+                ("Software Factory", Page::Factory),
                 ("Scheduled tasks", Page::Scheduled),
                 ("Files", Page::Files),
                 ("Browser", Page::Browser),

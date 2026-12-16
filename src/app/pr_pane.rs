@@ -1026,6 +1026,7 @@ enum PaneAction {
 impl Pui {
     pub(in crate::app) fn open_pr_pane(&mut self) {
         self.kanban.open = false;
+        self.factory.open = false;
         self.automation.open = false;
         self.files.close();
         self.inspector_panel = false;

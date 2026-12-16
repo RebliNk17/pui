@@ -596,6 +596,7 @@ impl Pui {
         if self.settings_open
             || self.search_open
             || self.kanban.open
+            || self.factory.open
             || self.automation.open
             || self.tasks.open
             || self.model_picker_open
