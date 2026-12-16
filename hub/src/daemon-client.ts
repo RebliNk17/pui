@@ -68,10 +68,16 @@ export interface DaemonRepoItem {
 }
 
 export interface DaemonAdminStatus {
-  auth?: { providers?: string[]; has_auth?: boolean };
-  git?: { has_ssh_key?: boolean; gh_authenticated?: boolean; user_name?: string; user_email?: string };
-  mcps?: { count?: number };
-  skills?: { count?: number };
+  has_pi_auth?: boolean;
+  pi_auth_providers?: string[];
+  has_git_ssh_key?: boolean;
+  git_key_mode?: string | null;
+  github_ssh_ok?: boolean | null;
+  git_user_name?: string | null;
+  git_user_email?: string | null;
+  skills?: string[];
+  mcp_servers?: string[];
+  service_creds?: string[];
   [key: string]: unknown;
 }
 

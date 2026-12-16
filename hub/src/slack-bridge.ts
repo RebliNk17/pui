@@ -325,14 +325,22 @@ export class SlackBridge {
         try {
           const client = new DaemonClient(running);
           const status = await client.getAdminStatus();
-          const providers = status.auth?.providers?.join(', ') || 'none synced';
-          const gitInfo = status.git?.gh_authenticated
-            ? 'GitHub authenticated'
-            : status.git?.has_ssh_key
-              ? 'SSH key configured'
-              : 'not configured';
+          const providers =
+            status.pi_auth_providers && status.pi_auth_providers.length > 0
+              ? status.pi_auth_providers.join(', ')
+              : 'none synced yet';
+          const gitInfo = !status.has_git_ssh_key
+            ? 'not configured'
+            : status.github_ssh_ok === false
+              ? 'SSH key present (not yet added to GitHub)'
+              : 'SSH key ready';
           lines.push(`*Synced providers:* ${providers}`);
           lines.push(`*Git / GitHub:* ${gitInfo}`);
+          if (Array.isArray(status.skills) || Array.isArray(status.mcp_servers)) {
+            lines.push(
+              `*Skills / MCPs:* ${status.skills?.length ?? 0} skills · ${status.mcp_servers?.length ?? 0} MCP servers`,
+            );
+          }
         } catch {
           lines.push('_Sandbox is starting up…_');
         }
@@ -562,6 +570,29 @@ export class SlackBridge {
     try {
       const endpoint = await this.sandboxes.ensureReady(dev);
       const client = new DaemonClient(endpoint);
+
+      // Guard: if the developer hasn't synced any AI provider credentials into their cloud
+      // sandbox yet, keep the pod awake and give them an actionable one-step prompt.
+      try {
+        const adminStatus = await client.getAdminStatus();
+        if (adminStatus.has_pi_auth === false) {
+          await this.slack.removeReaction(channelId, msgTs, 'eyes');
+          await this.slack.addReaction(channelId, msgTs, 'warning');
+          await this.slack
+            .updateMessage({
+              channel: channelId,
+              ts: statusMsg.ts,
+              text: [
+                `*Your cloud sandbox (\`${dev.slug}\`) has no AI providers synced yet.*`,
+                'Open *Pui Desktop → Settings → Cloud Host* and click *Sync from Mac…* to sync your AI provider logins & GitHub key (or run `/pui connect` if you need a fresh pairing link), then send your message again.',
+              ].join('\n'),
+            })
+            .catch(() => {});
+          return;
+        }
+      } catch {
+        // Non-fatal: proceed even if /v1/admin/status is unavailable on a custom backend.
+      }
 
       if (existingThread) {
         // Send follow-up into existing cloud session.
@@ -922,6 +953,8 @@ export class SlackBridge {
         developerId: watch.developer.id,
         sessionPath: watch.sessionPath,
         kind,
+        payloadJson: JSON.stringify(rawDialog),
+        stateJson: JSON.stringify({ step: 0, answers: {} }),
       });
 
       this.dialogStates.set(dialogId, {
@@ -978,9 +1011,8 @@ export class SlackBridge {
       return;
     }
 
-    const state = this.dialogStates.get(parsed.dialogId);
     const dbRec = this.store.getDialogMessage(parsed.dialogId);
-    if (!state || !dbRec || dbRec.resolved) {
+    if (!dbRec || dbRec.resolved) {
       await this.slack
         .postEphemeral({
           channel: channelId,
@@ -992,23 +1024,108 @@ export class SlackBridge {
       return;
     }
 
+    const dev = this.store.getDeveloperById(dbRec.developer_id);
+    if (!dev) return;
+
     // Security check: only the session owner can answer dialogs in their sandbox.
-    if (actorUserId !== state.ownerSlackUserId) {
+    if (actorUserId !== dev.slack_user_id) {
       await this.slack
         .postEphemeral({
           channel: channelId,
           user: actorUserId,
-          thread_ts: state.threadTs,
-          text: `Only <@${state.ownerSlackUserId}> can approve or answer prompts in their cloud sandbox.`,
+          thread_ts: dbRec.thread_ts,
+          text: `Only <@${dev.slack_user_id}> can approve or answer prompts in their cloud sandbox.`,
         })
         .catch(() => {});
       return;
     }
 
-    const dev = this.store.getDeveloperById(state.developerId);
-    if (!dev) return;
     const endpoint = await this.sandboxes.ensureReady(dev);
     const client = new DaemonClient(endpoint);
+
+    // Rehydrate dialog state from SQLite (or live daemon) if `pui-hub` restarted while open.
+    let state = this.dialogStates.get(parsed.dialogId);
+    if (!state) {
+      let rawDialog: Record<string, unknown> | null = null;
+      if (dbRec.payload_json) {
+        try {
+          rawDialog = JSON.parse(dbRec.payload_json) as Record<string, unknown>;
+        } catch {
+          rawDialog = null;
+        }
+      }
+      if (!rawDialog) {
+        try {
+          const detail = await client.getSessionDetail(dbRec.session_path);
+          rawDialog =
+            detail.dialogs.find((d) => typeof d.id === 'string' && d.id === parsed.dialogId) ?? null;
+        } catch {
+          rawDialog = null;
+        }
+      }
+      if (!rawDialog) {
+        this.store.markDialogResolved(parsed.dialogId);
+        await this.slack
+          .postEphemeral({
+            channel: channelId,
+            user: actorUserId,
+            thread_ts: dbRec.thread_ts,
+            text: 'This prompt has already expired or been resolved.',
+          })
+          .catch(() => {});
+        return;
+      }
+
+      let persistedStep = 0;
+      let persistedAnswers: Record<string, { selections: string[]; skipped?: boolean }> = {};
+      if (dbRec.state_json) {
+        try {
+          const st = JSON.parse(dbRec.state_json) as {
+            step?: number;
+            answers?: Record<string, { selections: string[]; skipped?: boolean }>;
+          };
+          if (typeof st.step === 'number' && st.step >= 0) persistedStep = st.step;
+          if (st.answers && typeof st.answers === 'object') persistedAnswers = st.answers;
+        } catch {
+          // ignore malformed state
+        }
+      }
+
+      const approval = parseApprovalDialog(rawDialog);
+      const questions = approval ? null : parseQuestionsDialog(rawDialog);
+      state = {
+        dialogId: parsed.dialogId,
+        developerId: dev.id,
+        ownerSlackUserId: dev.slack_user_id,
+        sessionPath: dbRec.session_path,
+        channel: dbRec.channel_id,
+        threadTs: dbRec.thread_ts,
+        messageTs: dbRec.message_ts,
+        approval: approval ?? undefined,
+        questions: questions ?? undefined,
+        questionStep: persistedStep,
+        questionAnswers: persistedAnswers,
+        rawDialog,
+      };
+      this.dialogStates.set(parsed.dialogId, state);
+
+      // Re-attach a session watcher after restart so the final reply still streams to Slack.
+      const key = this.watchKey(dev.id, dbRec.session_path);
+      if (!this.watches.has(key)) {
+        const threadRec = this.store.getThread(dbRec.team_id, dbRec.channel_id, dbRec.thread_ts);
+        this.startWatch({
+          client,
+          teamId: dbRec.team_id,
+          channelId: dbRec.channel_id,
+          threadTs: dbRec.thread_ts,
+          userMessageTs: dbRec.thread_ts,
+          statusMsgTs: threadRec?.status_msg_ts ?? null,
+          developer: dev,
+          sessionPath: dbRec.session_path,
+          initialAssistantCount: threadRec?.last_posted_msg_count ?? 0,
+        });
+      }
+    }
 
     if (parsed.kind === 'approval' && state.approval) {
       const response = buildApprovalResponse(state.approval, parsed.decision);
@@ -1064,6 +1181,10 @@ export class SlackBridge {
 
       if (state.questionStep < req.questions.length - 1) {
         state.questionStep += 1;
+        this.store.updateDialogState(
+          state.dialogId,
+          JSON.stringify({ step: state.questionStep, answers: state.questionAnswers }),
+        );
         await this.slack.updateMessage({
           channel: state.channel,
           ts: state.messageTs,

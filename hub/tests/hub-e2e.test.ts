@@ -8,6 +8,7 @@ import { acceptWebSocket, type WsClient } from '../../daemon/src/ws.ts';
 import { loadHubConfig } from '../src/config.ts';
 import type { DeveloperSandboxSpec, SandboxDriver, SandboxEndpoint } from '../src/drivers/types.ts';
 import { PuiHubServer } from '../src/server.ts';
+import { SlackBridge } from '../src/slack-bridge.ts';
 import { SlackSocketModeClient } from '../src/slack-socket.ts';
 import type { SlackApi, SlackFileInfo, SlackThreadMessage, SlackUserInfo } from '../src/slack-api.ts';
 import { ALWAYS_ALLOW_LABEL } from '../src/dialogs.ts';
@@ -65,6 +66,7 @@ interface FakeDaemonState {
   dialogAnswers: { dialog_id: string; response: Record<string, unknown> }[];
   abortedPaths: string[];
   busy: boolean;
+  hasPiAuth: boolean;
   lastAuthHeader: string | null;
   lastQueryToken: string | null;
   emitSessionUpdate: (sessionPath: string, detail: Record<string, unknown>) => void;
@@ -82,6 +84,7 @@ async function startFakeDaemon(slug: string, internalToken: string): Promise<Fak
     dialogAnswers: [],
     abortedPaths: [],
     busy: false,
+    hasPiAuth: true,
     lastAuthHeader: null,
     lastQueryToken: null,
     emitSessionUpdate(sessionPath, detail) {
@@ -121,7 +124,17 @@ async function startFakeDaemon(slug: string, internalToken: string): Promise<Fak
     }
     if (req.method === 'GET' && url.pathname === '/v1/admin/status') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ auth: { has_auth: true, providers: ['anthropic'] }, git: { gh_authenticated: true } }));
+      res.end(
+        JSON.stringify({
+          has_pi_auth: state.hasPiAuth,
+          pi_auth_providers: state.hasPiAuth ? ['anthropic'] : [],
+          has_git_ssh_key: true,
+          github_ssh_ok: true,
+          skills: ['review'],
+          mcp_servers: ['playwright'],
+          service_creds: [],
+        }),
+      );
       return;
     }
     if (req.method === 'GET' && url.pathname === '/v1/sessions') {
@@ -560,6 +573,140 @@ describe('PuiHubServer end-to-end (Remote v1 proxy + Slack bridge + per-dev isol
       const reaped = await hub.sandboxes.reapIdle(Date.now() + 5_000);
       assert.ok(reaped.includes(aliceDev.slug));
       assert.equal(driver.daemons.has(aliceDev.slug), false);
+    } finally {
+      await hub.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('guards unsynced sandboxes cleanly and recovers open Block Kit dialogs after a hub restart', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pui-hub-restart-'));
+    const config = loadHubConfig({ PUI_HUB_DATA_DIR: tmp, PUI_HUB_IDLE_TIMEOUT_SEC: '0' });
+    const driver = new InMemoryFakeSandboxDriver();
+    const slackApi = new MockSlackApi();
+    const hub = new PuiHubServer({
+      config,
+      driver,
+      slackApi,
+      disableSocketMode: true,
+      onLog: () => {},
+    });
+    await hub.listen('127.0.0.1', 0);
+
+    try {
+      await hub.slackBridge!.init();
+      await hub.slackBridge!.handleSlashCommand({
+        team_id: 'T_TEAM',
+        user_id: 'U_ALICE',
+        channel_id: 'D_ALICE',
+        channel_name: 'directmessage',
+        text: 'connect',
+      });
+      const aliceDev = hub.store.getDeveloperBySlack('T_TEAM', 'U_ALICE')!;
+      await hub.sandboxes.ensureReady(aliceDev);
+      const aliceDaemon = driver.daemons.get(aliceDev.slug)!;
+
+      // 1. When has_pi_auth is false, Slack replies with Sync-from-Mac hint and skips creating a session.
+      aliceDaemon.hasPiAuth = false;
+      await hub.slackBridge!.handleEvent({
+        team_id: 'T_TEAM',
+        event_id: 'EvUnsynced',
+        event: {
+          type: 'message',
+          user: 'U_ALICE',
+          channel: 'D_ALICE',
+          channel_type: 'im',
+          ts: '1800.001',
+          text: 'hello cloud',
+        },
+      });
+      assert.equal(aliceDaemon.createdSessions.length, 0);
+      assert.ok(
+        slackApi.updated.some((u) => u.text.includes('no AI providers synced yet')),
+        'Expected friendly unsynced-providers hint',
+      );
+
+      // 2. Once synced, launch a session, emit an approval dialog, and simulate a hub restart!
+      aliceDaemon.hasPiAuth = true;
+      await hub.slackBridge!.handleEvent({
+        team_id: 'T_TEAM',
+        event_id: 'EvSynced',
+        event: {
+          type: 'message',
+          user: 'U_ALICE',
+          channel: 'D_ALICE',
+          channel_type: 'im',
+          ts: '1800.002',
+          text: 'run migration check',
+        },
+      });
+      assert.equal(aliceDaemon.createdSessions.length, 1);
+      const sessionPath = `/sessions/${aliceDev.slug}-0.jsonl`;
+      await waitFor(() => Array.from(aliceDaemon.clients).some((c) => c.subscribedPath === sessionPath));
+
+      aliceDaemon.busy = true;
+      aliceDaemon.emitSessionUpdate(sessionPath, {
+        path: sessionPath,
+        busy: true,
+        error: null,
+        model_name: 'claude-sonnet',
+        cost: 0,
+        messages: [],
+        dialogs: [
+          {
+            id: 'dlg-restart-1',
+            method: 'confirm',
+            title: 'Allow bash?',
+            message: 'Check DB schema\n{"command":"psql -c \\\\dt"}\n\nApprove this call only.',
+          },
+        ],
+        revision: 2,
+      });
+      await waitFor(() => slackApi.posted.some((m) => Array.isArray(m.blocks)));
+      const dialogMsg = slackApi.posted.find((m) => Array.isArray(m.blocks))!;
+      const allowBtn = (dialogMsg.blocks![1].elements as Record<string, unknown>[])[0];
+
+      // Simulate `pui-hub` process restart: close old bridge (empty in-memory maps), create fresh SlackBridge on same SQLite store!
+      hub.slackBridge!.close();
+      const restartedBridge = new SlackBridge({
+        config,
+        store: hub.store,
+        sandboxes: hub.sandboxes,
+        slack: slackApi,
+        botUserId: 'U_BOT',
+        botTeamId: 'T_TEAM',
+      });
+
+      try {
+        await restartedBridge.handleInteractive({
+          type: 'block_actions',
+          user: { id: 'U_ALICE' },
+          channel: { id: 'D_ALICE' },
+          actions: [{ value: allowBtn.value }],
+        });
+        assert.equal(aliceDaemon.dialogAnswers.length, 1);
+        assert.deepEqual(aliceDaemon.dialogAnswers[0], {
+          dialog_id: 'dlg-restart-1',
+          response: { confirmed: true },
+        });
+
+        // Freshly re-attached watcher should receive the final reply after restart!
+        await waitFor(() => Array.from(aliceDaemon.clients).some((c) => c.subscribedPath === sessionPath));
+        aliceDaemon.busy = false;
+        aliceDaemon.emitSessionUpdate(sessionPath, {
+          path: sessionPath,
+          busy: false,
+          error: null,
+          model_name: 'claude-sonnet',
+          cost: 0.01,
+          messages: [{ role: 'assistant', text: 'Schema looks healthy after restart!', tools: [] }],
+          dialogs: [],
+          revision: 3,
+        });
+        await waitFor(() => slackApi.posted.some((m) => m.text.includes('Schema looks healthy after restart!')));
+      } finally {
+        restartedBridge.close();
+      }
     } finally {
       await hub.close();
       fs.rmSync(tmp, { recursive: true, force: true });

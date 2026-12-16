@@ -13,51 +13,61 @@ export function OriginBadge({ origin, compact = false }: Props) {
   const colors = usePalette();
   const platform = origin?.platform ?? 'desktop';
   const isMobile = platform === 'android' || platform === 'ios';
+  const isSlack = platform === 'slack';
+  const isHighlighted = isMobile || isSlack;
 
   const iconName: keyof typeof Ionicons.glyphMap =
     platform === 'android' || platform === 'ios'
       ? 'phone-portrait-outline'
-      : platform === 'web'
-        ? 'globe-outline'
-        : platform === 'cli'
-          ? 'terminal-outline'
-          : 'laptop-outline';
+      : platform === 'slack'
+        ? 'logo-slack'
+        : platform === 'web'
+          ? 'globe-outline'
+          : platform === 'cli'
+            ? 'terminal-outline'
+            : 'laptop-outline';
 
   const platformLabel =
     platform === 'android'
       ? 'Android'
       : platform === 'ios'
         ? 'iOS'
-        : platform === 'web'
-          ? 'Web'
-          : platform === 'cli'
-            ? 'CLI'
-            : 'Desktop';
+        : platform === 'slack'
+          ? 'Slack'
+          : platform === 'web'
+            ? 'Web'
+            : platform === 'cli'
+              ? 'CLI'
+              : 'Desktop';
 
   const text =
     !compact && origin?.device && isMobile
       ? `${platformLabel} · ${origin.device}`
-      : platformLabel;
+      : !compact && origin?.device && isSlack
+        ? origin.device.startsWith('Slack')
+          ? origin.device
+          : `Slack · ${origin.device}`
+        : platformLabel;
 
   return (
     <View
       style={[
         styles.badge,
         {
-          backgroundColor: isMobile ? colors.accentBg : colors.surfaceElevated,
-          borderColor: isMobile ? colors.accent : colors.border,
+          backgroundColor: isHighlighted ? colors.accentBg : colors.surfaceElevated,
+          borderColor: isHighlighted ? colors.accent : colors.border,
         },
       ]}
     >
       <Ionicons
         name={iconName}
         size={11}
-        color={isMobile ? colors.accent : colors.muted}
+        color={isHighlighted ? colors.accent : colors.muted}
         style={styles.icon}
       />
       <Text
         numberOfLines={1}
-        style={[styles.label, { color: isMobile ? colors.accent : colors.muted }]}
+        style={[styles.label, { color: isHighlighted ? colors.accent : colors.muted }]}
       >
         {text}
       </Text>

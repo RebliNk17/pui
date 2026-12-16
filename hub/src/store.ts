@@ -50,6 +50,8 @@ export interface DialogMessageRecord {
   developer_id: string;
   session_path: string;
   kind: string;
+  payload_json: string | null;
+  state_json: string | null;
   resolved: number;
   created_at: number;
 }
@@ -146,6 +148,8 @@ export class HubStore {
         developer_id TEXT NOT NULL REFERENCES developers(id) ON DELETE CASCADE,
         session_path TEXT NOT NULL,
         kind TEXT NOT NULL,
+        payload_json TEXT,
+        state_json TEXT,
         resolved INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
@@ -155,6 +159,18 @@ export class HubStore {
         created_at INTEGER NOT NULL
       );
     `);
+
+    // Safe additive migrations for pre-existing hub SQLite databases.
+    const cols = this.db
+      .prepare('PRAGMA table_info(dialog_messages)')
+      .all() as unknown as { name: string }[];
+    const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has('payload_json')) {
+      this.db.exec('ALTER TABLE dialog_messages ADD COLUMN payload_json TEXT;');
+    }
+    if (!colNames.has('state_json')) {
+      this.db.exec('ALTER TABLE dialog_messages ADD COLUMN state_json TEXT;');
+    }
   }
 
   // ---- Developers ----
@@ -430,12 +446,15 @@ export class HubStore {
     developerId: string;
     sessionPath: string;
     kind: string;
+    payloadJson?: string | null;
+    stateJson?: string | null;
   }): void {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO dialog_messages (
-          dialog_id, team_id, channel_id, thread_ts, message_ts, developer_id, session_path, kind, resolved, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+          dialog_id, team_id, channel_id, thread_ts, message_ts, developer_id, session_path, kind,
+          payload_json, state_json, resolved, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
       )
       .run(
         input.dialogId,
@@ -446,8 +465,16 @@ export class HubStore {
         input.developerId,
         input.sessionPath,
         input.kind,
+        input.payloadJson ?? null,
+        input.stateJson ?? null,
         Date.now(),
       );
+  }
+
+  updateDialogState(dialogId: string, stateJson: string): void {
+    this.db
+      .prepare('UPDATE dialog_messages SET state_json = ? WHERE dialog_id = ?')
+      .run(stateJson, dialogId);
   }
 
   markDialogResolved(dialogId: string): void {
