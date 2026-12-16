@@ -140,7 +140,7 @@ export class LiveAgent {
     cwd: string,
     title: string,
     origin: SessionOrigin,
-    _permissionMode: string,
+    permissionMode: string,
     onChange: (agent: LiveAgent) => void,
     onNotify: (event: NotificationEvent) => void,
     branch: string | null = null,
@@ -150,8 +150,13 @@ export class LiveAgent {
     this.cwd = cwd;
     this.title = title;
     this.origin = origin;
-    // Cloud agents always run in Auto mode inside their isolated worktree.
-    this.permissionMode = 'auto';
+    this.permissionMode =
+      permissionMode &&
+      ['auto', 'manual', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions'].includes(
+        permissionMode,
+      )
+        ? permissionMode
+        : 'auto';
     this.branch = branch;
     this.baseBranch = baseBranch;
     this.onChange = onChange;
@@ -194,7 +199,7 @@ export class LiveAgent {
       ...process.env,
       PI_SKIP_VERSION_CHECK: '1',
       PUI_AGENT_ACCESS: 'worktree',
-      PUI_SETTINGS: JSON.stringify({ permission: 'auto' }),
+      PUI_SETTINGS: JSON.stringify({ permission: this.permissionMode }),
     };
     if (daemonNodeModules) {
       childEnv.NODE_PATH = childEnv.NODE_PATH

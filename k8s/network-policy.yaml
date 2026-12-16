@@ -1,0 +1,50 @@
+# Isolates per-developer pui-daemon sandbox pods:
+# - Ingress ONLY from pui-hub on port 4817 (no developer pod can talk to another developer pod).
+# - Egress allowed to DNS + external HTTPS/SSH (GitHub, AI model providers, MCP servers),
+#   while blocking RFC1918 cluster-internal pod-to-pod traffic to other sandboxes.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pui-developer-sandbox-isolation
+  namespace: pui-cloud
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: developer-sandbox
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pui-hub
+      ports:
+        - protocol: TCP
+          port: 4817
+  egress:
+    # Allow DNS resolution
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow outbound internet/org traffic (GitHub, LLM APIs, registries, MCPs),
+    # excluding direct calls to other sandbox pods on 4817.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32 # block cloud metadata service (IMDS)
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 22

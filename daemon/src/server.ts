@@ -725,8 +725,12 @@ export class PuiDaemonServer {
           body.origin && typeof body.origin === 'object'
             ? (body.origin as SessionOrigin)
             : { platform: 'android', device: 'Pui Mobile', client: 'pui-mobile', created_at: Date.now() };
-        // Cloud agents always run in Auto mode.
-        const perm = 'auto';
+        const requestedPerm =
+          typeof body.permission_mode === 'string' &&
+          PERMISSION_MODES.some((m) => m.key === body.permission_mode)
+            ? body.permission_mode
+            : 'auto';
+        const perm = requestedPerm;
         const sessionPath = createEmptySessionFile(sessionCwd, origin);
         this.meta[sessionPath] = {
           origin,
