@@ -2539,6 +2539,8 @@ dependencies = [
  "raw-window-handle",
  "resvg",
  "rfd",
+ "rustls",
+ "rustls-pki-types",
  "semver",
  "serde",
  "serde_json",
@@ -2548,6 +2550,7 @@ dependencies = [
  "url",
  "uuid",
  "vt100",
+ "webpki-roots",
 ]
 
 [[package]]

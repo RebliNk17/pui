@@ -603,20 +603,25 @@ fn run_cloud(
         crate::remote::cloud::percent_encode_component(&remote_path),
         crate::remote::cloud::percent_encode_component(permission_mode),
     );
-    let mut writer_stream =
-        crate::remote::ws::connect_client(&cfg.host, cfg.port, &query, &cfg.token)
-            .map_err(|e| format!("Could not connect to {} over Tailscale: {e}", cfg.name))?;
-    let mut reader_stream = writer_stream
-        .try_clone()
-        .map_err(|e| format!("Could not clone cloud RPC socket: {e}"))?;
+    let conn = crate::remote::ws::connect_cloud_client(
+        &cfg.host,
+        cfg.port,
+        &query,
+        &cfg.token,
+        cfg.tls,
+    )
+    .map_err(|e| {
+        let scheme = if cfg.tls { "HTTPS/WSS" } else { "Tailscale" };
+        format!("Could not connect to {} over {scheme}: {e}", cfg.name)
+    })?;
 
-    let pong_stream = writer_stream.try_clone().ok();
+    let (writer, incoming, ws_handle) = conn.split();
     let reader_events = events.clone();
     let reader_ctx = ctx.clone();
     let reader = thread::spawn(move || {
-        loop {
-            match crate::remote::ws::read_message(&mut reader_stream) {
-                Ok(crate::remote::ws::WsMessage::Text(text)) => {
+        while let Ok(msg) = incoming.recv() {
+            match msg {
+                crate::remote::ws::WsMessage::Text(text) => {
                     if let Ok(record) = serde_json::from_str::<Value>(&text) {
                         if record["type"] == "response"
                             && record["command"] == "get_entries"
@@ -636,13 +641,8 @@ fn run_cloud(
                         reader_ctx.request_repaint();
                     }
                 }
-                Ok(crate::remote::ws::WsMessage::Ping(payload)) => {
-                    if let Some(mut s) = pong_stream.as_ref().and_then(|s| s.try_clone().ok()) {
-                        let _ = crate::remote::ws::write_client_pong(&mut s, &payload);
-                    }
-                }
-                Ok(crate::remote::ws::WsMessage::Pong(_)) => {}
-                Ok(crate::remote::ws::WsMessage::Close) | Err(_) => break,
+                crate::remote::ws::WsMessage::Ping(_) | crate::remote::ws::WsMessage::Pong(_) => {}
+                crate::remote::ws::WsMessage::Close => break,
             }
         }
         let _ = reader_events.send(Event::Exited);
@@ -653,23 +653,20 @@ fn run_cloud(
         match request {
             Request::Shutdown => break,
             Request::Record(record) => {
-                if let Ok(line) = serde_json::to_string(&record) {
-                    if let Err(err) =
-                        crate::remote::ws::write_client_text(&mut writer_stream, &line)
-                    {
-                        let _ = events.send(Event::Error(format!(
-                            "Lost connection to {}: {err}",
-                            cfg.name
-                        )));
-                        break;
-                    }
+                if let Ok(line) = serde_json::to_string(&record)
+                    && let Err(err) = writer.send_text(line)
+                {
+                    let _ = events.send(Event::Error(format!(
+                        "Lost connection to {}: {err}",
+                        cfg.name
+                    )));
+                    break;
                 }
             }
         }
     }
 
-    let _ = crate::remote::ws::write_client_close(&mut writer_stream);
-    let _ = writer_stream.shutdown(std::net::Shutdown::Both);
+    ws_handle.close_and_join();
     let _ = reader.join();
     Ok(())
 }
