@@ -16,19 +16,29 @@ enum Page {
     Models,
     Providers,
     Resources,
+    Marketplace,
+    Hooks,
+    Memory,
+    Personas,
+    Insights,
     Remote,
 }
 impl Page {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 14] = [
         Self::General,
         Self::Appearance,
         Self::Notifications,
         Self::Shortcuts,
         Self::Remote,
         Self::Permissions,
+        Self::Hooks,
+        Self::Memory,
+        Self::Personas,
+        Self::Insights,
         Self::Providers,
         Self::Models,
         Self::Resources,
+        Self::Marketplace,
     ];
     fn title(self) -> &'static str {
         match self {
@@ -37,9 +47,14 @@ impl Page {
             Self::Notifications => "Notifications",
             Self::Shortcuts => "Keyboard shortcuts",
             Self::Permissions => "Permissions",
+            Self::Hooks => "Hooks",
+            Self::Memory => "Memory",
+            Self::Personas => "Personas",
+            Self::Insights => "Insights",
             Self::Models => "Models",
             Self::Providers => "Providers",
             Self::Resources => "Resources",
+            Self::Marketplace => "Marketplace",
             Self::Remote => "Remote & Mobile",
         }
     }
@@ -50,9 +65,24 @@ impl Page {
             Self::Notifications => "Choose how agents let you know their work is finished.",
             Self::Shortcuts => "Shortcuts available across Pui.",
             Self::Permissions => "Choose what your agent can do without asking.",
+            Self::Hooks => {
+                "Deterministic shell hooks triggered on PreToolUse, PostToolUse, Stop, and prompt lifecycle events."
+            }
+            Self::Memory => {
+                "Learned preferences, repo gotchas, and build/test conventions persisted across sessions."
+            }
+            Self::Personas => {
+                "Reusable subagent personas loaded from .claude/agents/*.md and .pi/agents/*.md."
+            }
+            Self::Insights => {
+                "Spend, prompt cache efficiency, tool failure hotspots, and 1-click friction fixes."
+            }
             Self::Models => "Defaults for new chats and the models Pi provides.",
             Self::Providers => "Connected model providers, managed by Pi.",
             Self::Resources => "Manage skills, MCP servers, extensions and Pi packages.",
+            Self::Marketplace => {
+                "Discover and 1-click install curated MCP servers, skills, hook packs, and agent personas."
+            }
             Self::Remote => "Connect Pui Mobile on Android (and iOS) to this host over Tailscale.",
         }
     }
@@ -71,6 +101,16 @@ impl Page {
             Self::Permissions => {
                 "manual auto accept edits plan dont ask classifier safety tools sandbox seatbelt local strict network rules allow deny fallback approval"
             }
+            Self::Hooks => {
+                "hooks pretooluse posttooluse stop sessionstart userpromptsubmit rustfmt prettier automation guard"
+            }
+            Self::Memory => "memory auto remember preferences gotchas agents.md learned pin export",
+            Self::Personas => {
+                "personas subagents profiles claude agents security auditor reviewer test writer"
+            }
+            Self::Insights => {
+                "insights analytics friction spend tokens cache hit rate tool failures dashboard"
+            }
             Self::Models => "model reasoning effort thinking pricing context provider",
             Self::Providers => {
                 "provider authentication login credentials catalog claude code subscription anthropic openai compatible endpoint local ollama lm studio vllm discover models"
@@ -78,8 +118,11 @@ impl Page {
             Self::Resources => {
                 "skills mcp servers extensions packages install remove prompts templates themes plugins"
             }
+            Self::Marketplace => {
+                "marketplace catalog install mcp atlassian linear sentry playwright skills hooks personas"
+            }
             Self::Remote => {
-                "remote mobile android ios phone tailscale qr pairing token websocket server cloud"
+                "remote mobile android ios phone tailscale qr pairing token websocket server cloud teleport"
             }
         }
     }
@@ -90,9 +133,14 @@ impl Page {
             Self::Notifications => Icon::Bell,
             Self::Shortcuts => Icon::Command,
             Self::Permissions => Icon::Shield,
+            Self::Hooks => Icon::Terminal,
+            Self::Memory => Icon::Details,
+            Self::Personas => Icon::Agents,
+            Self::Insights => Icon::Inspect,
             Self::Models => Icon::Code,
             Self::Providers => Icon::Branch,
             Self::Resources => Icon::Code,
+            Self::Marketplace => Icon::Globe,
             Self::Remote => Icon::Phone,
         }
     }
@@ -880,6 +928,10 @@ impl Pui {
                                     Page::Notifications => self.settings_notifications(ui, ctx),
                                     Page::Shortcuts => self.settings_shortcuts(ui),
                                     Page::Permissions => self.settings_permissions(ui),
+                                    Page::Hooks => self.settings_hooks(ui),
+                                    Page::Memory => self.settings_memory(ui),
+                                    Page::Personas => self.settings_personas(ui),
+                                    Page::Insights => self.settings_insights(ui),
                                     Page::Models => self.settings_models(ui),
                                     Page::Providers => self.settings_providers(ui),
                                     Page::Resources => self.settings_view.resources.show(
@@ -887,6 +939,7 @@ impl Pui {
                                         &self.prefs.cwd,
                                         self.demo,
                                     ),
+                                    Page::Marketplace => self.settings_marketplace(ui),
                                     Page::Remote => self.settings_remote(ui),
                                 }
                                 ui.add_space(45.0);

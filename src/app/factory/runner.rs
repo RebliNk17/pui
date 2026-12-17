@@ -1210,7 +1210,7 @@ impl Pui {
             return;
         };
 
-        let (context_bundle, model_override) =
+        let (mut context_bundle, model_override) =
             if let Some(pack) = self.factory.store.context_for(&intent.repo) {
                 (
                     pack.compile_prompt_bundle(cap, 4500),
@@ -1222,6 +1222,13 @@ impl Pui {
             } else {
                 (String::new(), None)
             };
+        let memories = self.power_tools.memory.compile_for_cwd(&intent.repo, 1800);
+        if !memories.trim().is_empty() {
+            if !context_bundle.is_empty() {
+                context_bundle.push_str("\n\n");
+            }
+            context_bundle.push_str(&memories);
+        }
         let prompt = orchestrator::build_capability_prompt(&intent, &run, cap, &context_bundle);
         let work_cwd = run.worktree.clone().unwrap_or_else(|| intent.repo.clone());
         let access = if cap == Capability::Build {

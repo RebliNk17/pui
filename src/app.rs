@@ -40,6 +40,7 @@ mod permission_worker;
 #[cfg(test)]
 mod persistence_tests;
 mod pi_folder;
+mod power_tools;
 mod pr_pane;
 mod prewarm;
 mod prompt_ui;
@@ -206,6 +207,7 @@ pub struct Pui {
     tasks: tasks::Tasks,
     kanban: kanban::Board,
     factory: factory::Factory,
+    power_tools: power_tools::PowerTools,
     automation: automation::Automation,
     deletion: deletion::View,
     ultracode: bool,
@@ -416,6 +418,7 @@ impl Pui {
             attention_dock: attention::DockWindow::new(options.demo && options.demo_attention_dock),
             restart_pending: prefs.restart_checkpoints.clone(),
             factory: factory::Factory::load(options.demo, &prefs.cwd),
+            power_tools: power_tools::PowerTools::load(options.demo, &prefs.cwd),
             prefs,
             demo: options.demo,
             agents: Default::default(),
@@ -1398,6 +1401,7 @@ impl Pui {
         self.poll_composer_rail();
         self.poll_quick_entry();
         self.poll_factory();
+        self.poll_power_tools();
         self.poll_automation();
         self.poll_views();
         self.poll_browser_auto_verify();
@@ -1575,6 +1579,17 @@ impl Pui {
                     }
                     let user_message = matches!(kind.as_str(), "message_start" | "message_end")
                         && record["message"]["role"] == "user";
+                    let post_tool_hook = (kind == "tool_execution_end").then(|| {
+                        let tool_name = protocol::string(&record, "toolName");
+                        let file_path = record["args"]["path"]
+                            .as_str()
+                            .or_else(|| record["result"]["details"]["path"].as_str())
+                            .map(str::to_owned);
+                        (
+                            (!tool_name.is_empty()).then(|| tool_name.to_owned()),
+                            file_path,
+                        )
+                    });
                     let was_compacting = self.state.compacting;
                     self.state.apply(record);
                     if kind == "response"
@@ -1647,6 +1662,14 @@ impl Pui {
                     if kind == "response" && success && command == "prompt" {
                         self.send(protocol::command("get_commands"));
                     }
+                    if let Some((tool_name, file_path)) = post_tool_hook {
+                        self.fire_lifecycle_hooks(
+                            crate::hooks::HookEvent::PostToolUse,
+                            tool_name,
+                            file_path,
+                            None,
+                        );
+                    }
                     if kind == "agent_settled" {
                         if !self.demo {
                             self.usage.refresh(&self.ctx, false);
@@ -1657,6 +1680,14 @@ impl Pui {
                             self.mark_status_line_dirty();
                             self.refresh_workspace();
                             self.refresh_sessions();
+                            if settled_clean {
+                                self.fire_lifecycle_hooks(
+                                    crate::hooks::HookEvent::Stop,
+                                    None,
+                                    None,
+                                    self.state.chat_title(),
+                                );
+                            }
                             if settled_clean && !self.demo && !self.is_mirror() {
                                 self.files.on_agent_turn_settled(&self.state.messages);
                             }
@@ -2053,10 +2084,18 @@ impl Pui {
             images: self.draft_images.images(),
             mode,
         };
+        let submitted_raw = self.draft.clone();
         self.prepare_initial_title(&message);
         if !self.deliver_message(message, "prompt") {
             return;
         }
+        self.maybe_auto_capture_memory(&submitted_raw);
+        self.fire_lifecycle_hooks(
+            crate::hooks::HookEvent::UserPromptSubmit,
+            None,
+            None,
+            Some(submitted_raw.chars().take(160).collect()),
+        );
         self.state.restart_notice.clear();
         self.turn_ux.on_user_submit();
         self.files.on_user_turn_submitted(&self.state.messages);
@@ -3321,6 +3360,7 @@ impl eframe::App for Pui {
         self.task_operation_confirmation(ctx);
         self.spotlight(ctx);
         self.show_quick_entry(ctx);
+        self.teleport_dialog(ctx);
         self.task_watch_source();
         self.menu_windows(ctx);
         self.cancel_git_open_for_file_navigation();

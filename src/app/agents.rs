@@ -1704,14 +1704,27 @@ impl Pui {
                     return Err("A ready, writable Pui chat is required to create workers".into());
                 }
                 let name = protocol::string(request, "name").trim();
-                let task = protocol::string(request, "task").trim();
+                let raw_task = protocol::string(request, "task").trim();
                 let raw_access = protocol::string(request, "access");
-                let access = if background && raw_access.is_empty() {
+                let profile_name = request
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let raw_model = match request.get("model") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(m)) if !m.trim().is_empty() => Some(m.trim().to_owned()),
+                    _ => None,
+                };
+                let (composed_task, profile_access, profile_model) =
+                    self.apply_agent_profile(profile_name, raw_task, raw_access, raw_model);
+                let task = composed_task.as_str();
+                let access = if background && profile_access.is_empty() {
                     "workspace"
-                } else if is_handoff && raw_access.is_empty() {
+                } else if is_handoff && profile_access.is_empty() {
                     "worktree"
                 } else {
-                    raw_access
+                    profile_access.as_str()
                 };
                 let valid_access = if background {
                     matches!(access, "workspace" | "read-only" | "worktree")
@@ -1740,11 +1753,11 @@ impl Pui {
                     }
                 };
                 let model = match request.get("model") {
-                    None | Some(Value::Null) => None,
+                    None | Some(Value::Null) => profile_model,
                     Some(Value::String(m)) => {
                         let m = m.trim();
                         if m.is_empty() {
-                            None
+                            profile_model
                         } else if m.len() > 160
                             || m.chars().any(|c| c.is_control() || c.is_whitespace())
                         {

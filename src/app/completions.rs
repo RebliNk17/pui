@@ -18,6 +18,30 @@ const LOCAL: &[(&str, &str)] = &[
     ),
     ("model", "Choose model and thinking effort"),
     ("settings", "Open Pui settings"),
+    (
+        "hooks",
+        "Open lifecycle hooks manager (PreToolUse, PostToolUse, Stop)",
+    ),
+    (
+        "memory",
+        "Open learned memories manager, or /memory <note> to save now",
+    ),
+    (
+        "insights",
+        "Open session analytics, spend, cache & friction dashboard",
+    ),
+    (
+        "personas",
+        "Manage and spawn custom agent personas (.claude/agents/*.md)",
+    ),
+    (
+        "marketplace",
+        "Browse and 1-click install MCP servers, skills, hooks & personas",
+    ),
+    (
+        "teleport",
+        "Teleport this session + branch/diff to Cloud or a portable bundle",
+    ),
     ("compact", "Compact context; optional instructions"),
     (
         "ultrareview",
@@ -526,7 +550,7 @@ impl Pui {
             self.submit_ultrareview(&args);
             return true;
         }
-        if name != "compact" && !args.is_empty() {
+        if !matches!(name, "compact" | "memory") && !args.is_empty() {
             self.state.error = Some(format!(
                 "/{name} does not take arguments. Your draft was kept."
             ));
@@ -554,6 +578,48 @@ impl Pui {
                 self.model_query.clear();
             }
             "settings" => self.settings_open = true,
+            "hooks" => {
+                self.settings_view.select("Hooks");
+                self.settings_open = true;
+            }
+            "memory" => {
+                if args.trim().is_empty() {
+                    self.settings_view.select("Memory");
+                    self.settings_open = true;
+                } else {
+                    let cwd = self.prefs.cwd.clone();
+                    let sf = self.state.session_file.clone();
+                    let added = self.power_tools.memory.add_memory(
+                        args.trim(),
+                        crate::memory::MemoryKind::Preference,
+                        crate::memory::MemoryScope::Repo(cwd),
+                        false,
+                        sf,
+                    );
+                    if added.is_some() {
+                        self.power_tools.persist_memory();
+                        self.state.notice =
+                            Some(format!("Saved to Pui Memory: \"{}\"", args.trim()));
+                    } else {
+                        self.state.notice = Some("That memory is already saved.".into());
+                    }
+                }
+            }
+            "insights" => {
+                self.settings_view.select("Insights");
+                self.settings_open = true;
+                self.refresh_insights();
+            }
+            "personas" => {
+                self.power_tools.refresh_profiles(&self.prefs.cwd);
+                self.settings_view.select("Personas");
+                self.settings_open = true;
+            }
+            "marketplace" => {
+                self.settings_view.select("Marketplace");
+                self.settings_open = true;
+            }
+            "teleport" => self.open_teleport_modal(),
             "compact" => self.send(json!({"type":"compact","customInstructions":args})),
             "stop" => self.stop(),
             "files" => {
