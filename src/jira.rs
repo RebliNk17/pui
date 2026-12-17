@@ -58,6 +58,8 @@ impl Status {
 pub struct AtlassianConfig {
     pub server_name: String,
     pub base_url: Option<String>,
+    pub mcp_url: Option<String>,
+    pub oauth_token: Option<String>,
     pub username: Option<String>,
     pub api_token: Option<String>,
     pub ca_bundle: Option<String>,
@@ -374,17 +376,33 @@ pub fn extract_from_branch(branch: &str) -> Option<String> {
     None
 }
 
-/// Discovers Atlassian MCP server configuration from `.pi/mcp.json`, `.mcp.json`, or `~/.pi/agent/mcp.json`.
+/// Discovers Atlassian MCP server configuration from Pui's managed `pi-agent/mcp.json`,
+/// `.pi/mcp.json`, `.mcp.json`, or `~/.pi/agent/mcp.json`, along with OAuth tokens from `mcp-auth.json`.
 pub fn detect_atlassian_config(cwd: Option<&Path>) -> Option<AtlassianConfig> {
     let mut paths = Vec::new();
     if let Some(cwd) = cwd {
         paths.push(cwd.join(".pi").join("mcp.json"));
         paths.push(cwd.join(".mcp.json"));
     }
+    if let Some(data_dir) = dirs::data_dir() {
+        paths.push(data_dir.join("pui").join("pi-agent").join("mcp.json"));
+    }
     if let Some(home) = dirs::home_dir() {
+        paths.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("pui")
+                .join("pi-agent")
+                .join("mcp.json"),
+        );
         paths.push(home.join(".pi").join("agent").join("mcp.json"));
         paths.push(home.join(".claude.json"));
     }
+
+    let oauth_lookup = load_atlassian_oauth_token();
+    let mut fallback_base_url: Option<String> = None;
+    let mut fallback_cfg: Option<AtlassianConfig> = None;
+
     for path in paths {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
@@ -395,7 +413,25 @@ pub fn detect_atlassian_config(cwd: Option<&Path>) -> Option<AtlassianConfig> {
         let Some(servers) = val.get("mcpServers").and_then(Value::as_object) else {
             continue;
         };
+        // First pass: capture any configured JIRA_URL / CONFLUENCE_URL even on disabled entries
+        // so OAuth HTTP `atlassian` entries know the default cloudId/site domain.
+        for (_name, cfg) in servers {
+            if let Some(env) = cfg.get("env").and_then(Value::as_object) {
+                if let Some(jira_url) = env.get("JIRA_URL").and_then(Value::as_str) {
+                    let trimmed = jira_url.trim().trim_end_matches('/');
+                    if !trimmed.is_empty() {
+                        fallback_base_url.get_or_insert_with(|| trimmed.to_owned());
+                    }
+                } else if let Some(conf) = env.get("CONFLUENCE_URL").and_then(Value::as_str) {
+                    let trimmed = conf.trim().trim_end_matches('/').trim_end_matches("/wiki");
+                    if !trimmed.is_empty() {
+                        fallback_base_url.get_or_insert_with(|| trimmed.to_owned());
+                    }
+                }
+            }
+        }
         for (name, cfg) in servers {
+            let enabled = cfg.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             let lower = name.to_ascii_lowercase();
             let env = cfg.get("env").and_then(Value::as_object);
             let has_jira_env =
@@ -422,6 +458,11 @@ pub fn detect_atlassian_config(cwd: Option<&Path>) -> Option<AtlassianConfig> {
                     base_url = Some(trimmed.to_owned());
                 }
             }
+            if base_url.is_none() {
+                base_url = fallback_base_url.clone();
+            }
+            let mcp_url = (!url_str.trim().is_empty()).then(|| url_str.trim().to_owned());
+            let oauth_token = oauth_lookup.as_ref().map(|(tok, _)| tok.clone());
             let username = env
                 .and_then(|e| {
                     e.get("JIRA_USERNAME")
@@ -445,7 +486,6 @@ pub fn detect_atlassian_config(cwd: Option<&Path>) -> Option<AtlassianConfig> {
                 })
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            // If ca_bundle is a container path like `/certs/ca.pem`, check `-v host:container` in args.
             if ca_bundle
                 .as_deref()
                 .is_some_and(|p| !Path::new(p).is_file())
@@ -461,13 +501,69 @@ pub fn detect_atlassian_config(cwd: Option<&Path>) -> Option<AtlassianConfig> {
                     }
                 }
             }
-            return Some(AtlassianConfig {
+            let built = AtlassianConfig {
                 server_name: name.clone(),
                 base_url,
+                mcp_url,
+                oauth_token,
                 username,
                 api_token,
                 ca_bundle,
-            });
+            };
+            if enabled {
+                return Some(built);
+            }
+            if fallback_cfg.is_none() {
+                fallback_cfg = Some(built);
+            }
+        }
+    }
+    fallback_cfg
+}
+
+fn load_atlassian_oauth_token() -> Option<(String, String)> {
+    let mut auth_paths = Vec::new();
+    if let Some(data_dir) = dirs::data_dir() {
+        auth_paths.push(data_dir.join("pui").join("pi-agent").join("mcp-auth.json"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        auth_paths.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("pui")
+                .join("pi-agent")
+                .join("mcp-auth.json"),
+        );
+        auth_paths.push(home.join(".pi").join("agent").join("mcp-auth.json"));
+    }
+    for path in auth_paths {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        for (key, entry) in obj {
+            let server_url = entry
+                .get("serverUrl")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !key.to_ascii_lowercase().contains("atlassian")
+                && !server_url.to_ascii_lowercase().contains("atlassian")
+            {
+                continue;
+            }
+            if let Some(tok) = entry
+                .get("tokens")
+                .and_then(|t| t.get("access_token"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some((tok.trim().to_owned(), server_url.to_owned()));
+            }
         }
     }
     None
@@ -790,8 +886,10 @@ impl Jira {
             self.config = cached.config.clone();
         } else if self.config.is_none() {
             self.config = Some(AtlassianConfig {
-                server_name: "mcp-atlassian".into(),
+                server_name: "atlassian".into(),
                 base_url: Some("https://chainalysis.atlassian.net".into()),
+                mcp_url: Some("https://mcp.atlassian.com/v2/mcp".into()),
+                oauth_token: None,
                 username: None,
                 api_token: None,
                 ca_bundle: None,
@@ -838,11 +936,10 @@ impl Jira {
                         .insert(ticket.key.clone(), entry.status.clone());
                 }
             }
-            if let Some(cfg) = self
-                .config
-                .clone()
-                .filter(|c| c.base_url.is_some() && c.username.is_some() && c.api_token.is_some())
-            {
+            if let Some(cfg) = self.config.clone().filter(|c| {
+                (c.mcp_url.is_some() && c.oauth_token.is_some())
+                    || (c.base_url.is_some() && c.username.is_some() && c.api_token.is_some())
+            }) {
                 let now = chrono::Utc::now().timestamp_millis();
                 let refs: Vec<&Ticket> = self.tickets.iter().collect();
                 for key in cached.schedule(refs, now) {
@@ -1164,7 +1261,166 @@ pub(crate) fn reference(ctx: &egui::Context, url_or_key: &str) -> Option<(Ticket
     Some((ticket, status))
 }
 
+fn fetch_from_atlassian_mcp(key: &str, cfg: &AtlassianConfig) -> Result<Status, String> {
+    let mcp_url = cfg.mcp_url.as_deref().ok_or("Missing Atlassian MCP URL")?;
+    let token = cfg
+        .oauth_token
+        .as_deref()
+        .ok_or("Atlassian MCP OAuth token unavailable")?;
+    let cloud_id = cfg
+        .base_url
+        .as_deref()
+        .and_then(|u| {
+            u.strip_prefix("https://")
+                .or_else(|| u.strip_prefix("http://"))
+        })
+        .map(|u| u.trim_end_matches('/'))
+        .filter(|u| !u.is_empty())
+        .unwrap_or("chainalysis.atlassian.net");
+
+    let init_payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "pui", "version": "1.1.1"}
+        }
+    })
+    .to_string();
+
+    let run_curl = |args: &[&str]| -> Result<String, String> {
+        let mut command = Command::new("curl");
+        if let Some(path) = rpc::child_path() {
+            command.env("PATH", path);
+        }
+        command.args(args);
+        if let Some(ca) = cfg.ca_bundle.as_deref()
+            && Path::new(ca).is_file()
+        {
+            command.args(["--cacert", ca]);
+        }
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "curl unavailable for Atlassian MCP")?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("Atlassian MCP stdout unavailable")?;
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stdout.take(512 * 1024).read_to_end(&mut bytes);
+            bytes
+        });
+        let start = Instant::now();
+        let success = loop {
+            if let Some(status) = child.try_wait().map_err(|_| "Atlassian MCP fetch failed")? {
+                break status.success();
+            }
+            if start.elapsed() > Duration::from_secs(12) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        let bytes = reader.join().map_err(|_| "Atlassian MCP reader failed")?;
+        if !success {
+            return Err("Atlassian MCP request failed".into());
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+
+    let auth_header = format!("Authorization: Bearer {token}");
+    let init_out = run_curl(&[
+        "-sS",
+        "-i",
+        "--max-time",
+        "10",
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        "Accept: application/json, text/event-stream",
+        "-H",
+        &auth_header,
+        "-d",
+        &init_payload,
+        mcp_url,
+    ])?;
+
+    let session_id = init_out
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("mcp-session-id")
+                .then(|| v.trim().to_owned())
+        })
+        .filter(|s| !s.is_empty())
+        .ok_or("Atlassian MCP session initialization failed")?;
+
+    let call_payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "getJiraIssue",
+            "arguments": {
+                "cloudId": cloud_id,
+                "issueIdOrKey": key,
+                "view": "compact"
+            }
+        }
+    })
+    .to_string();
+    let session_header = format!("Mcp-Session-Id: {session_id}");
+    let call_out = run_curl(&[
+        "-sS",
+        "--max-time",
+        "10",
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        "Accept: application/json, text/event-stream",
+        "-H",
+        &auth_header,
+        "-H",
+        &session_header,
+        "-d",
+        &call_payload,
+        mcp_url,
+    ])?;
+
+    let mut found = BTreeMap::new();
+    let mut statuses = BTreeMap::new();
+    for line in call_out.lines() {
+        let trimmed = line.trim();
+        let json_part = trimmed
+            .strip_prefix("data:")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if (json_part.starts_with('{') || json_part.starts_with('['))
+            && let Ok(val) = serde_json::from_str::<Value>(json_part)
+        {
+            visit_jira_value(&val, cfg.base_url.as_deref(), &mut found, &mut statuses);
+        }
+    }
+    statuses
+        .remove(key)
+        .ok_or_else(|| "Ticket not found or inaccessible".to_owned())
+}
+
 fn fetch_from_jira_rest(key: &str, cfg: &AtlassianConfig) -> Status {
+    if cfg.mcp_url.is_some()
+        && cfg.oauth_token.is_some()
+        && let Ok(st) = fetch_from_atlassian_mcp(key, cfg)
+    {
+        return st;
+    }
     let result = (|| -> Result<Value, String> {
         let base = cfg.base_url.as_deref().ok_or("Missing JIRA_URL")?;
         let user = cfg.username.as_deref().ok_or("Missing JIRA_USERNAME")?;
@@ -1271,6 +1527,23 @@ mod tests {
             extract_from_branch("feat/CORE-891_fix_login"),
             Some("CORE-891".into())
         );
+    }
+
+    #[test]
+    fn live_atlassian_mcp_or_config_detection_prefers_enabled_server() {
+        let cfg = detect_atlassian_config(None);
+        if let Some(c) = cfg {
+            assert!(!c.server_name.is_empty());
+            if c.mcp_url.is_some() && c.oauth_token.is_some() {
+                let st = fetch_from_jira_rest("ALTM-14666", &c);
+                assert!(
+                    !st.summary.is_empty(),
+                    "expected live Atlassian MCP summary, got: {st:?}"
+                );
+                assert!(!st.status.is_empty());
+                assert!(st.error.is_none());
+            }
+        }
     }
 
     #[test]
