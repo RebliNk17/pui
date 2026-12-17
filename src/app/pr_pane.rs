@@ -169,6 +169,74 @@ impl PrDetail {
         (passed, failed, running)
     }
 
+    /// Returns `true` only when this PR is open (not draft/closed/merged), has no
+    /// merge conflicts or `CHANGES_REQUESTED`, and every reported CI check has
+    /// completed without failure (`passed > 0`, `failed == 0`, `running == 0`).
+    /// This prevents `gh pr merge --auto` from immediately merging PRs when a
+    /// repository's branch protection rules omit some checks (e.g. Wiz or container jobs).
+    pub fn ready_for_strict_auto_merge(&self) -> bool {
+        if self.state != PrState::Open
+            || self.error.is_some()
+            || self.has_conflict()
+            || self
+                .review_decision
+                .eq_ignore_ascii_case("CHANGES_REQUESTED")
+            || self.merge_state_status.eq_ignore_ascii_case("BLOCKED")
+            || self.merge_state_status.eq_ignore_ascii_case("BEHIND")
+        {
+            return false;
+        }
+        if self.checks.is_empty() {
+            return false;
+        }
+        let (passed, failed, running) = self.check_counts();
+        passed > 0 && failed == 0 && running == 0 && passed == self.checks.len()
+    }
+
+    /// Human-readable reason why Pui is holding back `gh pr merge` while `auto_merge_requested` is on.
+    pub fn auto_merge_hold_reason(&self) -> Option<String> {
+        if self.state == PrState::Draft {
+            return Some("Held · PR is still a draft".into());
+        }
+        if self.state != PrState::Open {
+            return None;
+        }
+        if self.has_conflict() {
+            return Some("Held · merge conflict".into());
+        }
+        if self
+            .review_decision
+            .eq_ignore_ascii_case("CHANGES_REQUESTED")
+        {
+            return Some("Held · changes requested".into());
+        }
+        let (_passed, failed, running) = self.check_counts();
+        if failed > 0 {
+            return Some(if failed == 1 {
+                "Held · 1 failing check".into()
+            } else {
+                format!("Held · {failed} failing checks")
+            });
+        }
+        if running > 0 {
+            return Some(if running == 1 {
+                "Waiting · 1 check running".into()
+            } else {
+                format!("Waiting · {running} checks running")
+            });
+        }
+        if self.checks.is_empty() {
+            return Some("Waiting · checks not reported yet".into());
+        }
+        if self.merge_state_status.eq_ignore_ascii_case("BLOCKED") {
+            return Some("Waiting · required review or rule pending".into());
+        }
+        if self.merge_state_status.eq_ignore_ascii_case("BEHIND") {
+            return Some("Held · branch is behind base".into());
+        }
+        None
+    }
+
     fn to_json(&self) -> Value {
         let (passed, failed, running) = self.check_counts();
         json!({
@@ -219,6 +287,7 @@ pub struct BoundPr {
     pub number: u64,
     pub cwd: PathBuf,
     pub auto_fix: bool,
+    pub auto_merge_requested: bool,
     pub auto_archive_on_close: bool,
     pub auto_archived_at: Option<SystemTime>,
     pub auto_archive_note: Option<String>,
@@ -308,7 +377,7 @@ impl PrPane {
 
     pub(super) fn has_active_autofix(&self, agent_id: &str) -> bool {
         self.bindings.get(agent_id).is_some_and(|b| {
-            (b.auto_fix || b.auto_archive_on_close)
+            (b.auto_fix || b.auto_merge_requested || b.auto_archive_on_close)
                 && !b.detail.as_ref().is_some_and(|d| d.state.is_terminal())
         })
     }
@@ -900,6 +969,22 @@ fn run_gh_auto_merge(
     enable: bool,
     cwd: &std::path::Path,
 ) -> Result<bool, String> {
+    if enable {
+        let target_url = if repo.trim().is_empty() {
+            None
+        } else {
+            Some(format!("https://github.com/{}/pull/{number}", repo.trim()))
+        };
+        let fresh = fetch_pr_detail(target_url.as_deref(), cwd)?;
+        if !fresh.ready_for_strict_auto_merge() {
+            let reason = fresh
+                .auto_merge_hold_reason()
+                .unwrap_or_else(|| "Checks or review requirements are not clean yet".into());
+            return Err(format!(
+                "Refused to merge #{number} while checks are not all passing ({reason}). Pui will keep watching and merge only after all checks pass."
+            ));
+        }
+    }
     let args = build_gh_auto_merge_args(number, repo, enable);
     let mut command = Command::new("gh");
     if let Some(path) = crate::rpc::child_path() {
@@ -1072,6 +1157,7 @@ impl Pui {
                 number: parsed.number,
                 cwd: cwd.clone(),
                 auto_fix: false,
+                auto_merge_requested: false,
                 auto_archive_on_close: false,
                 auto_archived_at: None,
                 auto_archive_note: None,
@@ -1179,7 +1265,10 @@ impl Pui {
             let is_terminal = detail.state.is_terminal();
             if is_terminal {
                 binding.auto_fix = false;
+                binding.auto_merge_requested = false;
                 detail.auto_merge_enabled = false;
+            } else if detail.auto_merge_enabled {
+                binding.auto_merge_requested = true;
             }
             let should_archive =
                 is_terminal && binding.auto_archive_on_close && binding.auto_archived_at.is_none();
@@ -1204,6 +1293,8 @@ impl Pui {
         if auto_fix_enabled {
             self.maybe_notify_pr_autofix(agent_id);
         }
+
+        self.maybe_advance_strict_auto_merge(agent_id);
     }
 
     /// Mirrors fresher `self.pulls` statuses (e.g. `Merged` / `Closed` detected by the
@@ -1256,6 +1347,7 @@ impl Pui {
             if state_changed {
                 if mapped.is_terminal() {
                     binding.auto_fix = false;
+                    binding.auto_merge_requested = false;
                     if let Some(detail) = binding.detail.as_mut() {
                         detail.auto_merge_enabled = false;
                     }
@@ -1332,26 +1424,106 @@ impl Pui {
             .as_ref()
             .is_some_and(|d| d.state.is_terminal())
         {
+            binding.auto_merge_requested = false;
             return;
         }
-        if self.demo || cfg!(test) {
-            binding.auto_merge_updating = false;
-            if let Some(detail) = binding.detail.as_mut() {
-                detail.auto_merge_enabled = enable;
-                detail.auto_merge_method = enable.then(|| "SQUASH".to_owned());
-                detail.error = None;
+        binding.auto_merge_requested = enable;
+        if !enable {
+            let gh_enabled = binding
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.auto_merge_enabled);
+            if self.demo || cfg!(test) || !gh_enabled {
+                binding.auto_merge_updating = false;
+                if let Some(detail) = binding.detail.as_mut() {
+                    detail.auto_merge_enabled = false;
+                    detail.auto_merge_method = None;
+                    detail.error = None;
+                }
+                return;
             }
+            if self.pr_pane.in_flight_merge.contains_key(agent_id) {
+                return;
+            }
+            let number = binding.number;
+            let repo = binding.repo.clone();
+            let cwd = binding.cwd.clone();
+            binding.auto_merge_updating = true;
+            let rx = spawn_pr_auto_merge(&self.ctx, number, repo, false, cwd);
+            self.pr_pane.in_flight_merge.insert(agent_id.to_owned(), rx);
             return;
         }
-        if self.pr_pane.in_flight_merge.contains_key(agent_id) {
-            return;
+
+        if let Some(detail) = binding.detail.as_mut() {
+            detail.error = None;
         }
-        let number = binding.number;
-        let repo = binding.repo.clone();
+        let has_detail = binding.detail.is_some();
+        let url = binding.url.clone();
         let cwd = binding.cwd.clone();
-        binding.auto_merge_updating = true;
-        let rx = spawn_pr_auto_merge(&self.ctx, number, repo, enable, cwd);
-        self.pr_pane.in_flight_merge.insert(agent_id.to_owned(), rx);
+        self.maybe_advance_strict_auto_merge(agent_id);
+        if !has_detail && !self.demo && !cfg!(test) {
+            self.start_pr_fetch_for_agent(agent_id, Some(url), cwd, false);
+        }
+    }
+
+    /// Enforces strict all-checks gating before calling `gh pr merge --auto --squash`.
+    /// Never merges while any check in `statusCheckRollup` is failing, cancelled, or still
+    /// running, and automatically disarms GitHub native auto-merge (`--disable-auto`) if
+    /// any check fails or is still running while GitHub auto-merge is armed.
+    fn maybe_advance_strict_auto_merge(&mut self, agent_id: &str) {
+        let Some(binding) = self.pr_pane.bindings.get_mut(agent_id) else {
+            return;
+        };
+        let Some(detail) = binding.detail.as_mut() else {
+            return;
+        };
+        if detail.state.is_terminal() {
+            binding.auto_merge_requested = false;
+            detail.auto_merge_enabled = false;
+            return;
+        }
+        let ready = detail.ready_for_strict_auto_merge();
+        if binding.auto_merge_requested && ready {
+            if detail.auto_merge_enabled {
+                return;
+            }
+            if self.demo || cfg!(test) {
+                binding.auto_merge_updating = false;
+                detail.auto_merge_enabled = true;
+                detail.auto_merge_method = Some("SQUASH".to_owned());
+                detail.error = None;
+                return;
+            }
+            if self.pr_pane.in_flight_merge.contains_key(agent_id) {
+                return;
+            }
+            let number = binding.number;
+            let repo = binding.repo.clone();
+            let cwd = binding.cwd.clone();
+            binding.auto_merge_updating = true;
+            let rx = spawn_pr_auto_merge(&self.ctx, number, repo, true, cwd);
+            self.pr_pane.in_flight_merge.insert(agent_id.to_owned(), rx);
+        } else if detail.auto_merge_enabled && !ready {
+            // A check failed, is still running, or review/conflict blocked the PR while GitHub
+            // native auto-merge was armed: disarm GitHub auto-merge immediately so GitHub
+            // cannot merge while non-required checks fail, while keeping Pui's
+            // `auto_merge_requested` armed to retry once all checks pass.
+            if self.demo || cfg!(test) {
+                binding.auto_merge_updating = false;
+                detail.auto_merge_enabled = false;
+                detail.auto_merge_method = None;
+                return;
+            }
+            if self.pr_pane.in_flight_merge.contains_key(agent_id) {
+                return;
+            }
+            let number = binding.number;
+            let repo = binding.repo.clone();
+            let cwd = binding.cwd.clone();
+            binding.auto_merge_updating = true;
+            let rx = spawn_pr_auto_merge(&self.ctx, number, repo, false, cwd);
+            self.pr_pane.in_flight_merge.insert(agent_id.to_owned(), rx);
+        }
     }
 
     pub(in crate::app) fn pr_pane_confirmation(&mut self, ctx: &egui::Context) {
@@ -1376,7 +1548,7 @@ impl Pui {
             format!("PR #{} ({})\n", pending.number, pending.repo)
         };
         let note_text = format!(
-            "{branch_line}Runs `{cmd_preview}`. GitHub will squash-merge automatically once all required status checks and branch protection reviews pass."
+            "{branch_line}Pui will wait until all reported CI checks finish with 0 failures (and no conflicts or changes requested) before running `{cmd_preview}`."
         );
 
         let choice = confirmations::Dialog::new(
@@ -1589,6 +1761,7 @@ impl Pui {
                                 number: detail.number,
                                 cwd: flight.cwd.clone(),
                                 auto_fix: false,
+                                auto_merge_requested: false,
                                 auto_archive_on_close: false,
                                 auto_archived_at: None,
                                 auto_archive_note: None,
@@ -1657,6 +1830,7 @@ impl Pui {
                                                 number: detail.number,
                                                 cwd,
                                                 auto_fix: false,
+                                                auto_merge_requested: false,
                                                 auto_archive_on_close: false,
                                                 auto_archived_at: None,
                                                 auto_archive_note: None,
@@ -1685,6 +1859,7 @@ impl Pui {
                                 json!({
                                     "bound": self.pr_pane.bindings.contains_key(&rpc.source),
                                     "auto_fix": auto_fix,
+                                    "auto_merge_requested": self.pr_pane.bindings.get(&rpc.source).is_some_and(|b| b.auto_merge_requested || detail.auto_merge_enabled),
                                     "github_auto_merge": detail.auto_merge_enabled,
                                     "pr": detail.to_json(),
                                 })
@@ -1719,12 +1894,17 @@ impl Pui {
         let mut next_delay: Option<Duration> = None;
         for (agent_id, binding) in &self.pr_pane.bindings {
             let is_active = agent_id == &self.agents.active;
-            if !is_active && !binding.auto_fix && !binding.auto_archive_on_close {
+            if !is_active
+                && !binding.auto_fix
+                && !binding.auto_merge_requested
+                && !binding.auto_archive_on_close
+            {
                 continue;
             }
             if !is_active
                 && binding.auto_fix
                 && self.agents.nodes.get(agent_id).is_some_and(|n| n.stopped)
+                && !binding.auto_merge_requested
                 && !binding.auto_archive_on_close
             {
                 continue;
@@ -1869,6 +2049,7 @@ impl Pui {
                             "repo": binding.repo,
                             "number": binding.number,
                             "auto_fix": binding.auto_fix,
+                            "auto_merge_requested": binding.auto_merge_requested || binding.detail.as_ref().is_some_and(|d| d.auto_merge_enabled),
                             "auto_archive_on_close": binding.auto_archive_on_close,
                             "github_auto_merge": binding.detail.as_ref().is_some_and(|d| d.auto_merge_enabled),
                             "loading": binding.loading,
@@ -1893,6 +2074,7 @@ impl Pui {
                         "repo": binding.repo,
                         "number": binding.number,
                         "auto_fix": binding.auto_fix,
+                        "auto_merge_requested": binding.auto_merge_requested || binding.detail.as_ref().is_some_and(|d| d.auto_merge_enabled),
                         "auto_archive_on_close": binding.auto_archive_on_close,
                         "github_auto_merge": binding.detail.as_ref().is_some_and(|d| d.auto_merge_enabled),
                         "loading": binding.loading,
@@ -2434,8 +2616,11 @@ impl Pui {
                                 ui.add_space(6.0);
 
                                 // Auto-merge status & confirmation-gated toggle row
-                                let auto_merge_on =
+                                let gh_auto_merge_on =
                                     detail.is_some_and(|d| d.auto_merge_enabled);
+                                let auto_merge_on =
+                                    bound.auto_merge_requested || gh_auto_merge_on;
+                                let hold_reason = detail.and_then(PrDetail::auto_merge_hold_reason);
                                 let mut auto_merge_toggle = auto_merge_on;
                                 let merge_can_interact =
                                     !is_terminal && !bound.auto_merge_updating;
@@ -2475,7 +2660,7 @@ impl Pui {
                                                             colors.accent,
                                                             colors.accent_bg,
                                                         );
-                                                    } else if auto_merge_on {
+                                                    } else if gh_auto_merge_on {
                                                         let method = detail
                                                             .and_then(|d| {
                                                                 d.auto_merge_method.as_deref()
@@ -2488,6 +2673,21 @@ impl Pui {
                                                             colors.green,
                                                             colors.green.gamma_multiply(0.14),
                                                         );
+                                                    } else if bound.auto_merge_requested {
+                                                        let badge_text = hold_reason
+                                                            .as_deref()
+                                                            .unwrap_or("Armed · waiting for checks");
+                                                        let is_held_failure =
+                                                            badge_text.starts_with("Held");
+                                                        let (fg, bg) = if is_held_failure {
+                                                            (
+                                                                colors.amber,
+                                                                colors.amber.gamma_multiply(0.16),
+                                                            )
+                                                        } else {
+                                                            (colors.accent, colors.accent_bg)
+                                                        };
+                                                        pill_badge(ui, badge_text, fg, bg);
                                                     }
                                                 });
                                                 ui.add(
@@ -2495,7 +2695,7 @@ impl Pui {
                                                         RichText::new(if is_terminal {
                                                             "Pull request is already closed or merged."
                                                         } else {
-                                                            "Squash and merge automatically when checks and approvals pass"
+                                                            "Squash and merge only after all checks pass with 0 failures"
                                                         })
                                                         .size(10.5)
                                                         .color(colors.muted),
@@ -3020,6 +3220,7 @@ impl Pui {
                 number: detail.number,
                 cwd: self.prefs.cwd.clone(),
                 auto_fix: true,
+                auto_merge_requested: false,
                 auto_archive_on_close: false,
                 auto_archived_at: None,
                 auto_archive_note: None,
@@ -3985,16 +4186,85 @@ mod tests {
                 );
             }
             assert!(!app.pr_pane.confirming());
+            // Because sample_pr_json() still has a failing check ("cargo test": FAILURE),
+            // a running check ("deploy/preview": PENDING), and CHANGES_REQUESTED,
+            // Pui arms auto_merge_requested AND strictly holds back GitHub auto-merge!
+            assert!(app.pr_pane.bindings[&agent].auto_merge_requested);
+            assert!(
+                !app.pr_pane.bindings[&agent]
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .auto_merge_enabled,
+                "must NOT enable GitHub auto-merge while checks are failing or running"
+            );
+
+            // Once all checks complete with SUCCESS/SKIPPED and review_decision is clean,
+            // polling automatically advances and enables GitHub auto-merge.
+            let mut clean_detail = app.pr_pane.bindings[&agent]
+                .detail
+                .as_ref()
+                .unwrap()
+                .clone();
+            clean_detail.review_decision = "APPROVED".into();
+            clean_detail.checks = vec![
+                PrCheck {
+                    name: "Main-Branch Critical Gate".into(),
+                    status: "COMPLETED".into(),
+                    conclusion: "SUCCESS".into(),
+                    details_url: None,
+                },
+                PrCheck {
+                    name: "Wiz Secret Scanner".into(),
+                    status: "COMPLETED".into(),
+                    conclusion: "SUCCESS".into(),
+                    details_url: None,
+                },
+                PrCheck {
+                    name: "container (web, Dockerfile)".into(),
+                    status: "COMPLETED".into(),
+                    conclusion: "SUCCESS".into(),
+                    details_url: None,
+                },
+                PrCheck {
+                    name: "integration".into(),
+                    status: "COMPLETED".into(),
+                    conclusion: "SKIPPED".into(),
+                    details_url: None,
+                },
+            ];
+            assert!(clean_detail.ready_for_strict_auto_merge());
+            app.apply_pr_detail_update(&agent, clean_detail.clone());
             assert!(
                 app.pr_pane.bindings[&agent]
                     .detail
                     .as_ref()
                     .unwrap()
-                    .auto_merge_enabled
+                    .auto_merge_enabled,
+                "must enable GitHub auto-merge once all checks pass"
             );
 
-            // Disabling auto-merge turns it off cleanly.
+            // If a subsequent check fails or a new check starts running while GitHub auto-merge
+            // is enabled, Pui immediately disarms GitHub auto-merge while keeping
+            // auto_merge_requested armed for when checks recover.
+            let mut regressed = clean_detail;
+            regressed.auto_merge_enabled = true;
+            regressed.checks[1].conclusion = "FAILURE".into();
+            assert!(!regressed.ready_for_strict_auto_merge());
+            app.apply_pr_detail_update(&agent, regressed);
+            assert!(app.pr_pane.bindings[&agent].auto_merge_requested);
+            assert!(
+                !app.pr_pane.bindings[&agent]
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .auto_merge_enabled,
+                "must disarm GitHub auto-merge when any check fails"
+            );
+
+            // Disabling auto-merge turns off both auto_merge_requested and auto_merge_enabled.
             app.apply_pr_pane_action(&ctx, PaneAction::RequestAutoMerge(false));
+            assert!(!app.pr_pane.bindings[&agent].auto_merge_requested);
             assert!(
                 !app.pr_pane.bindings[&agent]
                     .detail
@@ -4065,12 +4335,11 @@ mod tests {
                     .is_some_and(|prefs| prefs.archived),
                 "bound chat must be archived when PR transitions to {terminal_state:?}"
             );
-            assert!(
-                app.state
-                    .notice
-                    .as_deref()
-                    .is_some_and(|n| n.contains("Chat archived automatically") && n.contains("#99"))
-            );
+            assert!(app
+                .state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Chat archived automatically") && n.contains("#99")));
             assert!(app.pr_pane.bindings[&agent].auto_archived_at.is_some());
         }
     }
