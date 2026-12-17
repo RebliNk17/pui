@@ -417,6 +417,10 @@ impl Pui {
         self.workspace = Workspace::default();
         self.diff_rx = None;
         self.inspector_panel = false;
+        self.background_tasks.open = false;
+        self.background_tasks.expanded = false;
+        self.pr_pane.close();
+        self.prefs.hide_inspector = false;
         self.close_model_popovers();
         self.bypass_pending = None;
         self.undo_rewind = None;
@@ -464,6 +468,28 @@ mod tests {
     }
     fn image() -> crate::media::Attachment {
         crate::media::Attachment::from_bytes(include_bytes!("../../assets/icon.png")).unwrap()
+    }
+    #[test]
+    fn new_session_always_opens_session_details_pane_first() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        app.pr_pane.open = true;
+        app.pr_pane.expanded = true;
+        app.background_tasks.open = true;
+        app.background_tasks.expanded = true;
+        app.inspector_panel = true;
+        app.prefs.hide_inspector = true;
+        app.files.toggle(&ctx, &app.prefs.cwd.clone());
+
+        app.new_session();
+
+        assert!(!app.pr_pane.open);
+        assert!(!app.pr_pane.expanded);
+        assert!(!app.background_tasks.open);
+        assert!(!app.background_tasks.expanded);
+        assert!(!app.inspector_panel);
+        assert!(!app.files.is_open());
+        assert!(!app.prefs.hide_inspector);
     }
     #[test]
     fn plus_opens_blank_chat_immediately_and_keeps_original_run_draft_and_approval() {
