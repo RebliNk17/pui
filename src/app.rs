@@ -295,6 +295,7 @@ pub struct Pui {
     transcript: Transcript,
     outputs: Vec<RecordedFile>,
     pulls: crate::pulls::Pulls,
+    jira: crate::jira::Jira,
     output_revision: u64,
     inspector_panel: bool,
     background_tasks: background_tasks::BackgroundTasks,
@@ -521,6 +522,7 @@ impl Pui {
             transcript: Transcript::default(),
             outputs: Vec::new(),
             pulls: Default::default(),
+            jira: Default::default(),
             output_revision: u64::MAX,
             inspector_panel: false,
             background_tasks: Default::default(),
@@ -3148,6 +3150,16 @@ impl eframe::App for Pui {
             ctx,
             &self.state.messages,
             self.state.prose_revision,
+            self.demo,
+        );
+        self.jira.update(
+            ctx,
+            &self.prefs.cwd,
+            &self.workspace.branch,
+            &self.state.messages,
+            self.state
+                .prose_revision
+                .wrapping_add(self.state.outputs_revision),
             self.demo,
         );
         self.sync_bound_prs_from_pulls();

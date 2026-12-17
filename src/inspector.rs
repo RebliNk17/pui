@@ -12,17 +12,19 @@ pub enum Card {
     Connectors,
     Outputs,
     Pulls,
+    Jira,
     Changes,
     BackgroundTasks,
 }
 impl Card {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Environment,
         Self::Context,
         Self::Outputs,
         Self::Workflow,
         Self::Connectors,
         Self::Pulls,
+        Self::Jira,
         Self::Changes,
         Self::BackgroundTasks,
     ];
@@ -34,6 +36,7 @@ impl Card {
             Self::Connectors => "Connectors",
             Self::Outputs => "Outputs",
             Self::Pulls => "Pull requests",
+            Self::Jira => "Jira tickets",
             Self::Changes => "Changes",
             Self::BackgroundTasks => "Background tasks",
         }
@@ -872,7 +875,7 @@ mod tests {
                                 .all(|(_, r)| r.left() >= environment.right() + 7.0),
                             "Long status must not collide with its title: {labels:?}"
                         );
-                        assert_eq!(lines, 5, "one rule between each visible section");
+                        assert_eq!(lines, 6, "one rule between each visible section");
                         assert!(
                             !rects
                                 .iter()

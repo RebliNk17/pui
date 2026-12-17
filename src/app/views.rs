@@ -310,6 +310,15 @@ impl Pui {
                                 b.detail.as_ref().map(|d| d.state.label().to_owned()),
                             )
                         });
+                        let jira_summary = if let Some(first) = self.jira.tickets.first() {
+                            if self.jira.tickets.len() == 1 {
+                                first.key.clone()
+                            } else {
+                                format!("{} (+{})", first.key, self.jira.tickets.len() - 1)
+                            }
+                        } else {
+                            "—".into()
+                        };
                         let summaries = [
                             status.to_owned(),
                             crate::context::usage_summary(&self.state),
@@ -337,6 +346,7 @@ impl Pui {
                             } else {
                                 "Idle".into()
                             },
+                            jira_summary,
                         ];
                         let mut layout = std::mem::take(&mut self.prefs.cards);
                         let original_hidden = layout.hidden.clone();
@@ -345,6 +355,7 @@ impl Pui {
                                 Card::Context,
                                 Card::Connectors,
                                 Card::Pulls,
+                                Card::Jira,
                                 Card::Changes,
                                 Card::BackgroundTasks,
                             ]);
@@ -360,6 +371,7 @@ impl Pui {
                         };
                         let pulls_empty =
                             bound_pr_summary.is_none() && self.pulls.links.is_empty();
+                        let jira_empty = self.jira.tickets.is_empty();
                         let has_bg_jobs = !self.agents.active.is_empty()
                             && !self.automation.active_chat_jobs(&self.agents.active).is_empty();
                         let bg_empty = active_bg_count == 0
@@ -373,6 +385,9 @@ impl Pui {
                         }
                         if pulls_empty {
                             layout.hidden.insert(Card::Pulls);
+                        }
+                        if jira_empty {
+                            layout.hidden.insert(Card::Jira);
                         }
                         if bg_empty {
                             layout.hidden.insert(Card::BackgroundTasks);
@@ -395,6 +410,7 @@ impl Pui {
                                     Card::Changes => 4,
                                     Card::Connectors => 5,
                                     Card::BackgroundTasks => 6,
+                                    Card::Jira => 7,
                                 }]
                                 .clone()
                             },
@@ -709,6 +725,9 @@ impl Pui {
                                         refresh_bound_pr = true;
                                     }
                                 }
+                                Card::Jira => {
+                                    let _ = self.jira.show(&mut ctx.clone(), ui);
+                                }
                                 Card::Changes => self.working_tree(ui),
                                 Card::BackgroundTasks => self.background_tasks_card(ui),
                             },
@@ -718,6 +737,7 @@ impl Pui {
                                 Card::Context,
                                 Card::Connectors,
                                 Card::Pulls,
+                                Card::Jira,
                                 Card::Changes,
                                 Card::BackgroundTasks,
                             ] {
@@ -732,6 +752,7 @@ impl Pui {
                         for (empty, card) in [
                             (outputs_empty, Card::Outputs),
                             (pulls_empty, Card::Pulls),
+                            (jira_empty, Card::Jira),
                             (bg_empty, Card::BackgroundTasks),
                         ] {
                             if empty && !original_hidden.contains(&card) {

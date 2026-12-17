@@ -916,6 +916,7 @@ impl Pui {
         self.workspace = Workspace::default();
         self.refresh_workspace();
         self.pulls = Default::default();
+        self.jira = Default::default();
         self.output_revision = u64::MAX;
         self.focus_composer = true;
     }

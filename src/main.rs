@@ -17,6 +17,7 @@ mod icons;
 mod inline_visual;
 mod insights;
 mod inspector;
+mod jira;
 mod markdown;
 mod marketplace;
 mod mcp_cli;

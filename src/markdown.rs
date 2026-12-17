@@ -1173,7 +1173,10 @@ fn show_events_with_media(
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
                 capsule_link = false;
-                if let Some(capsule) = pr_capsule::Capsule::new(ui, &dest_url) {
+                if let Some(capsule) = pr_capsule::Capsule::new(ui, &dest_url).or_else(|| {
+                    crate::jira::parse_url(&dest_url)
+                        .and_then(|_| pr_capsule::Capsule::new_jira(ui, &dest_url))
+                }) {
                     capsule.append(
                         &mut job,
                         &mut links,
@@ -1458,6 +1461,17 @@ fn show_events_with_media(
             Event::Text(text) if code => code_text.push_str(&text),
             Event::Text(_) | Event::Code(_) if capsule_link => {}
             Event::Code(text) => {
+                if link.is_none()
+                    && crate::jira::parse_key(text.trim()).is_some()
+                    && let Some(capsule) = pr_capsule::Capsule::new_jira(ui, text.trim())
+                {
+                    capsule.append(
+                        &mut job,
+                        &mut links,
+                        text_format(ui.ctx(), false, false, heading, false, false),
+                    );
+                    continue;
+                }
                 let start = job.text.len();
                 let is_styled_link = if reply {
                     link.is_some()
