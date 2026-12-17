@@ -1642,10 +1642,6 @@ impl Pui {
         if let Ok(resp) = self.agent_control(agent_id, &spawn_req)
             && let Some(bg_id) = resp["agent_id"].as_str().map(str::to_owned)
         {
-            // Keep PR Auto-fix completely in Background tasks without hijacking the foreground chat.
-            if let Some(node) = self.agents.nodes.get_mut(&bg_id) {
-                node.needs_report = false;
-            }
             if let Some(b) = self.pr_pane.bindings.get_mut(agent_id) {
                 b.last_notified_fingerprint = Some(fp);
                 b.last_event_summary = Some(event_summary);
@@ -3800,7 +3796,10 @@ mod tests {
             .clone()
             .expect("background autofix subagent spawned");
         assert!(app.agents.nodes[&bg1].background);
-        assert!(!app.agents.nodes[&bg1].needs_report);
+        assert!(
+            app.agents.nodes[&bg1].needs_report,
+            "must keep needs_report=true so start_waiting_agents actually launches the subagent!"
+        );
         assert!(app.agents.nodes[&bg1].name.starts_with("PR #42 Auto-fix"));
         let bg_count = |app: &Pui| {
             app.agents
