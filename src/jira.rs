@@ -891,37 +891,50 @@ impl Jira {
             return None;
         }
         panel_ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.spacing_mut().item_spacing.y = 1.0;
             ui.spacing_mut().interact_size.y = 20.0;
             if let Some(cfg) = &self.config {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.painter().circle_filled(
-                        ui.cursor().left_top() + egui::vec2(4.0, 7.0),
-                        3.0,
-                        colors.green,
-                    );
-                    ui.add_space(10.0);
-                    let host = cfg
-                        .base_url
-                        .as_deref()
-                        .and_then(|u| {
-                            u.strip_prefix("https://")
-                                .or_else(|| u.strip_prefix("http://"))
-                        })
-                        .unwrap_or(&cfg.server_name);
-                    ui.label(
-                        theme::small(ui, format!("Atlassian MCP · {} ({host})", cfg.server_name))
-                            .size(10.0),
-                    );
-                });
+                let (sub_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 18.0),
+                    egui::Sense::hover(),
+                );
+                // Align dot center with the card chevron (`x = sub_rect.left() + 7.0`)
+                // and text left edge with the card title (`x = sub_rect.left() + 20.0`).
+                let dot_center = egui::pos2(sub_rect.left() + 7.0, sub_rect.center().y);
+                ui.painter().circle_filled(dot_center, 3.0, colors.green);
+                let host = cfg
+                    .base_url
+                    .as_deref()
+                    .and_then(|u| {
+                        u.strip_prefix("https://")
+                            .or_else(|| u.strip_prefix("http://"))
+                    })
+                    .unwrap_or(&cfg.server_name);
+                let sub_text = format!("Atlassian MCP · {} ({host})", cfg.server_name);
+                let mut sub_job = egui::text::LayoutJob::simple_singleline(
+                    sub_text,
+                    egui::FontId::proportional(10.0),
+                    colors.muted,
+                );
+                sub_job.wrap.max_width = (sub_rect.width() - 20.0).max(20.0);
+                sub_job.wrap.max_rows = 1;
+                sub_job.wrap.break_anywhere = true;
+                let sub_galley = ui.painter().layout_job(sub_job);
+                ui.painter().galley(
+                    egui::pos2(
+                        sub_rect.left() + 20.0,
+                        sub_rect.center().y - sub_galley.size().y * 0.5,
+                    ),
+                    sub_galley,
+                    colors.muted,
+                );
                 ui.add_space(2.0);
             }
             for ticket in &self.tickets {
                 let status = self.results.get(&ticket.key);
                 ticket_row(ui, ticket, status);
             }
-            ui.add_space(4.0);
+            ui.add_space(5.0);
             ui.separator();
             let done_count = self
                 .tickets
@@ -1007,9 +1020,9 @@ fn ticket_row(ui: &mut egui::Ui, ticket: &Ticket, status: Option<&Status>) -> eg
             rect.center().y
         };
         let badge_color = status_badge_color(state_label, colors);
-        // Small Jira ticket icon (rounded square with check/tag dot)
+        // Small Jira ticket icon aligned with the card chevron (`x = rect.left() + 7.0`)
         let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 10.0, top_y),
+            egui::pos2(rect.left() + 7.0, top_y),
             egui::Vec2::splat(12.0),
         );
         ui.painter().rect_stroke(
@@ -1021,16 +1034,17 @@ fn ticket_row(ui: &mut egui::Ui, ticket: &Ticket, status: Option<&Status>) -> eg
         ui.painter()
             .circle_filled(icon_rect.center(), 2.2, colors.accent);
 
+        // Key label aligned with the card header title (`x = rect.left() + 20.0`)
         let key_galley = ui.painter().layout_no_wrap(
             ticket.key.clone(),
             egui::FontId::new(12.0, egui::FontFamily::Name("body-bold".into())),
-            colors.text,
+            if hovered { colors.accent } else { colors.text },
         );
-        let key_pos = egui::pos2(rect.left() + 21.0, top_y - key_galley.size().y * 0.5);
+        let key_pos = egui::pos2(rect.left() + 20.0, top_y - key_galley.size().y * 0.5);
         ui.painter()
             .galley(key_pos, key_galley.clone(), colors.text);
 
-        // Status pill on the right of the top line
+        // Status pill flush-right on the row (`rect.right()`)
         let badge_galley = ui.painter().layout_no_wrap(
             state_label.to_owned(),
             egui::FontId::proportional(10.5),
@@ -1039,7 +1053,7 @@ fn ticket_row(ui: &mut egui::Ui, ticket: &Ticket, status: Option<&Status>) -> eg
         let pill_w = badge_galley.size().x + 10.0;
         let pill_rect = egui::Rect::from_min_size(
             egui::pos2(
-                (rect.right() - pill_w - 4.0).max(key_pos.x + key_galley.size().x + 6.0),
+                (rect.right() - pill_w).max(key_pos.x + key_galley.size().x + 6.0),
                 top_y - 8.5,
             ),
             egui::vec2(pill_w, 17.0),
@@ -1052,10 +1066,10 @@ fn ticket_row(ui: &mut egui::Ui, ticket: &Ticket, status: Option<&Status>) -> eg
             badge_color,
         );
 
-        // Summary line underneath if available
+        // Summary line underneath if available, aligned to `x = rect.left() + 20.0`
         if row_h > 28.0 {
             let sum_y = rect.top() + 26.0;
-            let max_w = (rect.width() - 25.0).max(40.0);
+            let max_w = (rect.width() - 20.0).max(40.0);
             let mut sum_job = egui::text::LayoutJob::simple_singleline(
                 summary_text.to_owned(),
                 egui::FontId::proportional(11.0),
@@ -1066,7 +1080,7 @@ fn ticket_row(ui: &mut egui::Ui, ticket: &Ticket, status: Option<&Status>) -> eg
             sum_job.wrap.break_anywhere = true;
             let sum_galley = ui.painter().layout_job(sum_job);
             ui.painter().galley(
-                egui::pos2(rect.left() + 21.0, sum_y - sum_galley.size().y * 0.5),
+                egui::pos2(rect.left() + 20.0, sum_y - sum_galley.size().y * 0.5),
                 sum_galley,
                 colors.muted,
             );
