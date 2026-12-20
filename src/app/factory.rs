@@ -303,6 +303,8 @@ pub(in crate::app) struct Factory {
     pub pending_host_runs: std::collections::BTreeSet<String>,
     pub jira_poll_in_flight: bool,
     pub last_jira_poll: Option<std::time::Instant>,
+    pub jira_board_tickets: Vec<(crate::jira::Ticket, crate::jira::Status)>,
+    pub jira_board_error: Option<String>,
 }
 
 impl Default for Factory {
@@ -332,6 +334,8 @@ impl Default for Factory {
             pending_host_runs: std::collections::BTreeSet::new(),
             jira_poll_in_flight: false,
             last_jira_poll: None,
+            jira_board_tickets: Vec::new(),
+            jira_board_error: None,
         }
     }
 }
@@ -403,6 +407,12 @@ impl Pui {
             let _ = pack.load_from_repo(&cwd);
             let _ = self.factory.store.load_blueprints_from_repo(&cwd);
             self.factory.persist();
+        }
+        if !self.demo
+            && self.factory.jira_board_tickets.is_empty()
+            && !self.factory.jira_poll_in_flight
+        {
+            self.trigger_jira_poll_now();
         }
     }
 

@@ -1034,17 +1034,7 @@ impl Pui {
                                     }
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    egui::Frame::new()
-                                        .fill(colors.accent.gamma_multiply(0.14))
-                                        .corner_radius(99)
-                                        .inner_margin(egui::Margin::symmetric(8, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("Auto · Worktree")
-                                                    .size(10.0)
-                                                    .color(colors.accent),
-                                            );
-                                        });
+                                    let _ = theme::badge(ui, "Auto · Worktree", colors.accent);
                                 });
                             });
                         });

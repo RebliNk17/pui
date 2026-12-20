@@ -3235,13 +3235,7 @@ impl Pui {
 }
 
 fn pill_badge(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32) {
-    egui::Frame::new()
-        .fill(bg)
-        .corner_radius(99.0)
-        .inner_margin(egui::Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(10.5).strong().color(fg));
-        });
+    let _ = theme::badge_custom(ui, label, fg, bg, fg.gamma_multiply(0.22));
 }
 
 fn status_banner(ui: &mut egui::Ui, bg: Color32, accent: Color32, title: &str, body: &str) {

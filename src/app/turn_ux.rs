@@ -1435,18 +1435,13 @@ fn render_proposal_card(
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    egui::Frame::new()
-                        .fill(prompt_ui::subtle(ui.ctx()))
-                        .stroke(Stroke::new(1.0_f32, prompt_ui::border(ui.ctx())))
-                        .corner_radius(99)
-                        .inner_margin(egui::Margin::symmetric(7, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(&proposal.access)
-                                    .size(10.5)
-                                    .color(colors.muted),
-                            );
-                        });
+                    let _ = theme::badge_custom(
+                        ui,
+                        &proposal.access,
+                        colors.muted,
+                        prompt_ui::subtle(ui.ctx()),
+                        prompt_ui::border(ui.ctx()),
+                    );
                 });
             });
             ui.add_space(4.0);

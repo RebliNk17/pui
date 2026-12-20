@@ -149,33 +149,6 @@ impl JiraTriggerConfig {
             .iter()
             .any(|s| s.eq_ignore_ascii_case(status_trimmed))
     }
-
-    pub fn build_jql(&self) -> String {
-        let mut clauses = Vec::new();
-        let proj = self.project_key.trim();
-        if !proj.is_empty() && proj != "*" {
-            let safe_proj: String = proj
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !safe_proj.is_empty() {
-                clauses.push(format!("project = {safe_proj}"));
-            }
-        }
-        if self.only_assigned_to_me {
-            clauses.push("assignee = currentUser()".into());
-        }
-        let statuses: Vec<String> = self
-            .parsed_statuses()
-            .into_iter()
-            .map(|s| format!("\"{}\"", s.replace('"', "")))
-            .collect();
-        if !statuses.is_empty() {
-            clauses.push(format!("status IN ({})", statuses.join(", ")));
-        }
-        clauses.push("updated >= -14d".into());
-        format!("{} ORDER BY updated DESC", clauses.join(" AND "))
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

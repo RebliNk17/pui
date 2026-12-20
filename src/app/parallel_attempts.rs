@@ -1489,13 +1489,13 @@ impl Pui {
                     } else {
                         ("Ready to compare".to_owned(), colors.muted, colors.hover)
                     };
-                    egui::Frame::new()
-                        .fill(badge_bg)
-                        .corner_radius(99)
-                        .inner_margin(egui::Margin::symmetric(7, 2))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(badge_txt).size(10.5).strong().color(badge_fg));
-                        });
+                    let _ = theme::badge_custom(
+                        ui,
+                        &badge_txt,
+                        badge_fg,
+                        badge_bg,
+                        badge_fg.gamma_multiply(0.22),
+                    );
 
                     if running_count == 0
                         && (group.kept_version.is_some() || group.discarded_unkept)

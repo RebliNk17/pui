@@ -1063,18 +1063,13 @@ fn render_worktree_row(
                             } else {
                                 ("Clean".to_owned(), colors.muted, colors.hover)
                             };
-                        egui::Frame::new()
-                            .fill(status_bg)
-                            .corner_radius(99)
-                            .inner_margin(egui::Margin::symmetric(6, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(status_label)
-                                        .size(10.0)
-                                        .strong()
-                                        .color(status_fg),
-                                );
-                            });
+                        let _ = theme::badge_custom(
+                            ui,
+                            &status_label,
+                            status_fg,
+                            status_bg,
+                            status_fg.gamma_multiply(0.22),
+                        );
                     });
                     ui.label(
                         RichText::new(format!(

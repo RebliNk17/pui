@@ -1165,12 +1165,17 @@ fn ticket_row(ui: &mut egui::Ui, ticket: &Ticket, status: Option<&Status>) -> eg
         let pill_rect = egui::Rect::from_min_size(
             egui::pos2(
                 (rect.right() - pill_w).max(key_pos.x + key_galley.size().x + 6.0),
-                top_y - 8.5,
+                top_y - 9.0,
             ),
-            egui::vec2(pill_w, 17.0),
+            egui::vec2(pill_w, 18.0),
         );
-        ui.painter()
-            .rect_filled(pill_rect, 99, badge_color.gamma_multiply(0.14));
+        ui.painter().rect(
+            pill_rect,
+            5,
+            badge_color.gamma_multiply(0.14),
+            egui::Stroke::new(0.75, badge_color.gamma_multiply(0.24)),
+            egui::StrokeKind::Inside,
+        );
         ui.painter().galley(
             pill_rect.center() - badge_galley.size() * 0.5,
             badge_galley,

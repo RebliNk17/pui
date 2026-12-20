@@ -47,14 +47,7 @@ fn gate_color(status: GateStatus, colors: &theme::Palette) -> Color32 {
 }
 
 fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.14))
-        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.32)))
-        .corner_radius(99)
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(10.5).strong().color(color));
-        });
+    let _ = theme::badge(ui, label, color);
 }
 
 fn action_pill(
@@ -486,6 +479,9 @@ impl Pui {
         ui.add_space(12.0);
 
         // 3. Human Escalation & Gate Inbox
+        self.render_factory_jira_board(ui);
+        ui.add_space(10.0);
+
         let gated_runs: Vec<FactoryRun> = self
             .factory
             .store
@@ -1024,8 +1020,246 @@ impl Pui {
             });
     }
 
+    fn render_factory_jira_board(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::palette(ui.ctx());
+        let mut sync_now = false;
+        let mut enqueue_ticket: Option<(crate::jira::Ticket, crate::jira::Status, bool)> = None;
+        let mut structure_ticket: Option<(crate::jira::Ticket, crate::jira::Status)> = None;
+        let mut toggle_watch = false;
+
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(14, 11))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new("Jira Tickets · Atlassian MCP")
+                            .size(13.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    let watch_on = self.factory.store.triggers.jira.enabled;
+                    status_pill(
+                        ui,
+                        if watch_on {
+                            "Auto-watch ON"
+                        } else {
+                            "Manual intake"
+                        },
+                        if watch_on { colors.green } else { colors.muted },
+                    );
+                    if !self.factory.jira_board_tickets.is_empty() {
+                        status_pill(
+                            ui,
+                            &format!("{} tickets", self.factory.jira_board_tickets.len()),
+                            colors.accent,
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let sync_label = if self.factory.jira_poll_in_flight {
+                            "Syncing…"
+                        } else {
+                            "Sync Jira"
+                        };
+                        if action_pill(
+                            ui,
+                            sync_label,
+                            colors.accent,
+                            false,
+                            !self.factory.jira_poll_in_flight,
+                        )
+                        .clicked()
+                        {
+                            sync_now = true;
+                        }
+                        let watch_btn = if watch_on {
+                            "Disable auto-start"
+                        } else {
+                            "Enable auto-start on In Progress"
+                        };
+                        if action_pill(ui, watch_btn, colors.green, watch_on, true).clicked() {
+                            toggle_watch = true;
+                        }
+                    });
+                });
+
+                if let Some(err) = &self.factory.jira_board_error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).size(11.5).color(colors.red));
+                } else if self.factory.jira_board_tickets.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(if self.factory.jira_poll_in_flight {
+                            "Fetching your recent Jira tickets via Atlassian MCP…"
+                        } else {
+                            "Click \"Sync Jira\" to load your assigned Jira tickets from Atlassian MCP."
+                        })
+                        .size(11.5)
+                        .color(colors.muted),
+                    );
+                } else {
+                    ui.add_space(8.0);
+                    for (ticket, st) in self.factory.jira_board_tickets.iter().take(8) {
+                        let existing_intent = self.factory.store.intents.iter().find(|i| {
+                            matches!(&i.trigger, crate::factory::intent::TriggerSource::Ticket(k) if k.eq_ignore_ascii_case(&ticket.key))
+                        });
+                        let st_lower = st.status.to_ascii_lowercase();
+                        let st_color = if matches!(
+                            st_lower.as_str(),
+                            "done" | "closed" | "resolved" | "deployed" | "completed"
+                        ) {
+                            colors.green
+                        } else if st_lower.contains("progress")
+                            || st_lower.contains("review")
+                            || st_lower.contains("dev")
+                        {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        };
+
+                        egui::Frame::new()
+                            .fill(colors.bg)
+                            .stroke(Stroke::new(1.0_f32, colors.border))
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(&ticket.key)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(colors.accent),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Open ticket in Jira")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        let url =
+                                            st.url.as_deref().unwrap_or(&ticket.url).to_owned();
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                    }
+                                    status_pill(
+                                        ui,
+                                        if st.status.is_empty() {
+                                            "Open"
+                                        } else {
+                                            &st.status
+                                        },
+                                        st_color,
+                                    );
+                                    if !st.priority.is_empty() {
+                                        status_pill(ui, &st.priority, colors.muted);
+                                    }
+                                    if let Some(intent) = existing_intent {
+                                        status_pill(
+                                            ui,
+                                            &format!("Factory · {}", intent.status.label()),
+                                            colors.green,
+                                        );
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if existing_intent.is_none() {
+                                            if action_pill(
+                                                ui,
+                                                "Start lifecycle",
+                                                colors.green,
+                                                true,
+                                                true,
+                                            )
+                                            .on_hover_text(
+                                                "Create an Executable Intent from this Jira ticket and launch its Software Factory lifecycle now",
+                                            )
+                                            .clicked()
+                                            {
+                                                enqueue_ticket =
+                                                    Some((ticket.clone(), st.clone(), true));
+                                            }
+                                            if action_pill(
+                                                ui,
+                                                "✦ Structure",
+                                                colors.accent,
+                                                false,
+                                                true,
+                                            )
+                                            .on_hover_text(
+                                                "Open in Intent Studio and refine acceptance criteria & holdout scenarios with AI",
+                                            )
+                                            .clicked()
+                                            {
+                                                structure_ticket =
+                                                    Some((ticket.clone(), st.clone()));
+                                            }
+                                        }
+                                    });
+                                });
+                                if !st.summary.is_empty() {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(&st.summary)
+                                            .size(11.5)
+                                            .color(colors.text),
+                                    );
+                                }
+                            });
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+
+        if toggle_watch {
+            self.factory.store.triggers.jira.enabled = !self.factory.store.triggers.jira.enabled;
+            self.factory.persist();
+            if self.factory.store.triggers.jira.enabled {
+                self.trigger_jira_poll_now();
+            }
+        }
+        if sync_now {
+            self.trigger_jira_poll_now();
+        }
+        if let Some((ticket, st, launch_now)) = enqueue_ticket {
+            self.enqueue_jira_ticket_in_factory(&ticket, &st, launch_now);
+        }
+        if let Some((ticket, st)) = structure_ticket {
+            let default_autonomy = self.factory.store.policy.default_autonomy;
+            let default_budget = self.factory.store.policy.default_run_budget_usd;
+            let default_checks = self
+                .factory
+                .store
+                .context_for(&self.prefs.cwd)
+                .map(|c| c.default_checks.clone())
+                .unwrap_or_default();
+            self.factory
+                .draft
+                .reset(default_autonomy, default_budget, &default_checks);
+            self.factory.draft.trigger_ticket = ticket.key.clone();
+            self.factory.draft.title = format!("{}: {}", ticket.key, st.summary);
+            self.factory.draft.raw_intake = format!(
+                "{}: {}\nStatus: {}\nPriority: {}\n\n{}",
+                ticket.key, st.summary, st.status, st.priority, st.description
+            );
+            self.factory.tab = FactoryTab::Queue;
+            self.start_intent_structuring();
+        }
+    }
+
     fn render_factory_queue(&mut self, ui: &mut egui::Ui) {
         let colors = theme::palette(ui.ctx());
+
+        self.render_factory_jira_board(ui);
+        ui.add_space(10.0);
 
         // Collapsible Intent Studio form
         if self.factory.draft.open {

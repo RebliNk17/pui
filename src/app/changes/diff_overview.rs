@@ -647,18 +647,7 @@ impl Changes {
                             continue;
                         }
                         let tint = kind.color(colors);
-                        egui::Frame::new()
-                            .fill(tint.gamma_multiply(0.14))
-                            .stroke(Stroke::new(1.0, tint.gamma_multiply(0.35)))
-                            .corner_radius(99)
-                            .inner_margin(egui::Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("{count} {}", kind.label()))
-                                        .size(10.0)
-                                        .color(tint),
-                                );
-                            });
+                        let _ = theme::badge(ui, &format!("{count} {}", kind.label()), tint);
                     }
                 });
 

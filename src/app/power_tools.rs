@@ -242,14 +242,7 @@ impl PowerTools {
 }
 
 fn pt_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.14))
-        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.32)))
-        .corner_radius(99)
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).strong().color(color));
-        });
+    let _ = theme::badge(ui, text, color);
 }
 
 fn pt_input(ui: &mut egui::Ui, value: &mut String, hint: &str, multiline: bool) {

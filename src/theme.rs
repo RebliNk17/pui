@@ -379,6 +379,46 @@ pub fn caption(ui: &egui::Ui, text: impl Into<String>) -> egui::RichText {
         .extra_letter_spacing(1.0)
 }
 
+/// Crisp, single-row Quiet Mac badge chip (`corner_radius: 5`, exact `19px` height)
+/// that centers its text geometrically and never inflates parent row height.
+pub fn badge(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
+    let dark = ui.ctx().style().visuals.dark_mode;
+    let fill = color.gamma_multiply(if dark { 0.14 } else { 0.11 });
+    let stroke = color.gamma_multiply(if dark { 0.24 } else { 0.20 });
+    badge_custom(ui, label, color, fill, stroke)
+}
+
+pub fn badge_custom(
+    ui: &mut egui::Ui,
+    label: &str,
+    fg: Color32,
+    fill: Color32,
+    stroke: Color32,
+) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(10.5), fg);
+    let height = 19.0;
+    let pad_x = 6.5;
+    let width = (galley.size().x + pad_x * 2.0).max(20.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            5,
+            fill,
+            Stroke::new(0.75, stroke),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
