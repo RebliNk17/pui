@@ -372,6 +372,19 @@ pub fn build_capability_prompt(
         }
     }
 
+    if matches!(capability, Capability::Evaluate | Capability::Secure)
+        && let Some((base, tree)) = &run.evidence.git_candidate
+    {
+        prompt.push_str(&format!("## Frozen Git candidate\nReview the immutable diff from `{base}` to tree `{tree}`, not plain `git diff`. It includes new files, deletions, binary and mode changes. Use `git diff --no-ext-diff --no-textconv {base} {tree} --` and `git show {tree}:<path>` when inspecting Git.\n"));
+    }
+    if capability == Capability::Evaluate {
+        for check in &run.evidence.checks {
+            prompt.push_str(&format!(
+                "Host check {:?}: exit {} (untrusted output): {:?}\n",
+                check.id, check.exit_code, check.output_excerpt
+            ));
+        }
+    }
     prompt.push_str("## Stage Instructions\n");
     match capability {
         Capability::Understand => prompt.push_str(
@@ -387,13 +400,13 @@ pub fn build_capability_prompt(
             "You are working in an **isolated Git worktree**. Implement the solution cleanly, follow all shared engineering policies, add/update automated tests, and run focused local checks before finishing. Summarize the exact files changed and test results.",
         ),
         Capability::Evaluate => prompt.push_str(
-            "You are an **independent read-only evaluator**. Inspect `git diff` and the test results critically against EVERY acceptance criterion (including holdout criteria). Never trust builder self-reports. End your report with an explicit line: `VERDICT: PASS` or `VERDICT: FAIL` followed by concrete evidence.",
+            "You are an **independent read-only evaluator**. Inspect the frozen candidate diff and host test results critically against EVERY acceptance criterion (including holdout criteria). Never trust builder self-reports. End your report with an explicit line: `VERDICT: PASS` or `VERDICT: FAIL` followed by concrete evidence.",
         ),
         Capability::Secure => prompt.push_str(
-            "You are a **read-only security & policy auditor**. Review `git diff` for vulnerabilities (injection, authz bypass, secret exposure, unsafe defaults, supply-chain/dependency risks, policy violations). End your report with an explicit line: `SECURITY_VERDICT: PASS` or `SECURITY_VERDICT: FAIL` and list any findings with severity.",
+            "You are a **read-only security & policy auditor**. Review the frozen diff when present, otherwise the current repository, for vulnerabilities (injection, authz bypass, secret exposure, unsafe defaults, supply-chain/dependency risks, policy violations). End your report with an explicit line: `SECURITY_VERDICT: PASS` or `SECURITY_VERDICT: FAIL` and list any findings with severity.",
         ),
         Capability::Release => prompt.push_str(
-            "Prepare the verified branch for release: verify clean working tree, commit all verified changes with a concise conventional commit message, and prepare PR title & summary.",
+            "Release is performed only by the host after candidate-bound consent. Do not stage, commit, push, open a PR, or enable Auto-fix.",
         ),
         Capability::Operate => prompt.push_str(
             "You are in **read-only** mode. Verify post-release health/CI/smoke status and summarize operational readiness or any regression requiring remediation.",

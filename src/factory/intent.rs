@@ -81,10 +81,6 @@ impl Capability {
             | Self::Operate => "read-only",
         }
     }
-
-    pub fn is_mutating(self) -> bool {
-        matches!(self, Self::Build | Self::Release)
-    }
 }
 
 #[derive(

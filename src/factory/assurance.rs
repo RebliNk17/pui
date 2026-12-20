@@ -183,6 +183,9 @@ impl AssuranceScorecard {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EvidencePack {
+    /// Immutable Git objects used for the diff and independent review. Audit only, not launch authority.
+    #[serde(default)]
+    pub git_candidate: Option<(String, String)>,
     pub checks: Vec<CheckEvidence>,
     pub findings: Vec<SecurityFinding>,
     pub diff: DiffSummary,

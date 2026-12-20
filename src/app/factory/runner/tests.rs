@@ -1,6 +1,8 @@
 //! No external work: real scheduler + stub Pi RPC, in-memory Factory, no host jobs.
 use super::*;
 use crate::app::settings::PermissionMode;
+#[cfg(unix)]
+mod release;
 
 fn fixture() -> Pui {
     let mut app = Pui::new(
@@ -205,7 +207,7 @@ fn factory_does_not_read_stop_or_replay_stale_workers_or_late_host_results() {
         app.cancel_factory_run(&id);
         app.handle_factory_host_result(HostJobResult::WorktreeReady {
             run_id: id,
-            result: Ok(("/stale".into(), "stale".into())),
+            result: Err("stale result".into()),
         });
         assert_eq!(app.factory.store.runs[0].status, RunStatus::Cancelled);
         assert!(app.factory.store.runs[0].worktree.is_none());

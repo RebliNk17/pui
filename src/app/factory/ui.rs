@@ -2060,8 +2060,8 @@ impl Pui {
                             );
                         });
                         ui.add_space(10.0);
-                        ui.checkbox(&mut self.factory.draft.open_pr, "Open PR on Release");
-                        ui.checkbox(&mut self.factory.draft.enable_autofix, "Bind PR Auto-fix");
+                        ui.checkbox(&mut self.factory.draft.open_pr, "Push verified commit for manual PR review")
+                            .on_hover_text("Release asks before pushing the exact verified commit. Open the PR and enable Auto-fix separately after checking the remote SHA.");
                     });
                     ui.add_space(8.0);
 

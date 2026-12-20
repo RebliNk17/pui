@@ -3,9 +3,14 @@
 //! - Real Pi RPC background capability workers
 //! - Deterministic host check & diff security execution
 //! - Bounded self-healing repair loops & human gate approvals
-//! - Real branch commit / GitHub PR / Auto-fix release handoff
+//! - Candidate-bound local commit / exact-OID push with manual PR handoff
 use super::*;
 use crate::app::agents::FactoryWorkerOwner;
+use crate::workspace::{
+    factory_candidate::{Candidate, Lane},
+    push,
+};
+use std::sync::atomic::AtomicBool;
 
 #[cfg(test)]
 mod tests;
@@ -919,7 +924,35 @@ impl Pui {
                     );
                     continue;
                 }
-                self.finish_factory_agent_stage(&run_id, stage_idx, failure, artifact);
+                let cap = self
+                    .factory
+                    .store
+                    .runs
+                    .iter()
+                    .find(|r| r.id == run_id)
+                    .and_then(FactoryRun::current_capability);
+                if failure.is_none()
+                    && matches!(cap, Some(Capability::Evaluate | Capability::Secure))
+                    && let Some(candidate) = self.agents.factory_runs[&run_id].candidate.clone()
+                {
+                    let run_idx = self
+                        .factory
+                        .store
+                        .runs
+                        .iter()
+                        .position(|r| r.id == run_id)
+                        .unwrap();
+                    self.start_factory_inspection(run_idx, stage_idx, move |run_id| {
+                        HostJobResult::ReviewChecked {
+                            run_id,
+                            stage_idx,
+                            artifact,
+                            result: candidate.verify(),
+                        }
+                    });
+                } else {
+                    self.finish_factory_agent_stage(&run_id, stage_idx, failure, artifact);
+                }
             }
         }
 
@@ -1173,7 +1206,16 @@ impl Pui {
     fn handle_factory_host_result(&mut self, job: HostJobResult) {
         let destination = match &job {
             HostJobResult::WorktreeReady { run_id, .. } => Some((run_id, None)),
-            HostJobResult::ChecksDone {
+            HostJobResult::CandidateReady {
+                run_id, stage_idx, ..
+            }
+            | HostJobResult::ReviewChecked {
+                run_id, stage_idx, ..
+            }
+            | HostJobResult::ReleasePlanReady {
+                run_id, stage_idx, ..
+            }
+            | HostJobResult::ChecksDone {
                 run_id, stage_idx, ..
             }
             | HostJobResult::ReleaseDone {
@@ -1206,9 +1248,10 @@ impl Pui {
                     return;
                 };
                 match result {
-                    Ok((wt_path, branch)) => {
-                        run.worktree = Some(wt_path);
-                        run.branch = Some(branch);
+                    Ok(lane) => {
+                        run.worktree = Some(lane.root.clone());
+                        run.branch = Some(lane.branch.clone());
+                        self.agents.factory_runs.get_mut(&run_id).unwrap().lane = Some(lane);
                         self.advance_factory_run(&run_id, true);
                     }
                     Err(err) => {
@@ -1234,13 +1277,60 @@ impl Pui {
                 }
                 self.factory.persist();
             }
+            HostJobResult::CandidateReady {
+                run_id,
+                stage_idx,
+                result,
+            } => {
+                match result {
+                    Ok(candidate) => {
+                        self.agents.factory_runs.get_mut(&run_id).unwrap().candidate =
+                            Some(candidate);
+                        self.execute_factory_stage(&run_id, stage_idx, None);
+                    }
+                    Err(err) => self.interrupt_factory_run(&run_id, &err),
+                }
+                self.factory.persist();
+            }
+            HostJobResult::ReviewChecked {
+                run_id,
+                stage_idx,
+                artifact,
+                result,
+            } => match result {
+                Ok(()) => self.finish_factory_agent_stage(&run_id, stage_idx, None, artifact),
+                Err(err) => self.interrupt_factory_run(&run_id, &err),
+            },
+            HostJobResult::ReleasePlanReady {
+                run_id,
+                stage_idx,
+                result,
+            } => {
+                match result {
+                    Ok(target) => {
+                        self.agents
+                            .factory_runs
+                            .get_mut(&run_id)
+                            .unwrap()
+                            .release_plan = Some(target);
+                        self.execute_factory_stage(&run_id, stage_idx, None);
+                    }
+                    Err(err) => self.interrupt_factory_run(&run_id, &err),
+                }
+                self.factory.persist();
+            }
             HostJobResult::ChecksDone {
                 run_id,
                 stage_idx,
-                checks,
-                diff,
-                findings,
+                result,
             } => {
+                let (checks, diff, findings) = match result {
+                    Ok(evidence) => evidence,
+                    Err(err) => {
+                        self.interrupt_factory_run(&run_id, &err);
+                        return;
+                    }
+                };
                 let Some(run_idx) = self.factory.store.runs.iter().position(|r| r.id == run_id)
                 else {
                     return;
@@ -1264,6 +1354,10 @@ impl Pui {
                     .join("; ");
 
                 let run = &mut self.factory.store.runs[run_idx];
+                run.evidence.git_candidate = self.agents.factory_runs[&run_id]
+                    .candidate
+                    .as_ref()
+                    .map(|c| (c.lane.head.clone(), c.tree.clone()));
                 run.evidence.checks = checks;
                 run.evidence.diff = diff;
                 run.evidence.findings = findings;
@@ -1308,7 +1402,6 @@ impl Pui {
             HostJobResult::ReleaseDone {
                 run_id,
                 stage_idx,
-                enable_autofix,
                 result,
             } => {
                 let Some(run_idx) = self.factory.store.runs.iter().position(|r| r.id == run_id)
@@ -1318,11 +1411,8 @@ impl Pui {
                 let intent_id = self.factory.store.runs[run_idx].intent_id.clone();
 
                 match result {
-                    Ok((summary, pr_url)) => {
+                    Ok(summary) => {
                         let run = &mut self.factory.store.runs[run_idx];
-                        if let Some(url) = &pr_url {
-                            run.pr_url = Some(url.clone());
-                        }
                         run.stages[stage_idx].status = StageStatus::Passed;
                         run.stages[stage_idx].finished_at = Some(now);
                         run.stages[stage_idx].summary = summary.clone();
@@ -1335,24 +1425,6 @@ impl Pui {
                             Some(intent_id),
                             Some(Capability::Release),
                         );
-                        if let Some(url) = pr_url
-                            && enable_autofix
-                        {
-                            let active = self.agents.factory_runs[&run_id].source.clone();
-                            let result = self
-                                .pr_control(&active, &json!({ "action": "pr_bind", "url": url }))
-                                .and_then(|_| {
-                                    self.pr_control(
-                                        &active,
-                                        &json!({ "action": "pr_autofix", "enabled": true }),
-                                    )
-                                });
-                            if let Err(err) = result {
-                                self.factory.error = Some(format!(
-                                    "Release succeeded, but Auto-fix was not enabled: {err}"
-                                ));
-                            }
-                        }
                         self.advance_factory_run(&run_id, false);
                     }
                     Err(err) => {
@@ -1695,7 +1767,13 @@ impl Pui {
             self.interrupt_factory_run(run_id, &format!("The configured permissions do not allow the {} stage. No stage action was dispatched.", cap.label()));
             return;
         }
-        let needs_worktree = cap.is_mutating()
+        if cap == Capability::Build {
+            let context = self.agents.factory_runs.get_mut(run_id).unwrap();
+            context.candidate = None;
+            context.release_plan = None;
+            self.factory.store.runs[run_idx].evidence.git_candidate = None;
+        }
+        let needs_worktree = (cap == Capability::Build || cap == Capability::Evaluate)
             && self.factory.store.runs[run_idx].worktree.is_none()
             && !self.factory.pending_host_runs.contains(run_id);
 
@@ -1743,13 +1821,32 @@ impl Pui {
                         checks.push((format!("CTX-{}", idx + 1), cmd.clone()));
                     }
                 }
-                let cwd = self.factory.store.runs[run_idx]
-                    .worktree
-                    .clone()
-                    .unwrap_or(repo);
+                let context = &self.agents.factory_runs[run_id];
+                let Some(lane) = context.lane.clone() else {
+                    self.interrupt_factory_run(
+                        run_id,
+                        "Missing Factory lane identity. No checks were executed.",
+                    );
+                    return;
+                };
+                let Some(candidate) = context.candidate.clone() else {
+                    self.start_factory_inspection(run_idx, stage_idx, move |run_id| {
+                        HostJobResult::CandidateReady {
+                            run_id,
+                            stage_idx,
+                            result: Candidate::capture(&lane),
+                        }
+                    });
+                    return;
+                };
+                let cwd = &candidate.lane.root;
                 if !checks.is_empty() {
                     let details = format!(
-                        "Run these exact shell checks in {cwd:?}:\n{}",
+                        "Run these exact shell checks in {cwd:?}, branch {:?}, base {}, tree {}, source SHA-256 {}:\n{}",
+                        candidate.lane.branch,
+                        candidate.lane.head,
+                        candidate.tree,
+                        candidate.fingerprint,
                         checks
                             .iter()
                             .map(|(_, cmd)| format!("{cmd:?}"))
@@ -1774,19 +1871,11 @@ impl Pui {
                 let ctx = self.ctx.clone();
                 let run_id = run_id.to_owned();
                 std::thread::spawn(move || {
-                    let check_results: Vec<CheckEvidence> = checks
-                        .into_iter()
-                        .map(|(id, cmd)| run_shell_check(&cwd, &id, &cmd))
-                        .collect();
-                    let (diff_text, diff_summary) = collect_git_diff(&cwd, &policy);
-                    let findings =
-                        assurance::scan_diff_for_security(&diff_text, &diff_summary, &policy);
+                    let result = evaluate_candidate(&candidate, &checks, &policy);
                     let _ = tx.send(HostJobResult::ChecksDone {
                         run_id,
                         stage_idx,
-                        checks: check_results,
-                        diff: diff_summary,
-                        findings,
+                        result,
                     });
                     ctx.request_repaint();
                 });
@@ -1803,41 +1892,62 @@ impl Pui {
                 let Some(intent) = intent else {
                     return;
                 };
-                let cwd = self.factory.store.runs[run_idx]
-                    .worktree
+                let context = &self.agents.factory_runs[run_id];
+                let Some(candidate) = context.candidate.clone().filter(|c| {
+                    let run = &self.factory.store.runs[run_idx];
+                    run.evidence.git_candidate.as_ref()
+                        == Some(&(c.lane.head.clone(), c.tree.clone()))
+                        && run.worktree.as_ref() == Some(&c.lane.root)
+                        && run.branch.as_ref() == Some(&c.lane.branch)
+                        && run.stages[..stage_idx]
+                            .iter()
+                            .rev()
+                            .take_while(|s| s.capability != Capability::Build)
+                            .any(|s| {
+                                s.capability == Capability::Evaluate
+                                    && s.status == StageStatus::Passed
+                                    && explicit_pass(&s.artifact, "VERDICT")
+                            })
+                        && run.evidence.checks.iter().all(|check| check.passed)
+                }) else {
+                    self.interrupt_factory_run(run_id, "Release requires a passing Evaluate stage for this exact Factory lane. Start a new run; nothing was staged or published.");
+                    return;
+                };
+                let message = format!("feat(factory): {}", intent.title);
+                let want_push = intent.open_pr_on_release;
+                let Some(plan) = context
+                    .release_plan
                     .clone()
-                    .unwrap_or_else(|| intent.repo.clone());
-                let branch = self.factory.store.runs[run_idx]
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| format!("factory/{run_id}"));
-                let msg = format!("feat(factory): {}", intent.title);
+                    .filter(|plan| plan.message == message && plan.target.is_some() == want_push)
+                else {
+                    self.start_factory_inspection(run_idx, stage_idx, move |run_id| {
+                        HostJobResult::ReleasePlanReady {
+                            run_id,
+                            stage_idx,
+                            result: prepare_release_plan(&candidate, message, want_push),
+                        }
+                    });
+                    return;
+                };
                 let mut details = format!(
-                    "Release from {cwd:?} on branch {branch:?}: if changed, stage all files (git add -A) and git commit -m {msg:?}."
+                    "Publish verified commit {} in {:?} on {:?}. Parent {}, tree {}, source SHA-256 {}. Message: {:?}. No hooks or signing.\nVerified paths: {:?}",
+                    plan.oid,
+                    candidate.lane.root,
+                    candidate.lane.branch,
+                    candidate.lane.head,
+                    candidate.tree,
+                    candidate.fingerprint,
+                    plan.message,
+                    self.factory.store.runs[run_idx].evidence.diff.changed_files
                 );
-                if intent.open_pr_on_release {
-                    details.push_str(&format!(" Then git push -u origin {branch:?} and create a GitHub PR titled {:?} with the intent objective and scorecard.", intent.title));
-                    if intent.enable_pr_autofix {
-                        details
-                            .push_str(" Bind the PR and enable Auto-fix for the originating chat.");
-                    }
+                if let Some(t) = &plan.target {
+                    details.push_str(&format!("\nPush only commit {} (no force) to {:?} at {:?}. Review and open the PR manually; no PR or Auto-fix will be started.", plan.oid, t.destination, t.endpoint));
                 }
                 if !self.host_actions_allowed(run_idx, stage_idx, details, approved_host)
                     || cfg!(test)
                 {
                     return;
                 }
-                let scorecard = self.factory.store.runs[run_idx].evidence.scorecard.clone();
-                let checks_summary = format!(
-                    "{}/{} checks passed",
-                    self.factory.store.runs[run_idx]
-                        .evidence
-                        .checks
-                        .iter()
-                        .filter(|c| c.passed)
-                        .count(),
-                    self.factory.store.runs[run_idx].evidence.checks.len()
-                );
                 self.factory.pending_host_runs.insert(run_id.to_owned());
                 let stage = &mut self.factory.store.runs[run_idx].stages[stage_idx];
                 stage.status = StageStatus::Running;
@@ -1848,12 +1958,10 @@ impl Pui {
                 let ctx = self.ctx.clone();
                 let run_id = run_id.to_owned();
                 std::thread::spawn(move || {
-                    let res =
-                        execute_release_job(&cwd, &branch, &intent, &scorecard, &checks_summary);
+                    let res = execute_release_job(&candidate, plan);
                     let _ = tx.send(HostJobResult::ReleaseDone {
                         run_id,
                         stage_idx,
-                        enable_autofix: intent.enable_pr_autofix,
                         result: res,
                     });
                     ctx.request_repaint();
@@ -1908,6 +2016,26 @@ impl Pui {
         }
     }
 
+    fn start_factory_inspection(
+        &mut self,
+        run_idx: usize,
+        stage_idx: usize,
+        job: impl FnOnce(String) -> HostJobResult + Send + 'static,
+    ) {
+        let run = &mut self.factory.store.runs[run_idx];
+        let id = run.id.clone();
+        run.stages[stage_idx].status = StageStatus::Running;
+        run.stages[stage_idx].summary = "Inspecting the local Git candidate…".into();
+        self.factory.pending_host_runs.insert(id.clone());
+        let (tx, rx) = mpsc::channel();
+        self.factory.host_rx.push((Some(id.clone()), rx));
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(job(id));
+            ctx.request_repaint();
+        });
+    }
+
     fn launch_capability_agent(&mut self, run_id: &str, stage_idx: usize) {
         let Some(run_idx) = self.factory.store.runs.iter().position(|r| r.id == run_id) else {
             return;
@@ -1945,7 +2073,13 @@ impl Pui {
             context_bundle.push_str(&memories);
         }
         let prompt = orchestrator::build_capability_prompt(&intent, &run, cap, &context_bundle);
-        let work_cwd = run.worktree.clone().unwrap_or_else(|| intent.repo.clone());
+        let work_cwd = self
+            .agents
+            .factory_runs
+            .get(run_id)
+            .and_then(|ctx| ctx.lane.as_ref())
+            .map(|lane| lane.root.clone())
+            .unwrap_or_else(|| intent.repo.clone());
         let access = if cap == Capability::Build {
             "workspace"
         } else {
@@ -2034,51 +2168,19 @@ fn slugify(input: &str) -> String {
     }
 }
 
-fn provision_factory_worktree(
-    repo: &Path,
-    run_id: &str,
-    title: &str,
-) -> Result<(PathBuf, String), String> {
+fn provision_factory_worktree(repo: &Path, run_id: &str, title: &str) -> Result<Lane, String> {
     let branch = format!(
         "factory/{}-{}",
         slugify(title),
         &run_id[run_id.len().saturating_sub(6)..]
     );
-    let is_git = Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(repo)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !is_git {
-        return Err("Factory cannot provision an isolated Git worktree for this directory; the source was not modified.".into());
-    }
     let base = dirs::data_local_dir()
         .map(|d| d.join("pui").join("worktrees"))
         .unwrap_or_else(|| std::env::temp_dir().join("pui-factory-worktrees"));
     std::fs::create_dir_all(&base)
         .map_err(|e| format!("Cannot create worktrees directory: {e}"))?;
     let wt = base.join(format!("factory-{run_id}"));
-    let out = Command::new("git")
-        .args([
-            "worktree",
-            "add",
-            "-b",
-            &branch,
-            &wt.to_string_lossy(),
-            "HEAD",
-        ])
-        .current_dir(repo)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to spawn git worktree add: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(format!("git worktree add failed: {stderr}"));
-    }
-    Ok((wt, branch))
+    Lane::provision(repo, &wt, &branch)
 }
 
 fn run_shell_check(cwd: &Path, id: &str, command: &str) -> CheckEvidence {
@@ -2174,182 +2276,76 @@ fn run_shell_check(cwd: &Path, id: &str, command: &str) -> CheckEvidence {
     }
 }
 
-fn collect_git_diff(
-    cwd: &Path,
+fn evaluate_candidate(
+    candidate: &Candidate,
+    checks: &[(String, String)],
     policy: &crate::factory::governance::GovernancePolicy,
-) -> (String, DiffSummary) {
-    let mut summary = DiffSummary::default();
-    let numstat = Command::new("git")
-        .args(["diff", "--numstat", "HEAD"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output();
-    if let Ok(out) = numstat
-        && out.status.success()
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() >= 3 {
-                summary.lines_added += parts[0].parse::<usize>().unwrap_or(0);
-                summary.lines_removed += parts[1].parse::<usize>().unwrap_or(0);
-                summary.changed_files.push(parts[2].to_owned());
-            }
-        }
+) -> Result<CandidateChecks, String> {
+    candidate.verify()?;
+    let mut evidence = Vec::new();
+    for (id, cmd) in checks {
+        evidence.push(run_shell_check(&candidate.lane.root, id, cmd));
+        candidate.verify()?;
     }
-    // Also capture untracked files so blast-radius & protected-path checks see new files.
-    if let Ok(out) = Command::new("git")
-        .args(["ls-files", "--others", "--exclude-standard"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        && out.status.success()
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !summary.changed_files.iter().any(|f| f == trimmed) {
-                summary.changed_files.push(trimmed.to_owned());
-            }
-        }
+    let (patch, files) = candidate.diff()?;
+    let mut diff = DiffSummary::default();
+    for (path, added, removed) in files {
+        diff.changed_files.push(path);
+        diff.lines_added += added;
+        diff.lines_removed += removed;
     }
-    summary.files_changed = summary.changed_files.len();
-    summary.protected_files_touched = policy.matched_protected_paths(&summary.changed_files);
-
-    let diff_text = Command::new("git")
-        .args(["diff", "HEAD"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            let raw = String::from_utf8_lossy(&o.stdout);
-            crate::factory::context::truncate_utf8(&raw, 128 * 1024)
-        })
-        .unwrap_or_default();
-    (diff_text, summary)
+    diff.files_changed = diff.changed_files.len();
+    diff.protected_files_touched = policy.matched_protected_paths(&diff.changed_files);
+    let findings = assurance::scan_diff_for_security(&patch, &diff, policy);
+    Ok((evidence, diff, findings))
 }
 
-fn execute_release_job(
-    cwd: &Path,
-    branch: &str,
-    intent: &crate::factory::intent::Intent,
-    scorecard: &crate::factory::assurance::AssuranceScorecard,
-    checks_summary: &str,
-) -> Result<(String, Option<String>), String> {
-    // 1. Stage & commit if there are uncommitted edits inside the isolated worktree.
-    let status = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("git status failed: {e}"))?;
-    if !String::from_utf8_lossy(&status.stdout).trim().is_empty() {
-        let add = Command::new("git")
-            .args(["add", "-A"])
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("git add failed: {e}"))?;
-        if !add.status.success() {
-            return Err(format!(
-                "git add failed: {}",
-                String::from_utf8_lossy(&add.stderr).trim()
-            ));
-        }
-        let msg = format!("feat(factory): {}", intent.title);
-        let commit = Command::new("git")
-            .args(["commit", "-m", &msg])
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("git commit failed: {e}"))?;
-        if !commit.status.success() {
-            return Err(format!(
-                "git commit failed: {}",
-                String::from_utf8_lossy(&commit.stderr).trim()
-            ));
-        }
+fn reviewed_target(candidate: &Candidate) -> Result<push::Snapshot, String> {
+    let branch = format!("refs/heads/{}", candidate.lane.branch);
+    let target = push::prepare_target(
+        &candidate.lane.root,
+        Some(("origin", &branch)),
+        &AtomicBool::new(false),
+    )?;
+    if target.branch != branch || target.head != candidate.lane.head {
+        return Err("Factory push branch/HEAD changed; no push authorized.".into());
     }
+    Ok(target)
+}
 
-    if !intent.open_pr_on_release {
-        return Ok((
-            format!("Verified branch `{branch}` committed locally"),
-            None,
-        ));
-    }
+fn prepare_release_plan(
+    candidate: &Candidate,
+    message: String,
+    want_push: bool,
+) -> Result<FactoryReleasePlan, String> {
+    let target = want_push.then(|| reviewed_target(candidate)).transpose()?;
+    let oid = candidate.prepare_commit(&message)?;
+    Ok(FactoryReleasePlan {
+        oid,
+        message,
+        target,
+    })
+}
 
-    let mut push_cmd = Command::new("git");
-    if let Some(path) = rpc::child_path() {
-        push_cmd.env("PATH", path);
+fn execute_release_job(candidate: &Candidate, plan: FactoryReleasePlan) -> Result<String, String> {
+    let FactoryReleasePlan { oid, target, .. } = plan;
+    if let Some(expected) = &target
+        && reviewed_target(candidate)? != *expected
+    {
+        return Err("Push destination changed since consent. No release attempted.".into());
     }
-    let push = push_cmd
-        .args(["push", "-u", "origin", branch])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("git push failed: {e}"))?;
-    if !push.status.success() {
-        return Err(format!(
-            "git push failed: {}",
-            String::from_utf8_lossy(&push.stderr).trim()
-        ));
+    candidate.publish(&oid)?;
+    if let Some(mut target) = target {
+        target.head = oid.clone(); // NEVER resolve a mutable branch as the push refspec
+        push::apply_signed(target, false, false, false, 30, 30, &AtomicBool::new(false))
+            .map_err(|err| format!("Verified commit {oid} is local. {err}"))?;
+        Ok(format!(
+            "Pushed verified commit {oid}. Confirm this SHA before manually opening a PR; Auto-fix is off."
+        ))
+    } else {
+        Ok(format!(
+            "Verified commit {oid} on local branch {}.",
+            candidate.lane.branch
+        ))
     }
-
-    let body = format!(
-        "## Executable Intent\n{}\n\n## Pui Software Factory Assurance Scorecard\n\
-         - **Quality**: {} ({})\n\
-         - **Security**: {} ({})\n\
-         - **Architecture**: {} ({})\n\
-         - **Policy**: {} ({})\n\
-         - **Budget**: {} ({})\n\
-         - **Checks**: {checks_summary}\n",
-        intent.objective,
-        scorecard.quality.status.label(),
-        scorecard.quality.summary,
-        scorecard.security.status.label(),
-        scorecard.security.summary,
-        scorecard.architecture.status.label(),
-        scorecard.architecture.summary,
-        scorecard.policy.status.label(),
-        scorecard.policy.summary,
-        scorecard.budget.status.label(),
-        scorecard.budget.summary,
-    );
-
-    let mut gh_cmd = Command::new("gh");
-    if let Some(path) = rpc::child_path() {
-        gh_cmd.env("PATH", path);
-    }
-    let pr = gh_cmd
-        .args([
-            "pr",
-            "create",
-            "--title",
-            &intent.title,
-            "--body",
-            &body,
-            "--head",
-            branch,
-        ])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("gh pr create failed: {e}"))?;
-    if !pr.status.success() {
-        return Err(format!(
-            "gh pr create failed: {}",
-            String::from_utf8_lossy(&pr.stderr).trim()
-        ));
-    }
-    let url = String::from_utf8_lossy(&pr.stdout)
-        .lines()
-        .rev()
-        .find(|l| l.trim().starts_with("https://"))
-        .map(|l| l.trim().to_owned());
-    Ok((
-        url.as_ref()
-            .map(|u| format!("Opened PR {u}"))
-            .unwrap_or_else(|| format!("Pushed `{branch}`")),
-        url,
-    ))
 }

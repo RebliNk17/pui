@@ -17,6 +17,9 @@ pub(super) enum FactoryWorkerOwner {
 pub(super) struct FactoryLaunchContext {
     pub source: String,
     pub pending_host_consent: Option<(usize, String)>,
+    pub lane: Option<crate::workspace::factory_candidate::Lane>,
+    pub candidate: Option<crate::workspace::factory_candidate::Candidate>,
+    pub release_plan: Option<factory::FactoryReleasePlan>,
     permission: settings::PermissionMode,
     model: Option<String>,
 }
@@ -1742,6 +1745,9 @@ impl Pui {
             permission: self.agent_settings(source).permission,
             source: source.into(),
             pending_host_consent: None,
+            lane: None,
+            candidate: None,
+            release_plan: None,
             model: (!state.provider.trim().is_empty() && !state.model.trim().is_empty())
                 .then(|| format!("{}/{}", state.provider.trim(), state.model.trim())),
         };

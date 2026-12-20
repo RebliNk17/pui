@@ -106,7 +106,6 @@ pub(in crate::app) struct IntentDraft {
     pub budget_usd: String,
     pub max_repairs: u8,
     pub open_pr: bool,
-    pub enable_autofix: bool,
     pub operate_command: String,
     pub error: Option<String>,
 }
@@ -126,7 +125,6 @@ impl IntentDraft {
             budget_usd: format!("{default_budget:.2}"),
             max_repairs: 2,
             open_pr: true,
-            enable_autofix: false,
             checks_lines: default_checks.join("\n"),
             ..Default::default()
         };
@@ -257,23 +255,43 @@ impl BlueprintDraft {
     }
 }
 
+type CandidateChecks = (Vec<CheckEvidence>, DiffSummary, Vec<SecurityFinding>);
+#[derive(Clone)]
+pub(in crate::app) struct FactoryReleasePlan {
+    pub oid: String,
+    pub message: String,
+    pub target: Option<crate::workspace::push::Snapshot>,
+}
 pub(in crate::app) enum HostJobResult {
     WorktreeReady {
         run_id: String,
-        result: Result<(PathBuf, String), String>,
+        result: Result<crate::workspace::factory_candidate::Lane, String>,
+    },
+    CandidateReady {
+        run_id: String,
+        stage_idx: usize,
+        result: Result<crate::workspace::factory_candidate::Candidate, String>,
     },
     ChecksDone {
         run_id: String,
         stage_idx: usize,
-        checks: Vec<CheckEvidence>,
-        diff: DiffSummary,
-        findings: Vec<SecurityFinding>,
+        result: Result<CandidateChecks, String>,
+    },
+    ReviewChecked {
+        run_id: String,
+        stage_idx: usize,
+        artifact: String,
+        result: Result<(), String>,
+    },
+    ReleasePlanReady {
+        run_id: String,
+        stage_idx: usize,
+        result: Result<FactoryReleasePlan, String>,
     },
     ReleaseDone {
         run_id: String,
         stage_idx: usize,
-        enable_autofix: bool,
-        result: Result<(String, Option<String>), String>,
+        result: Result<String, String>,
     },
     OperateDone {
         run_id: String,
@@ -658,7 +676,6 @@ impl Pui {
         intent.autonomy = self.factory.draft.autonomy;
         intent.max_repairs = self.factory.draft.max_repairs;
         intent.open_pr_on_release = self.factory.draft.open_pr;
-        intent.enable_pr_autofix = self.factory.draft.enable_autofix;
         if !self.factory.draft.operate_command.trim().is_empty() {
             intent.operate_command = Some(self.factory.draft.operate_command.trim().to_owned());
         }

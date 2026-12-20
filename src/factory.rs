@@ -350,6 +350,7 @@ impl FactoryStore {
         r1.stages[6].status = StageStatus::WaitingHuman;
         r1.total_cost_usd = 1.68;
         r1.evidence = EvidencePack {
+            git_candidate: None,
             checks: vec![
                 CheckEvidence {
                     id: "AC-1".into(),
