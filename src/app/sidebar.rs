@@ -85,6 +85,12 @@ enum Action {
     SplitSession(usize),
     Agent(String),
     SplitAgent(String),
+    SendToFactory {
+        title: String,
+        cwd: PathBuf,
+        path: Option<PathBuf>,
+        agent_id: Option<String>,
+    },
     NewChat(PathBuf),
     Task(String, Option<String>),
     Saved(PathBuf, PathBuf),
@@ -531,6 +537,14 @@ impl Pui {
                 Action::SplitSession(index) if !self.demo => {
                     self.open_session_in_split(self.sessions[index].clone());
                 }
+                Action::SendToFactory {
+                    title,
+                    cwd,
+                    path,
+                    agent_id,
+                } => {
+                    self.send_session_to_factory(title, cwd, path, agent_id);
+                }
                 Action::NewChat(folder) => self.start_chat_in(folder),
                 Action::Delete(target) => self.request_delete(target),
                 Action::Task(task, run) => {
@@ -937,6 +951,25 @@ impl Pui {
                                         action = Some(Action::SplitSession(*idx));
                                         ui.close();
                                     }
+                                }
+                                if ui
+                                    .button("Send to Software Factory")
+                                    .on_hover_text(
+                                        "Turn this session into an executable Software Factory intent (with option to archive the original chat)",
+                                    )
+                                    .clicked()
+                                {
+                                    let agent_id = match &branch.target {
+                                        sidebar_tree::Target::Agent(id) => Some(id.clone()),
+                                        _ => None,
+                                    };
+                                    action = Some(Action::SendToFactory {
+                                        title: branch.title.clone(),
+                                        cwd: branch.cwd.clone(),
+                                        path: branch.path.clone(),
+                                        agent_id,
+                                    });
+                                    ui.close();
                                 }
                                 if let Some(path) = &branch.path {
                                     let prefs_path = self.chat_prefs_path(path);
@@ -1461,6 +1494,21 @@ impl Pui {
                 .clicked()
             {
                 action = Some(Action::SplitSession(index));
+                ui.close();
+            }
+            if ui
+                .button("Send to Software Factory")
+                .on_hover_text(
+                    "Turn this session into an executable Software Factory intent (with option to archive the original chat)",
+                )
+                .clicked()
+            {
+                action = Some(Action::SendToFactory {
+                    title: title.clone(),
+                    cwd: s.cwd.clone(),
+                    path: Some(path.clone()),
+                    agent_id: node.map(|n| n.id.clone()),
+                });
                 ui.close();
             }
             if menu_keys::button(ui, "Rename", egui::Key::R, shortcut) {

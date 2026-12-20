@@ -1508,6 +1508,29 @@ impl Pui {
                         ui.label(RichText::new(err).size(11.5).color(colors.red));
                     }
 
+                    if let Some(src) = &self.factory.draft.source_session {
+                        let repo_display = self
+                            .factory
+                            .draft
+                            .target_repo
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| self.prefs.cwd.display().to_string());
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            status_pill(ui, "From session", colors.blue);
+                            ui.label(
+                                RichText::new(format!("Target repo: {repo_display}"))
+                                    .size(11.0)
+                                    .color(colors.muted),
+                            );
+                            ui.checkbox(
+                                &mut self.factory.draft.archive_source_session,
+                                "Archive original session when submitted",
+                            );
+                        });
+                        let _ = src;
+                    }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if action_pill(ui, "Launch in factory now", colors.green, true, true)
@@ -3289,5 +3312,68 @@ mod tests {
         // Second identical poll must NOT enqueue a duplicate intent.
         app.apply_pr_detail_update(&agent, failing_detail);
         assert_eq!(app.factory.store.intents.len(), 1);
+    }
+
+    #[test]
+    fn sending_session_to_factory_extracts_jsonl_context_targets_repo_and_archives_on_submit() {
+        let tmp =
+            std::env::temp_dir().join(format!("pui-session-to-factory-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let jsonl = tmp.join("chat.jsonl");
+        std::fs::write(
+            &jsonl,
+            concat!(
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"Fix flaky webhook retry race condition"}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Root cause is an unlocked retry counter in src/webhooks.rs."}]}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = Pui::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            crate::Options {
+                demo: false,
+                ..Default::default()
+            },
+        );
+        let pref_key = app.chat_prefs_path(&jsonl);
+        app.prefs.chats.entry(pref_key.clone()).or_default().pinned = true;
+
+        app.send_session_to_factory(
+            "Webhook retry race".into(),
+            tmp.clone(),
+            Some(jsonl.clone()),
+            None,
+        );
+        assert!(app.factory.open);
+        assert_eq!(app.factory.tab, FactoryTab::Queue);
+        assert!(app.factory.draft.open);
+        assert_eq!(app.factory.draft.title, "Webhook retry race");
+        assert!(
+            app.factory
+                .draft
+                .objective
+                .contains("Fix flaky webhook retry race condition")
+        );
+        assert!(
+            app.factory
+                .draft
+                .raw_intake
+                .contains("unlocked retry counter")
+        );
+        assert!(app.factory.draft.archive_source_session);
+
+        // Submitting moves it cleanly: creates Intent for `tmp` repo and archives+unpins original chat.
+        app.submit_factory_intent(false).unwrap();
+        assert_eq!(app.factory.store.intents.len(), 1);
+        assert_eq!(app.factory.store.intents[0].repo, tmp);
+        let meta = app.prefs.chats.get(&pref_key).unwrap();
+        assert!(meta.archived);
+        assert!(!meta.pinned);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

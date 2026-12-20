@@ -39,6 +39,10 @@ const LOCAL: &[(&str, &str)] = &[
         "Browse and 1-click install MCP servers, skills, hooks & personas",
     ),
     (
+        "factory",
+        "Send this chat to Software Factory Intent Studio (or open Factory)",
+    ),
+    (
         "teleport",
         "Teleport this session + branch/diff to Cloud or a portable bundle",
     ),
@@ -618,6 +622,26 @@ impl Pui {
             "marketplace" => {
                 self.settings_view.select("Marketplace");
                 self.settings_open = true;
+            }
+            "factory" => {
+                if self.state.messages.is_empty() {
+                    self.open_factory();
+                } else {
+                    let title = self
+                        .state
+                        .chat_title()
+                        .unwrap_or_else(|| self.state.session_name.clone());
+                    let title = if title.trim().is_empty() {
+                        "Chat intent".into()
+                    } else {
+                        title
+                    };
+                    let cwd = self.prefs.cwd.clone();
+                    let path = self.state.session_file.as_ref().map(PathBuf::from);
+                    let agent_id =
+                        (!self.agents.active.is_empty()).then(|| self.agents.active.clone());
+                    self.send_session_to_factory(title, cwd, path, agent_id);
+                }
             }
             "teleport" => self.open_teleport_modal(),
             "compact" => self.send(json!({"type":"compact","customInstructions":args})),

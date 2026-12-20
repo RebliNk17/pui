@@ -85,6 +85,9 @@ pub(in crate::app) struct IntentDraft {
     pub open: bool,
     pub raw_intake: String,
     pub refining_agent: Option<String>,
+    pub source_session: Option<PathBuf>,
+    pub target_repo: Option<PathBuf>,
+    pub archive_source_session: bool,
     pub title: String,
     pub objective: String,
     pub constraints: String,
@@ -416,13 +419,122 @@ impl Pui {
         }
     }
 
+    /// Extracts real conversation context from a sidebar session (live or saved `.jsonl`)
+    /// and opens Software Factory → Intent Studio pre-populated so the user can review,
+    /// structure with AI, and optionally archive the original session when submitted.
+    pub(in crate::app) fn send_session_to_factory(
+        &mut self,
+        title: String,
+        cwd: PathBuf,
+        path: Option<PathBuf>,
+        agent_id: Option<String>,
+    ) {
+        let target_repo = if cwd.is_dir() {
+            cwd
+        } else {
+            self.prefs.cwd.clone()
+        };
+        if !self.demo
+            && self.factory.store.context_for(&target_repo).is_none()
+            && target_repo.is_dir()
+        {
+            let (arch, checks) = context::scan_repository(&target_repo);
+            let now = crate::factory::now_secs();
+            let pack = self.factory.store.context_for_mut(&target_repo);
+            pack.architecture = arch;
+            pack.default_checks = checks;
+            pack.last_scanned_at = Some(now);
+            let _ = pack.load_from_repo(&target_repo);
+        }
+
+        // Gather messages from live active/parked state first, else read from `.jsonl` on disk.
+        let live_messages: Option<Vec<(String, String)>> = agent_id
+            .as_deref()
+            .and_then(|aid| {
+                if aid == self.agents.active {
+                    Some(&self.state.messages)
+                } else {
+                    self.agents.parked.get(aid).map(|c| &c.state.messages)
+                }
+            })
+            .or_else(|| {
+                let p = path.as_deref()?;
+                if self
+                    .state
+                    .session_file
+                    .as_deref()
+                    .is_some_and(|sf| sidebar_tree::same_path(Path::new(sf), p))
+                {
+                    Some(&self.state.messages)
+                } else {
+                    self.agents
+                        .parked
+                        .values()
+                        .find(|c| {
+                            c.state
+                                .session_file
+                                .as_deref()
+                                .is_some_and(|sf| sidebar_tree::same_path(Path::new(sf), p))
+                        })
+                        .map(|c| &c.state.messages)
+                }
+            })
+            .filter(|msgs| !msgs.is_empty())
+            .map(|msgs| {
+                msgs.iter()
+                    .filter(|m| {
+                        matches!(m.role.as_str(), "user" | "assistant") && !m.text.trim().is_empty()
+                    })
+                    .map(|m| (m.role.clone(), m.text.clone()))
+                    .collect()
+            });
+
+        let messages = live_messages.unwrap_or_else(|| {
+            path.as_deref()
+                .map(extract_session_excerpt_from_jsonl)
+                .unwrap_or_default()
+        });
+
+        let (objective, intake) = summarize_session_for_factory(&title, &messages);
+        let default_autonomy = self.factory.store.policy.default_autonomy;
+        let default_budget = self.factory.store.policy.default_run_budget_usd;
+        let default_checks = self
+            .factory
+            .store
+            .context_for(&target_repo)
+            .map(|c| c.default_checks.clone())
+            .unwrap_or_default();
+
+        self.factory
+            .draft
+            .reset(default_autonomy, default_budget, &default_checks);
+        self.factory.draft.title = title.trim().to_owned();
+        self.factory.draft.objective = objective;
+        self.factory.draft.raw_intake = intake;
+        self.factory.draft.source_session = path.clone();
+        self.factory.draft.target_repo = Some(target_repo);
+        self.factory.draft.archive_source_session = path.is_some();
+
+        self.open_factory();
+        self.factory.tab = FactoryTab::Queue;
+        self.factory.notice = Some(
+            "Session loaded into Intent Studio — click \"✦ Structure with AI\" to expand criteria/checks or launch directly."
+                .into(),
+        );
+    }
+
     /// Creates and optionally launches a new Executable Intent from the Intent Studio form.
     pub(in crate::app) fn submit_factory_intent(
         &mut self,
         launch_now: bool,
     ) -> Result<String, String> {
         let now = crate::factory::now_secs();
-        let cwd = self.prefs.cwd.clone();
+        let cwd = self
+            .factory
+            .draft
+            .target_repo
+            .clone()
+            .unwrap_or_else(|| self.prefs.cwd.clone());
         let blueprint_id = if self.factory.draft.blueprint_id.is_empty() {
             "feature-delivery".to_owned()
         } else {
@@ -497,12 +609,130 @@ impl Pui {
             Some(id.clone()),
             None,
         );
+        let source_to_archive = self
+            .factory
+            .draft
+            .archive_source_session
+            .then(|| self.factory.draft.source_session.clone())
+            .flatten();
         self.factory.draft.open = false;
         self.factory.draft.error = None;
+        self.factory.draft.source_session = None;
+        self.factory.draft.target_repo = None;
+        self.factory.draft.archive_source_session = false;
+        if let Some(session_path) = source_to_archive {
+            let key = self.chat_prefs_path(&session_path);
+            let meta = self.prefs.chats.entry(key).or_default();
+            meta.archived = true;
+            meta.pinned = false;
+        }
         if launch_now {
             self.start_factory_run_for_intent(&id);
         }
         self.factory.persist();
         Ok(id)
     }
+}
+
+fn extract_session_excerpt_from_jsonl(path: &Path) -> Vec<(String, String)> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    let mut out = Vec::new();
+    while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        {
+            let msg = val.get("message").unwrap_or(&val);
+            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+            if matches!(role, "user" | "assistant") {
+                let text = extract_message_text(msg);
+                if !text.trim().is_empty() {
+                    out.push((role.to_owned(), text));
+                }
+            }
+        }
+        line.clear();
+        if out.len() >= 120 {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_message_text(msg: &Value) -> String {
+    if let Some(s) = msg.get("text").and_then(|t| t.as_str()) {
+        return s.to_owned();
+    }
+    if let Some(s) = msg.get("content").and_then(|c| c.as_str()) {
+        return s.to_owned();
+    }
+    if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
+        let mut parts = Vec::new();
+        for item in arr {
+            if item.get("type").and_then(|t| t.as_str()) == Some("text")
+                && let Some(t) = item.get("text").and_then(|t| t.as_str())
+            {
+                parts.push(t);
+            }
+        }
+        return parts.join("\n");
+    }
+    String::new()
+}
+
+fn summarize_session_for_factory(title: &str, messages: &[(String, String)]) -> (String, String) {
+    if messages.is_empty() {
+        return (
+            title.trim().to_owned(),
+            format!(
+                "Promote session \"{}\" into a Software Factory intent.",
+                title.trim()
+            ),
+        );
+    }
+    let user_prompts: Vec<&str> = messages
+        .iter()
+        .filter(|(r, _)| r == "user")
+        .map(|(_, t)| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let latest_assistant = messages
+        .iter()
+        .rev()
+        .find(|(r, _)| r == "assistant")
+        .map(|(_, t)| t.trim())
+        .filter(|t| !t.is_empty());
+
+    let mut objective = String::new();
+    if let Some(first_user) = user_prompts.first() {
+        objective.push_str(&crate::factory::context::truncate_utf8(first_user, 700));
+    } else {
+        objective.push_str(title.trim());
+    }
+    if user_prompts.len() > 1
+        && let Some(last_user) = user_prompts.last()
+    {
+        objective.push_str("\n\nLatest request:\n");
+        objective.push_str(&crate::factory::context::truncate_utf8(last_user, 450));
+    }
+
+    let mut intake = format!("Promoted from chat session: \"{}\"\n", title.trim());
+    if !user_prompts.is_empty() {
+        intake.push_str("\nUser prompts:\n");
+        for p in user_prompts.iter().take(4) {
+            intake.push_str(&format!(
+                "- {}\n",
+                crate::factory::context::truncate_utf8(p, 400)
+            ));
+        }
+    }
+    if let Some(reply) = latest_assistant {
+        intake.push_str("\nLatest assistant context:\n");
+        intake.push_str(&crate::factory::context::truncate_utf8(reply, 900));
+    }
+    (objective, intake)
 }
