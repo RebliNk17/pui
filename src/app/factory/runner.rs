@@ -5,6 +5,10 @@
 //! - Bounded self-healing repair loops & human gate approvals
 //! - Real branch commit / GitHub PR / Auto-fix release handoff
 use super::*;
+use crate::app::agents::FactoryWorkerOwner;
+
+#[cfg(test)]
+mod tests;
 use crate::factory::{
     assurance::{self, CheckEvidence, DiffSummary},
     intent::{Capability, IntentStatus},
@@ -17,6 +21,26 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+enum WorkerSnapshot {
+    Live(f64),
+    Finished {
+        cost: f64,
+        failure: Option<String>,
+        artifact: String,
+    },
+}
+
+fn explicit_pass(artifact: &str, key: &str) -> bool {
+    let mut verdicts = artifact.lines().filter_map(|line| {
+        let (label, value) = line.trim().split_once(':')?;
+        label.eq_ignore_ascii_case(key).then_some(value.trim())
+    });
+    verdicts
+        .next()
+        .is_some_and(|v| v.eq_ignore_ascii_case("PASS"))
+        && verdicts.next().is_none()
+}
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_OUTPUT_BYTES: u64 = 16 * 1024;
@@ -94,10 +118,17 @@ impl Pui {
             return;
         }
 
-        if let Some(prev) = self.factory.draft.refining_agent.take() {
+        if let Some(prev) = self.factory.draft.refining_agent.take()
+            && self.owns_factory_worker(&prev, &FactoryWorkerOwner::Refiner)
+        {
             self.stop_agent_tree(&prev);
         }
-        let cwd = self.prefs.cwd.clone();
+        let cwd = self
+            .factory
+            .draft
+            .target_repo
+            .clone()
+            .unwrap_or_else(|| self.prefs.cwd.clone());
         let (context_bundle, default_checks) =
             if let Some(pack) = self.factory.store.context_for(&cwd) {
                 (
@@ -114,6 +145,7 @@ impl Pui {
             &self.factory.store.blueprints,
         );
         match self.spawn_factory_worker(
+            FactoryWorkerOwner::Refiner,
             "Factory · Structure Intent with AI",
             &prompt,
             "read-only",
@@ -121,9 +153,11 @@ impl Pui {
             None,
         ) {
             Ok(aid) => {
+                self.factory.notice = Some(format!(
+                    "AI intent refiner: {}",
+                    self.factory_worker_live_status(&aid)
+                ));
                 self.factory.draft.refining_agent = Some(aid);
-                self.factory.notice =
-                    Some("Structuring executable intent with read-only AI worker…".into());
             }
             Err(err) => {
                 self.factory.draft.error = Some(format!("Could not start AI refiner: {err}"));
@@ -135,14 +169,35 @@ impl Pui {
         let Some(node) = self.agents.nodes.get(agent_id) else {
             return "Disconnected".into();
         };
-        let state = if agent_id == self.agents.active {
-            Some(&self.state)
+        if let Some(err) = &node.failure {
+            return format!("Error: {}", crate::factory::context::truncate_utf8(err, 90));
+        }
+        if node.stopped {
+            return "Stopped".into();
+        }
+        if node.launch.is_none() {
+            return "Queued · waiting for a worker slot".into();
+        }
+        let (state, connected) = if agent_id == self.agents.active {
+            (Some(&self.state), self.connected)
         } else {
-            self.agents.parked.get(agent_id).map(|c| &c.state)
+            self.agents
+                .parked
+                .get(agent_id)
+                .map_or((None, false), |c| (Some(&c.state), c.connected))
         };
         if let Some(st) = state {
+            if !st.dialogs.is_empty() {
+                return "Waiting for input".into();
+            }
             if let Some(err) = &st.error {
                 return format!("Error: {}", crate::factory::context::truncate_utf8(err, 90));
+            }
+            if node.settled && st.ready() {
+                return "Finished".into();
+            }
+            if !connected {
+                return "Connecting".into();
             }
             if let Some(tool) = st
                 .messages
@@ -179,67 +234,80 @@ impl Pui {
 
     pub(in crate::app) fn cancel_intent_structuring(&mut self) {
         if let Some(aid) = self.factory.draft.refining_agent.take() {
-            self.stop_agent_tree(&aid);
+            if self.owns_factory_worker(&aid, &FactoryWorkerOwner::Refiner) {
+                self.stop_agent_tree(&aid);
+            }
             self.factory.notice = Some("Cancelled AI intent structuring.".into());
         }
     }
 
     pub(in crate::app) fn notify_factory_pr_signal(
         &mut self,
+        source: &str,
         signal: &crate::factory::triggers::PrFailureSignal,
     ) {
-        if self.demo {
+        if self.demo || self.factory.storage_blocked().is_some() {
             return;
         }
         let now = crate::factory::now_secs();
         if let Some(outcome) =
             crate::factory::triggers::handle_pr_signal(&mut self.factory.store, signal, now)
         {
-            if outcome.auto_launch {
-                self.start_factory_run_for_intent(&outcome.intent_id);
-            }
-            self.factory.persist();
+            self.record_trigger_intake(source, outcome);
         }
     }
 
     pub(in crate::app) fn notify_factory_scheduled_signal(
         &mut self,
+        source: &str,
         signal: &crate::factory::triggers::ScheduledJobSignal,
     ) {
-        if self.demo {
+        if self.demo || self.factory.storage_blocked().is_some() {
             return;
         }
         let now = crate::factory::now_secs();
         if let Some(outcome) =
             crate::factory::triggers::handle_scheduled_signal(&mut self.factory.store, signal, now)
         {
-            if outcome.auto_launch {
-                self.start_factory_run_for_intent(&outcome.intent_id);
-            }
-            self.factory.persist();
+            self.record_trigger_intake(source, outcome);
         }
     }
 
     pub(in crate::app) fn notify_factory_jira_signal(
         &mut self,
+        source: &str,
         signal: &crate::factory::triggers::JiraTicketSignal,
     ) {
-        if self.demo {
+        if self.demo || self.factory.storage_blocked().is_some() {
             return;
         }
         let now = crate::factory::now_secs();
         if let Some(outcome) =
             crate::factory::triggers::handle_jira_signal(&mut self.factory.store, signal, now)
         {
-            self.factory.notice = Some(format!(
-                "Jira {} moved to `{}` — queued Factory intent `{}`.",
-                signal.key, signal.status, outcome.intent_id
-            ));
-            if outcome.auto_launch {
-                self.start_factory_run_for_intent(&outcome.intent_id);
-            }
-            self.factory.persist();
+            self.record_trigger_intake(source, outcome);
         }
+    }
+
+    fn record_trigger_intake(
+        &mut self,
+        source: &str,
+        outcome: crate::factory::triggers::TriggerOutcome,
+    ) {
+        if outcome.auto_launch
+            && let Err(err) = self.admit_factory_intent(&outcome.intent_id, source)
+        {
+            self.hold_factory_draft(&outcome.intent_id, err);
+            return;
+        }
+        let status = if outcome.auto_launch {
+            "queued for the next available lane"
+        } else {
+            "saved as a draft; review it in the intent queue"
+        };
+        self.factory.notice = Some(format!("Triggered intent {}: {status}.", outcome.intent_id));
+        self.factory.persist();
+        self.ctx.request_repaint();
     }
 
     pub(in crate::app) fn trigger_jira_poll_now(&mut self) {
@@ -269,15 +337,20 @@ impl Pui {
         clauses.push("updated >= -30d".into());
         let jql = format!("{} ORDER BY updated DESC", clauses.join(" AND "));
 
+        let source = self.agents.active.clone();
         self.factory.jira_poll_in_flight = true;
         self.factory.jira_board_error = None;
         self.factory.last_jira_poll = Some(Instant::now());
         let (tx, rx) = mpsc::channel();
-        self.factory.host_rx.push(rx);
+        self.factory.host_rx.push((None, rx));
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let result = crate::jira::search_jira_issues(&jql, &cfg);
-            let _ = tx.send(HostJobResult::JiraPollDone { cwd, result });
+            let _ = tx.send(HostJobResult::JiraPollDone {
+                cwd,
+                source,
+                result,
+            });
             ctx.request_repaint();
         });
     }
@@ -329,6 +402,11 @@ impl Pui {
             blueprint_id,
             now,
         );
+        let source = self.ensure_agent();
+        if let Err(err) = self.admit_factory_intent(&intent.id, &source) {
+            self.factory.error = Some(err);
+            return;
+        }
         intent.status = IntentStatus::Queued;
         intent.autonomy = autonomy;
         intent.risk_tier = risk_tier;
@@ -370,16 +448,26 @@ impl Pui {
         );
         if launch_now {
             self.start_factory_run_for_intent(&intent_id);
-            self.factory.tab = FactoryTab::Floor;
-            self.factory.notice = Some(format!(
-                "Launched Software Factory lifecycle for {} (`{intent_id}`).",
-                ticket.key
-            ));
-        } else {
-            self.factory.notice = Some(format!(
-                "Added {} to Software Factory queue (`{intent_id}`).",
-                ticket.key
-            ));
+        }
+        match self
+            .factory
+            .store
+            .intents
+            .iter()
+            .find(|i| i.id == intent_id)
+            .map(|i| i.status)
+        {
+            Some(IntentStatus::Running | IntentStatus::NeedsHuman) => {
+                self.factory.tab = FactoryTab::Floor;
+                self.factory.notice = Some(format!("Started a Factory run for {}.", ticket.key));
+            }
+            Some(IntentStatus::Queued) => {
+                self.factory.notice = Some(format!(
+                    "{} is queued for the next available lane.",
+                    ticket.key
+                ));
+            }
+            _ => {} // Keep the admission or launch error.
         }
         self.factory.persist();
     }
@@ -395,16 +483,82 @@ impl Pui {
         else {
             return;
         };
-        let blueprint = self
-            .factory
-            .store
-            .blueprint(&intent.blueprint_id)
-            .cloned()
-            .unwrap_or_else(|| crate::factory::intent::builtin_blueprints().remove(0));
+        if matches!(
+            intent.status,
+            IntentStatus::Running | IntentStatus::NeedsHuman | IntentStatus::Shipped
+        ) {
+            return;
+        }
+        if self.factory.storage_blocked().is_some() {
+            return;
+        }
+        if !self.factory.admissions.contains_key(intent_id) {
+            let source = self.ensure_agent();
+            if let Err(err) = self.admit_factory_intent(intent_id, &source) {
+                self.hold_factory_draft(intent_id, err);
+                return;
+            }
+        }
+        if self.factory.active_lanes_count()
+            >= self.factory.store.policy.max_concurrent_lanes.clamp(1, 6)
+        {
+            if let Some(slot) = self
+                .factory
+                .store
+                .intents
+                .iter_mut()
+                .find(|i| i.id == intent_id)
+            {
+                slot.status = IntentStatus::Queued;
+                slot.updated_at = crate::factory::now_secs();
+            }
+            self.factory.notice = Some("All lanes are busy. This intent is queued.".into());
+            self.factory.persist();
+            return;
+        }
+        let Some(blueprint) = self.factory.store.blueprint(&intent.blueprint_id).cloned() else {
+            // Do not substitute a pipeline with different capabilities or release steps.
+            self.factory.admissions.remove(intent_id);
+            if let Some(slot) = self
+                .factory
+                .store
+                .intents
+                .iter_mut()
+                .find(|i| i.id == intent_id)
+            {
+                slot.status = IntentStatus::Failed;
+                slot.updated_at = crate::factory::now_secs();
+            }
+            self.factory.error = Some(format!(
+                "Cannot launch {}: blueprint '{}' is unavailable.",
+                intent.title, intent.blueprint_id
+            ));
+            self.factory.persist();
+            return;
+        };
         let now = crate::factory::now_secs();
         let mut run = FactoryRun::from_intent(&intent, &blueprint, now);
         run.status = RunStatus::Running;
         let run_id = run.id.clone();
+        match self.take_factory_admission(intent_id) {
+            Ok(context) => {
+                self.agents.factory_runs.insert(run_id.clone(), context);
+            }
+            Err(err) => {
+                if let Some(slot) = self
+                    .factory
+                    .store
+                    .intents
+                    .iter_mut()
+                    .find(|i| i.id == intent_id)
+                {
+                    slot.status = IntentStatus::Draft;
+                }
+                self.factory.error = Some(err);
+                self.factory.persist();
+                return;
+            }
+        }
 
         if let Some(slot) = self
             .factory
@@ -427,8 +581,11 @@ impl Pui {
             Some(intent.id.clone()),
             blueprint.capabilities.first().copied(),
         );
-        self.advance_factory_run(&run_id, false);
         self.factory.persist();
+        if self.factory.storage_blocked().is_none() {
+            self.advance_factory_run(&run_id, false);
+            self.factory.persist();
+        }
     }
 
     pub(in crate::app) fn approve_factory_gate(
@@ -438,17 +595,26 @@ impl Pui {
         note: String,
     ) {
         let now = crate::factory::now_secs();
+        if !self.live_factory_gate(run_id) {
+            return;
+        }
+        let approved_host = self
+            .agents
+            .factory_runs
+            .get_mut(run_id)
+            .and_then(|c| c.pending_host_consent.take());
+        let override_assurance = override_assurance && approved_host.is_none();
+        if override_assurance && note.trim().is_empty() {
+            return;
+        }
         let mut intent_id = None;
         let mut gated_cap = None;
         if let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == run_id) {
             intent_id = Some(run.intent_id.clone());
             if override_assurance {
-                let rationale = if note.trim().is_empty() {
-                    "Approved by human override".to_owned()
-                } else {
-                    note.trim().to_owned()
-                };
-                run.evidence.scorecard.apply_human_override(rationale);
+                run.evidence
+                    .scorecard
+                    .apply_human_override(note.trim().to_owned());
             }
             if let Some(mut gate) = run.pending_gate.take() {
                 gated_cap = Some(gate.capability);
@@ -473,7 +639,9 @@ impl Pui {
         }
         self.factory.store.record_audit(
             AuditActor::Human,
-            if override_assurance {
+            if approved_host.is_some() {
+                "host_actions_approved"
+            } else if override_assurance {
                 "gate_overridden"
             } else {
                 "gate_approved"
@@ -496,17 +664,29 @@ impl Pui {
             intent_id,
             gated_cap,
         );
-        self.advance_factory_run(run_id, true);
+        if let Some((idx, details)) = approved_host {
+            self.execute_factory_stage(run_id, idx, Some(&details));
+        } else {
+            self.advance_factory_run(run_id, true);
+        }
         self.factory.persist();
     }
 
     pub(in crate::app) fn request_factory_revision(&mut self, run_id: &str, feedback: String) {
+        if !self.live_factory_gate(run_id) {
+            return;
+        }
         let feedback = feedback.trim().to_owned();
         if feedback.is_empty() {
             self.factory.error =
                 Some("Enter revision instructions before sending back to Build.".into());
             return;
         }
+        self.agents
+            .factory_runs
+            .get_mut(run_id)
+            .unwrap()
+            .pending_host_consent = None;
         let now = crate::factory::now_secs();
         let mut intent_id = None;
         if let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == run_id) {
@@ -523,8 +703,7 @@ impl Pui {
                 .position(|s| s.capability == Capability::Build)
                 .unwrap_or(0);
             for stage in run.stages.iter_mut().skip(target_idx) {
-                stage.status = StageStatus::Pending;
-                stage.error = None;
+                reset_for_retry(stage);
             }
             run.current_stage_idx = target_idx;
             run.revision_feedback = Some(feedback.clone());
@@ -553,16 +732,29 @@ impl Pui {
         let mut intent_id = None;
         let mut active_agent = None;
         if let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == run_id) {
+            if !matches!(run.status, RunStatus::Running | RunStatus::NeedsHuman) {
+                return;
+            }
             intent_id = Some(run.intent_id.clone());
             active_agent = run
                 .stages
                 .get(run.current_stage_idx)
-                .and_then(|s| s.agent_id.clone());
+                .and_then(|s| s.agent_id.clone())
+                .map(|aid| (aid, run.current_stage_idx));
             run.status = RunStatus::Cancelled;
             run.pending_gate = None;
             run.finished_at = Some(now);
         }
-        if let Some(agent_id) = active_agent {
+        self.agents.factory_runs.remove(run_id);
+        if let Some((agent_id, stage_idx)) = active_agent
+            && self.owns_factory_worker(
+                &agent_id,
+                &FactoryWorkerOwner::Stage {
+                    run_id: run_id.into(),
+                    stage_idx,
+                },
+            )
+        {
             self.stop_agent_tree(&agent_id);
         }
         if let Some(iid) = &intent_id
@@ -574,7 +766,7 @@ impl Pui {
         self.factory.store.record_audit(
             AuditActor::Human,
             "run_cancelled",
-            format!("Cancelled run `{run_id}`"),
+            format!("Stopped further execution of run `{run_id}`"),
             Some(run_id.to_owned()),
             intent_id,
             None,
@@ -583,44 +775,18 @@ impl Pui {
     }
 
     pub(in crate::app) fn poll_factory(&mut self) {
-        if self.demo {
+        if self.demo || self.factory.storage_blocked().is_some() {
             return;
         }
         // 0. Poll any in-flight "Structure with AI" Intent Refiner worker.
         if let Some(refiner_id) = self.factory.draft.refining_agent.clone() {
-            let outcome = match self.agents.nodes.get(&refiner_id) {
-                None => Some((
-                    Some("AI refiner worker exited unexpectedly.".to_owned()),
-                    String::new(),
-                )),
-                Some(node) => {
-                    let chat_state = if refiner_id == self.agents.active {
-                        Some(&self.state)
-                    } else {
-                        self.agents.parked.get(&refiner_id).map(|c| &c.state)
-                    };
-                    let state_error = chat_state
-                        .filter(|s| !s.busy && !s.pending)
-                        .and_then(|s| s.error.clone());
-                    let text = chat_state
-                        .and_then(|s| {
-                            s.messages
-                                .iter()
-                                .rev()
-                                .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
-                                .map(|m| m.text.clone())
-                        })
-                        .unwrap_or_default();
-                    let finished = node.settled
-                        || node.stopped
-                        || state_error.is_some()
-                        || (!text.is_empty()
-                            && chat_state
-                                .is_some_and(|s| !s.busy && !s.pending && s.stream.is_none()));
-                    finished.then(|| (node.failure.clone().or(state_error), text))
-                }
-            };
-            if let Some((failure, text)) = outcome {
+            let outcome = self.factory_worker_snapshot(&refiner_id, &FactoryWorkerOwner::Refiner);
+            if let WorkerSnapshot::Finished {
+                failure,
+                artifact: text,
+                ..
+            } = outcome
+            {
                 self.factory.draft.refining_agent = None;
                 if let Some(err) = failure {
                     self.factory.draft.error = Some(format!("AI refiner failed: {err}"));
@@ -644,78 +810,95 @@ impl Pui {
 
         // 1. Drain completed host background jobs (worktree creation, frozen checks, release, operate).
         let mut completed_jobs = Vec::new();
-        self.factory.host_rx.retain(|rx| match rx.try_recv() {
-            Ok(msg) => {
-                completed_jobs.push(msg);
-                false
+        let mut lost_jobs = Vec::new();
+        self.factory
+            .host_rx
+            .retain(|(owner, rx)| match rx.try_recv() {
+                Ok(msg) => {
+                    completed_jobs.push(msg);
+                    false
+                }
+                Err(mpsc::TryRecvError::Empty) => true,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    lost_jobs.push(owner.clone());
+                    false
+                }
+            });
+        for owner in lost_jobs {
+            match owner {
+                Some(id) => {
+                    if self.factory.pending_host_runs.remove(&id)
+                        && self.agents.factory_runs.contains_key(&id)
+                    {
+                        self.interrupt_factory_run(&id, "The host operation ended without a result. Its outcome is unknown; inspect the worktree before trying again. Nothing was replayed.");
+                    }
+                }
+                None => {
+                    self.factory.jira_poll_in_flight = false;
+                    self.factory.jira_board_error = Some(
+                        "The Jira refresh ended without a result. Try refreshing again.".into(),
+                    );
+                }
             }
-            Err(mpsc::TryRecvError::Empty) => true,
-            Err(mpsc::TryRecvError::Disconnected) => false,
-        });
+        }
         for job in completed_jobs {
             self.handle_factory_host_result(job);
         }
 
         // 2. Poll live Pi RPC capability workers attached to Running stages.
-        let running_stages: Vec<(String, usize, String)> = self
+        let running_stages: Vec<_> = self
             .factory
             .store
             .runs
             .iter()
-            .filter(|r| r.status == RunStatus::Running)
-            .filter_map(|r| {
-                let stage = r.stages.get(r.current_stage_idx)?;
-                if stage.status == StageStatus::Running {
-                    stage
-                        .agent_id
-                        .as_ref()
-                        .map(|aid| (r.id.clone(), r.current_stage_idx, aid.clone()))
-                } else {
-                    None
-                }
+            .filter(|r| {
+                r.status == RunStatus::Running
+                    || (r.status == RunStatus::NeedsHuman
+                        && !self.agents.factory_runs.contains_key(&r.id))
+            })
+            .map(|r| {
+                (
+                    r.id.clone(),
+                    r.current_stage_idx,
+                    r.stages
+                        .get(r.current_stage_idx)
+                        .and_then(|s| s.agent_id.clone()),
+                )
             })
             .collect();
-
         for (run_id, stage_idx, agent_id) in running_stages {
-            let Some(node_snapshot) = self.agents.nodes.get(&agent_id).map(|node| {
-                let chat_state = if agent_id == self.agents.active {
-                    Some(&self.state)
-                } else {
-                    self.agents.parked.get(&agent_id).map(|c| &c.state)
-                };
-                let cost = chat_state.map(|s| s.cost).unwrap_or(0.0);
-                let state_error = chat_state
-                    .filter(|s| !s.busy && !s.pending)
-                    .and_then(|s| s.error.clone());
-                let last_text = chat_state
-                    .and_then(|s| {
-                        s.messages
-                            .iter()
-                            .rev()
-                            .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
-                            .map(|m| m.text.clone())
-                    })
-                    .unwrap_or_default();
-                let done = node.settled
-                    || node.stopped
-                    || state_error.is_some()
-                    || (!last_text.is_empty()
-                        && chat_state.is_some_and(|s| !s.busy && !s.pending && s.stream.is_none()));
-                (done, node.failure.clone().or(state_error), cost, last_text)
-            }) else {
-                // Worker no longer exists in memory (e.g. after app relaunch) — re-kick cleanly.
-                if let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == run_id)
-                    && let Some(stage) = run.stages.get_mut(stage_idx)
-                {
-                    stage.agent_id = None;
-                    stage.status = StageStatus::Pending;
-                }
-                self.advance_factory_run(&run_id, true);
+            if !self.agents.factory_runs.contains_key(&run_id) {
+                self.interrupt_factory_run(&run_id, "No live owner for this run after restart. Nothing was replayed; review saved evidence before starting a new run.");
+                continue;
+            }
+            if self.factory.pending_host_runs.contains(&run_id) {
+                continue;
+            }
+            let Some(agent_id) = agent_id else {
                 continue;
             };
-            let (done, failure, cost, artifact) = node_snapshot;
-            let live_summary = (!done).then(|| self.factory_worker_live_status(&agent_id));
-
+            let owner = FactoryWorkerOwner::Stage {
+                run_id: run_id.clone(),
+                stage_idx,
+            };
+            if !self.owns_factory_worker(&agent_id, &owner) {
+                self.interrupt_factory_run(
+                    &run_id,
+                    "Stage worker is missing or belongs to another run. Nothing was replayed.",
+                );
+                continue;
+            }
+            let (cost, live_summary, outcome) =
+                match self.factory_worker_snapshot(&agent_id, &owner) {
+                    WorkerSnapshot::Live(cost) => {
+                        (cost, Some(self.factory_worker_live_status(&agent_id)), None)
+                    }
+                    WorkerSnapshot::Finished {
+                        cost,
+                        failure,
+                        artifact,
+                    } => (cost, None, Some((failure, artifact))),
+                };
             // Keep live cost and live activity status updated while running.
             if let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == run_id)
                 && let Some(stage) = run.stages.get_mut(stage_idx)
@@ -728,7 +911,14 @@ impl Pui {
                 }
             }
 
-            if done {
+            if let Some((failure, artifact)) = outcome {
+                if self.agents.nodes[&agent_id].stopped {
+                    self.interrupt_factory_run(
+                        &run_id,
+                        failure.as_deref().unwrap_or("Worker stopped."),
+                    );
+                    continue;
+                }
                 self.finish_factory_agent_stage(&run_id, stage_idx, failure, artifact);
             }
         }
@@ -743,7 +933,9 @@ impl Pui {
                 .store
                 .intents
                 .iter()
-                .filter(|i| i.status == IntentStatus::Queued)
+                .filter(|i| {
+                    i.status == IntentStatus::Queued && self.factory.admissions.contains_key(&i.id)
+                })
                 .map(|i| (i.priority, i.created_at, i.id.clone()))
                 .collect();
             queued.sort_by_key(|(prio, ts, _)| (*prio, *ts));
@@ -767,6 +959,88 @@ impl Pui {
                 }
             }
         }
+    }
+
+    fn factory_worker_snapshot(&self, id: &str, owner: &FactoryWorkerOwner) -> WorkerSnapshot {
+        let missing = |msg: &str| WorkerSnapshot::Finished {
+            cost: 0.0,
+            failure: Some(msg.into()),
+            artifact: String::new(),
+        };
+        if !self.owns_factory_worker(id, owner) {
+            return missing("Factory worker is unavailable.");
+        }
+        let node = &self.agents.nodes[id];
+        let (state, has_client) = if id == self.agents.active {
+            (&self.state, self.client.is_some())
+        } else if let Some(chat) = self.agents.parked.get(id) {
+            (&chat.state, chat.client.is_some())
+        } else {
+            return missing("Factory worker chat is unavailable.");
+        };
+        let failure = node
+            .failure
+            .clone()
+            .or_else(|| node.stopped.then(|| "Factory worker stopped.".into()))
+            .or_else(|| {
+                (node.launch.is_some() && !node.settled && !has_client)
+                    .then(|| "Factory worker disconnected.".into())
+            })
+            .or_else(|| state.error.clone());
+        if failure.is_none() && (!node.settled || !state.ready() || !state.dialogs.is_empty()) {
+            return WorkerSnapshot::Live(state.cost);
+        }
+        let artifact = state
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .map(|m| m.text.clone())
+            .unwrap_or_default();
+        WorkerSnapshot::Finished {
+            cost: state.cost,
+            failure,
+            artifact,
+        }
+    }
+
+    // Lost live ownership is terminal, not an instruction to replay a worker or a host action.
+    fn interrupt_factory_run(&mut self, id: &str, reason: &str) {
+        let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == id) else {
+            return;
+        };
+        let now = crate::factory::now_secs();
+        run.status = RunStatus::Failed;
+        run.error = Some(reason.into());
+        run.finished_at = Some(now);
+        run.pending_gate = None;
+        if let Some(stage) = run.stages.get_mut(run.current_stage_idx) {
+            stage.status = StageStatus::Failed;
+            stage.error = Some(reason.into());
+            stage.summary = reason.into();
+            stage.finished_at = Some(now);
+        }
+        let iid = run.intent_id.clone();
+        if let Some(intent) = self
+            .factory
+            .store
+            .intents
+            .iter_mut()
+            .find(|i| i.id == iid && i.active_run_id.as_deref() == Some(id))
+        {
+            intent.status = IntentStatus::Failed;
+            intent.updated_at = now;
+        }
+        self.factory.store.record_audit(
+            AuditActor::System,
+            "run_interrupted",
+            reason.to_owned(),
+            Some(id.into()),
+            Some(iid),
+            None,
+        );
+        self.agents.factory_runs.remove(id);
+        self.factory.persist();
     }
 
     fn finish_factory_agent_stage(
@@ -794,32 +1068,45 @@ impl Pui {
 
         // Parse explicit verdicts for Evaluate and Secure capabilities.
         let mut stage_failed = failure;
-        let mut eval_passed = None;
-        let mut sec_passed = None;
-        if stage_failed.is_none() {
-            match cap {
-                Capability::Evaluate => {
-                    let upper = artifact.to_ascii_uppercase();
-                    if upper.contains("VERDICT: FAIL") {
-                        eval_passed = Some(false);
-                        stage_failed = Some("Independent evaluator returned VERDICT: FAIL.".into());
-                    } else {
-                        eval_passed = Some(true);
-                    }
-                }
-                Capability::Secure => {
-                    let upper = artifact.to_ascii_uppercase();
-                    if upper.contains("SECURITY_VERDICT: FAIL") {
-                        sec_passed = Some(false);
-                        stage_failed =
-                            Some("Security auditor returned SECURITY_VERDICT: FAIL.".into());
-                    } else {
-                        sec_passed = Some(true);
-                    }
-                }
-                _ => {}
-            }
+        let verdict_key = match cap {
+            Capability::Evaluate => Some("VERDICT"),
+            Capability::Secure => Some("SECURITY_VERDICT"),
+            _ => None,
+        };
+        if stage_failed.is_none() && artifact.trim().is_empty() {
+            stage_failed = Some("Worker settled without a final artifact.".into());
         }
+        if stage_failed.is_none()
+            && let Some(key) = verdict_key
+            && !explicit_pass(&artifact, key)
+        {
+            stage_failed = Some(format!(
+                "Expected one explicit {key}: PASS line; verdict was missing, ambiguous, or failed."
+            ));
+        }
+        // Preserve a previous gate's verdict when the next independent gate settles.
+        let passed = |other| {
+            if cap == other {
+                Some(stage_failed.is_none())
+            } else {
+                self.factory.store.runs[run_idx].stages[..stage_idx]
+                    .iter()
+                    .rev()
+                    .find(|s| s.capability == other && s.status == StageStatus::Passed)
+                    .map(|s| {
+                        explicit_pass(
+                            &s.artifact,
+                            if other == Capability::Evaluate {
+                                "VERDICT"
+                            } else {
+                                "SECURITY_VERDICT"
+                            },
+                        )
+                    })
+            }
+        };
+        let eval_passed = passed(Capability::Evaluate);
+        let sec_passed = passed(Capability::Secure);
 
         let run = &mut self.factory.store.runs[run_idx];
         let stage = &mut run.stages[stage_idx];
@@ -829,6 +1116,7 @@ impl Pui {
         if let Some(err) = stage_failed {
             stage.status = StageStatus::Failed;
             stage.error = Some(err.clone());
+            stage.summary = err.clone();
             if cap == Capability::Evaluate {
                 run.evidence.evaluator_summary = Some(stage.summary.clone());
             } else if cap == Capability::Secure {
@@ -883,10 +1171,37 @@ impl Pui {
     }
 
     fn handle_factory_host_result(&mut self, job: HostJobResult) {
+        let destination = match &job {
+            HostJobResult::WorktreeReady { run_id, .. } => Some((run_id, None)),
+            HostJobResult::ChecksDone {
+                run_id, stage_idx, ..
+            }
+            | HostJobResult::ReleaseDone {
+                run_id, stage_idx, ..
+            }
+            | HostJobResult::OperateDone {
+                run_id, stage_idx, ..
+            } => Some((run_id, Some(*stage_idx))),
+            HostJobResult::JiraPollDone { .. } => None,
+        };
+        if let Some((id, idx)) = destination {
+            if !self.factory.pending_host_runs.remove(id)
+                || !self.agents.factory_runs.contains_key(id)
+                || !self.factory.store.runs.iter().any(|r| {
+                    &r.id == id
+                        && r.status == RunStatus::Running
+                        && idx.is_none_or(|i| i == r.current_stage_idx)
+                        && r.stages
+                            .get(r.current_stage_idx)
+                            .is_some_and(|s| s.status == StageStatus::Running)
+                })
+            {
+                return;
+            }
+        }
         let now = crate::factory::now_secs();
         match job {
             HostJobResult::WorktreeReady { run_id, result } => {
-                self.factory.pending_host_runs.remove(&run_id);
                 let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == run_id) else {
                     return;
                 };
@@ -926,7 +1241,6 @@ impl Pui {
                 diff,
                 findings,
             } => {
-                self.factory.pending_host_runs.remove(&run_id);
                 let Some(run_idx) = self.factory.store.runs.iter().position(|r| r.id == run_id)
                 else {
                     return;
@@ -945,7 +1259,7 @@ impl Pui {
                 let failed_summary: String = checks
                     .iter()
                     .filter(|c| !c.passed)
-                    .map(|c| format!("`{}` exited {}", c.command, c.exit_code))
+                    .map(|c| format!("Check {} exited {}", c.id, c.exit_code))
                     .collect::<Vec<_>>()
                     .join("; ");
 
@@ -994,21 +1308,14 @@ impl Pui {
             HostJobResult::ReleaseDone {
                 run_id,
                 stage_idx,
+                enable_autofix,
                 result,
             } => {
-                self.factory.pending_host_runs.remove(&run_id);
                 let Some(run_idx) = self.factory.store.runs.iter().position(|r| r.id == run_id)
                 else {
                     return;
                 };
                 let intent_id = self.factory.store.runs[run_idx].intent_id.clone();
-                let enable_autofix = self
-                    .factory
-                    .store
-                    .intents
-                    .iter()
-                    .find(|i| i.id == intent_id)
-                    .is_some_and(|i| i.enable_pr_autofix);
 
                 match result {
                     Ok((summary, pr_url)) => {
@@ -1031,13 +1338,20 @@ impl Pui {
                         if let Some(url) = pr_url
                             && enable_autofix
                         {
-                            let active = self.agents.active.clone();
-                            let _ = self
-                                .pr_control(&active, &json!({ "action": "pr_bind", "url": url }));
-                            let _ = self.pr_control(
-                                &active,
-                                &json!({ "action": "pr_autofix", "enabled": true }),
-                            );
+                            let active = self.agents.factory_runs[&run_id].source.clone();
+                            let result = self
+                                .pr_control(&active, &json!({ "action": "pr_bind", "url": url }))
+                                .and_then(|_| {
+                                    self.pr_control(
+                                        &active,
+                                        &json!({ "action": "pr_autofix", "enabled": true }),
+                                    )
+                                });
+                            if let Err(err) = result {
+                                self.factory.error = Some(format!(
+                                    "Release succeeded, but Auto-fix was not enabled: {err}"
+                                ));
+                            }
                         }
                         self.advance_factory_run(&run_id, false);
                     }
@@ -1064,7 +1378,6 @@ impl Pui {
                 stage_idx,
                 evidence,
             } => {
-                self.factory.pending_host_runs.remove(&run_id);
                 let Some(run_idx) = self.factory.store.runs.iter().position(|r| r.id == run_id)
                 else {
                     return;
@@ -1095,7 +1408,11 @@ impl Pui {
                 self.advance_factory_run(&run_id, false);
                 self.factory.persist();
             }
-            HostJobResult::JiraPollDone { cwd, result } => {
+            HostJobResult::JiraPollDone {
+                cwd,
+                source,
+                result,
+            } => {
                 self.factory.jira_poll_in_flight = false;
                 match result {
                     Ok(items) => {
@@ -1112,7 +1429,7 @@ impl Pui {
                                 url: st.url.unwrap_or(ticket.url),
                                 cwd: cwd.clone(),
                             };
-                            self.notify_factory_jira_signal(&signal);
+                            self.notify_factory_jira_signal(&source, &signal);
                         }
                     }
                     Err(err) => {
@@ -1156,6 +1473,7 @@ impl Pui {
 
         match next {
             NextAction::CompleteShipped => {
+                self.agents.factory_runs.remove(run_id);
                 let run = &mut self.factory.store.runs[run_idx];
                 run.status = RunStatus::Shipped;
                 run.finished_at = Some(now);
@@ -1180,6 +1498,7 @@ impl Pui {
                 );
             }
             NextAction::FailRun(reason) => {
+                self.agents.factory_runs.remove(run_id);
                 let run = &mut self.factory.store.runs[run_idx];
                 run.status = RunStatus::Failed;
                 run.error = Some(reason.clone());
@@ -1241,8 +1560,7 @@ impl Pui {
                 let attempt = run.repairs_used;
                 run.revision_feedback = Some(reason.clone());
                 for stage in run.stages.iter_mut().skip(build_idx) {
-                    stage.status = StageStatus::Pending;
-                    stage.error = None;
+                    reset_for_retry(stage);
                 }
                 run.current_stage_idx = build_idx;
                 self.factory.store.record_audit(
@@ -1253,27 +1571,138 @@ impl Pui {
                     Some(intent_id),
                     Some(Capability::Build),
                 );
-                self.execute_factory_stage(run_id, build_idx);
+                self.execute_factory_stage(run_id, build_idx, None);
             }
             NextAction::RunStage(stage_idx) => {
-                self.execute_factory_stage(run_id, stage_idx);
+                self.execute_factory_stage(run_id, stage_idx, None);
             }
         }
     }
 
-    fn execute_factory_stage(&mut self, run_id: &str, stage_idx: usize) {
-        if self.demo || cfg!(test) {
+    fn live_factory_gate(&mut self, run_id: &str) -> bool {
+        let active = self
+            .factory
+            .store
+            .runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .is_some_and(|r| {
+                r.status == RunStatus::NeedsHuman
+                    && r.pending_gate
+                        .as_ref()
+                        .is_some_and(|g| Some(g.capability) == r.current_capability())
+            });
+        if !active {
+            return false;
+        }
+        if !self.agents.factory_runs.contains_key(run_id) {
+            self.interrupt_factory_run(
+                run_id,
+                "Run no longer has a live owner; saved work was retained and nothing was replayed.",
+            );
+            return false;
+        }
+        true
+    }
+
+    pub(in crate::app) fn factory_host_consent_pending(&self, run_id: &str) -> bool {
+        self.agents
+            .factory_runs
+            .get(run_id)
+            .is_some_and(|c| c.pending_host_consent.is_some())
+    }
+
+    /// The general stage gate is not approval to run commands. Show the exact host
+    /// actions and consume consent only for this live stage with unchanged details.
+    fn host_actions_allowed(
+        &mut self,
+        run_idx: usize,
+        stage_idx: usize,
+        details: String,
+        approved: Option<&str>,
+    ) -> bool {
+        let run = &self.factory.store.runs[run_idx];
+        let id = run.id.clone();
+        let Some(context) = self.agents.factory_runs.get(&id) else {
+            return false;
+        };
+        if matches!(
+            self.factory_permission(context),
+            Err(_) | Ok(settings::PermissionMode::DontAsk)
+        ) {
+            self.interrupt_factory_run(&id, "This chat does not permit interactive host command approval. Work was retained; review it in the worktree.");
+            return false;
+        }
+        if approved == Some(details.as_str()) {
+            return true;
+        }
+        let context = self.agents.factory_runs.get_mut(&id).unwrap();
+        context.pending_host_consent = Some((stage_idx, details.clone()));
+        let now = crate::factory::now_secs();
+        let run = &mut self.factory.store.runs[run_idx];
+        let capability = run.stages[stage_idx].capability;
+        run.stages[stage_idx].status = StageStatus::WaitingHuman;
+        run.status = RunStatus::NeedsHuman;
+        run.pending_gate = Some(HumanGate {
+            capability,
+            reason: details.clone(),
+            requested_at: now,
+            resolved_at: None,
+            approved: None,
+            note: None,
+        });
+        let iid = run.intent_id.clone();
+        if let Some(intent) = self.factory.store.intents.iter_mut().find(|i| i.id == iid) {
+            intent.status = IntentStatus::NeedsHuman;
+            intent.updated_at = now;
+        }
+        self.factory.store.record_audit(
+            AuditActor::System,
+            "host_approval_requested",
+            details,
+            Some(id),
+            Some(iid),
+            Some(capability),
+        );
+        false
+    }
+
+    fn execute_factory_stage(
+        &mut self,
+        run_id: &str,
+        stage_idx: usize,
+        approved_host: Option<&str>,
+    ) {
+        if self.demo || self.factory.pending_host_runs.contains(run_id) {
             return;
         }
         let Some(run_idx) = self.factory.store.runs.iter().position(|r| r.id == run_id) else {
             return;
         };
-        let cap = self.factory.store.runs[run_idx].stages[stage_idx].capability;
+        let run = &self.factory.store.runs[run_idx];
+        if run.status != RunStatus::Running || run.current_stage_idx != stage_idx {
+            return;
+        }
+        let Some(context) = self.agents.factory_runs.get(run_id) else {
+            return;
+        };
+        if let Err(err) = self.factory_permission(context) {
+            self.interrupt_factory_run(run_id, &err);
+            return;
+        }
+        let cap = run.stages[stage_idx].capability;
+        if !self.factory.store.policy.allows_stage(cap) {
+            self.interrupt_factory_run(run_id, &format!("The configured permissions do not allow the {} stage. No stage action was dispatched.", cap.label()));
+            return;
+        }
         let needs_worktree = cap.is_mutating()
             && self.factory.store.runs[run_idx].worktree.is_none()
             && !self.factory.pending_host_runs.contains(run_id);
 
         if needs_worktree {
+            if cfg!(test) {
+                return;
+            }
             let repo = self.factory.store.runs[run_idx].repo.clone();
             let title = self.factory.store.runs[run_idx].intent_title.clone();
             self.factory.pending_host_runs.insert(run_id.to_owned());
@@ -1281,7 +1710,7 @@ impl Pui {
             self.factory.store.runs[run_idx].stages[stage_idx].started_at =
                 Some(crate::factory::now_secs());
             let (tx, rx) = mpsc::channel();
-            self.factory.host_rx.push(rx);
+            self.factory.host_rx.push((Some(run_id.to_owned()), rx));
             let ctx = self.ctx.clone();
             let run_id = run_id.to_owned();
             std::thread::spawn(move || {
@@ -1318,6 +1747,22 @@ impl Pui {
                     .worktree
                     .clone()
                     .unwrap_or(repo);
+                if !checks.is_empty() {
+                    let details = format!(
+                        "Run these exact shell checks in {cwd:?}:\n{}",
+                        checks
+                            .iter()
+                            .map(|(_, cmd)| format!("{cmd:?}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                    if !self.host_actions_allowed(run_idx, stage_idx, details, approved_host) {
+                        return;
+                    }
+                }
+                if cfg!(test) {
+                    return;
+                }
                 let policy = self.factory.store.policy.clone();
                 self.factory.pending_host_runs.insert(run_id.to_owned());
                 let stage = &mut self.factory.store.runs[run_idx].stages[stage_idx];
@@ -1325,7 +1770,7 @@ impl Pui {
                 stage.attempt = stage.attempt.saturating_add(1);
                 stage.started_at = Some(crate::factory::now_secs());
                 let (tx, rx) = mpsc::channel();
-                self.factory.host_rx.push(rx);
+                self.factory.host_rx.push((Some(run_id.to_owned()), rx));
                 let ctx = self.ctx.clone();
                 let run_id = run_id.to_owned();
                 std::thread::spawn(move || {
@@ -1366,6 +1811,22 @@ impl Pui {
                     .branch
                     .clone()
                     .unwrap_or_else(|| format!("factory/{run_id}"));
+                let msg = format!("feat(factory): {}", intent.title);
+                let mut details = format!(
+                    "Release from {cwd:?} on branch {branch:?}: if changed, stage all files (git add -A) and git commit -m {msg:?}."
+                );
+                if intent.open_pr_on_release {
+                    details.push_str(&format!(" Then git push -u origin {branch:?} and create a GitHub PR titled {:?} with the intent objective and scorecard.", intent.title));
+                    if intent.enable_pr_autofix {
+                        details
+                            .push_str(" Bind the PR and enable Auto-fix for the originating chat.");
+                    }
+                }
+                if !self.host_actions_allowed(run_idx, stage_idx, details, approved_host)
+                    || cfg!(test)
+                {
+                    return;
+                }
                 let scorecard = self.factory.store.runs[run_idx].evidence.scorecard.clone();
                 let checks_summary = format!(
                     "{}/{} checks passed",
@@ -1383,7 +1844,7 @@ impl Pui {
                 stage.attempt = stage.attempt.saturating_add(1);
                 stage.started_at = Some(crate::factory::now_secs());
                 let (tx, rx) = mpsc::channel();
-                self.factory.host_rx.push(rx);
+                self.factory.host_rx.push((Some(run_id.to_owned()), rx));
                 let ctx = self.ctx.clone();
                 let run_id = run_id.to_owned();
                 std::thread::spawn(move || {
@@ -1392,6 +1853,7 @@ impl Pui {
                     let _ = tx.send(HostJobResult::ReleaseDone {
                         run_id,
                         stage_idx,
+                        enable_autofix: intent.enable_pr_autofix,
                         result: res,
                     });
                     ctx.request_repaint();
@@ -1411,13 +1873,20 @@ impl Pui {
                         .worktree
                         .clone()
                         .unwrap_or_else(|| self.factory.store.runs[run_idx].repo.clone());
+                    let details =
+                        format!("Run this exact Operate shell command in {cwd:?}:\n{cmd:?}");
+                    if !self.host_actions_allowed(run_idx, stage_idx, details, approved_host)
+                        || cfg!(test)
+                    {
+                        return;
+                    }
                     self.factory.pending_host_runs.insert(run_id.to_owned());
                     let stage = &mut self.factory.store.runs[run_idx].stages[stage_idx];
                     stage.status = StageStatus::Running;
                     stage.attempt = stage.attempt.saturating_add(1);
                     stage.started_at = Some(crate::factory::now_secs());
                     let (tx, rx) = mpsc::channel();
-                    self.factory.host_rx.push(rx);
+                    self.factory.host_rx.push((Some(run_id.to_owned()), rx));
                     let ctx = self.ctx.clone();
                     let run_id = run_id.to_owned();
                     std::thread::spawn(move || {
@@ -1484,19 +1953,30 @@ impl Pui {
         };
         let worker_name = format!("Factory · {} · {}", cap.label(), intent.title);
         let now = crate::factory::now_secs();
-        match self.spawn_factory_worker(&worker_name, &prompt, access, &work_cwd, model_override) {
+        match self.spawn_factory_worker(
+            FactoryWorkerOwner::Stage {
+                run_id: run_id.into(),
+                stage_idx,
+            },
+            &worker_name,
+            &prompt,
+            access,
+            &work_cwd,
+            model_override,
+        ) {
             Ok(agent_id) => {
+                let status = self.factory_worker_live_status(&agent_id);
                 let stage = &mut self.factory.store.runs[run_idx].stages[stage_idx];
                 stage.status = StageStatus::Running;
                 stage.attempt = stage.attempt.saturating_add(1);
                 stage.started_at = Some(now);
                 stage.agent_id = Some(agent_id.clone());
-                stage.summary = "Starting worker…".into();
+                stage.summary = status.clone();
                 self.factory.store.record_audit(
                     AuditActor::Agent,
-                    "stage_started",
+                    "worker_scheduled",
                     format!(
-                        "Launched {} worker `{agent_id}` ({access}) for `{run_id}`",
+                        "{} worker `{agent_id}` ({access}) for `{run_id}`: {status}",
                         cap.label()
                     ),
                     Some(run_id.to_owned()),
@@ -1513,6 +1993,12 @@ impl Pui {
             }
         }
     }
+}
+
+fn reset_for_retry(stage: &mut orchestrator::StageExecution) {
+    let attempt = stage.attempt;
+    *stage = orchestrator::StageExecution::pending(stage.capability);
+    stage.attempt = attempt;
 }
 
 fn summarize_artifact(text: &str, cap: Capability) -> String {
@@ -1567,7 +2053,7 @@ fn provision_factory_worktree(
         .output()
         .is_ok_and(|o| o.status.success());
     if !is_git {
-        return Ok((repo.to_path_buf(), branch));
+        return Err("Factory cannot provision an isolated Git worktree for this directory; the source was not modified.".into());
     }
     let base = dirs::data_local_dir()
         .map(|d| d.join("pui").join("worktrees"))

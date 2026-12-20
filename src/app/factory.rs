@@ -14,6 +14,10 @@ use crate::factory::{
 };
 use std::{collections::HashMap, path::Path};
 
+mod admission;
+#[cfg(test)]
+mod admission_tests;
+mod inspector;
 mod runner;
 mod ui;
 
@@ -73,9 +77,9 @@ impl QueueFilter {
             Self::All => "All",
             Self::NeedsHuman => "Needs human",
             Self::Running => "Running",
-            Self::Queued => "Queued",
+            Self::Queued => "Drafts & queued",
             Self::Shipped => "Shipped",
-            Self::Failed => "Failed",
+            Self::Failed => "Failed or cancelled",
         }
     }
 }
@@ -268,6 +272,7 @@ pub(in crate::app) enum HostJobResult {
     ReleaseDone {
         run_id: String,
         stage_idx: usize,
+        enable_autofix: bool,
         result: Result<(String, Option<String>), String>,
     },
     OperateDone {
@@ -276,6 +281,7 @@ pub(in crate::app) enum HostJobResult {
         evidence: CheckEvidence,
     },
     JiraPollDone {
+        source: String,
         cwd: PathBuf,
         result: Result<Vec<(crate::jira::Ticket, crate::jira::Status)>, String>,
     },
@@ -283,8 +289,8 @@ pub(in crate::app) enum HostJobResult {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::app) enum ContextEditorMode {
-    Visual,
     #[default]
+    Visual,
     Split,
     Markdown,
 }
@@ -294,7 +300,7 @@ impl ContextEditorMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Visual => "Preview",
+            Self::Visual => "Visual",
             Self::Split => "Split",
             Self::Markdown => "Markdown",
         }
@@ -313,6 +319,10 @@ pub(in crate::app) struct Factory {
     pub selected_capability: Capability,
     pub store: FactoryStore,
     pub store_dir: Option<PathBuf>,
+    // Process-local authority: a queued intent cannot borrow the next foreground chat's permissions.
+    admissions: HashMap<String, agents::FactoryLaunchContext>,
+    store_lock: Option<std::fs::File>,
+    storage_error: Option<String>,
     pub draft: IntentDraft,
     pub blueprint_draft: BlueprintDraft,
     pub adr_draft: AdrDraft,
@@ -325,12 +335,16 @@ pub(in crate::app) struct Factory {
     pub error: Option<String>,
     pub audit_filter: String,
     pub exported_report_path: Option<PathBuf>,
-    pub host_rx: Vec<Receiver<HostJobResult>>,
+    // None identifies a Jira refresh; stage jobs keep their run identity even if
+    // the sender exits without producing a result.
+    host_rx: Vec<(Option<String>, Receiver<HostJobResult>)>,
     pub pending_host_runs: std::collections::BTreeSet<String>,
     pub jira_poll_in_flight: bool,
     pub last_jira_poll: Option<std::time::Instant>,
     pub jira_board_tickets: Vec<(crate::jira::Ticket, crate::jira::Status)>,
     pub jira_board_error: Option<String>,
+    /// Transient in-Factory worker inspector target (not persisted).
+    pub inspector: Option<inspector::FactoryInspector>,
 }
 
 impl Default for Factory {
@@ -339,14 +353,17 @@ impl Default for Factory {
             open: false,
             tab: FactoryTab::Floor,
             floor_kanban: true,
-            arch_editor_mode: ContextEditorMode::Split,
-            policies_editor_mode: ContextEditorMode::Split,
+            arch_editor_mode: ContextEditorMode::Visual,
+            policies_editor_mode: ContextEditorMode::Visual,
             filter: QueueFilter::All,
             search: String::new(),
             selected_run: None,
             selected_capability: Capability::Understand,
             store: FactoryStore::default(),
             store_dir: None,
+            admissions: HashMap::new(),
+            store_lock: None,
+            storage_error: None,
             draft: IntentDraft::default(),
             blueprint_draft: BlueprintDraft::default(),
             adr_draft: AdrDraft::default(),
@@ -365,6 +382,7 @@ impl Default for Factory {
             last_jira_poll: None,
             jira_board_tickets: Vec::new(),
             jira_board_error: None,
+            inspector: None,
         }
     }
 }
@@ -380,18 +398,47 @@ impl Factory {
             return this;
         }
         if let Some(dir) = crate::factory::default_store_dir() {
-            this.store = FactoryStore::load_from(&dir);
-            this.store_dir = Some(dir);
+            this.open_store(dir);
             this.selected_run = this.store.runs.last().map(|r| r.id.clone());
+        } else {
+            this.storage_error = Some("Factory storage is unavailable. No work will start.".into());
         }
         this
     }
 
+    fn open_store(&mut self, dir: PathBuf) {
+        const FACTORY_LOCK: &str = "a6380613-88ec-48a2-b2a8-ed1d7f9ec570";
+        match crate::tasks::store::lock(&dir, FACTORY_LOCK) {
+            Ok(lock) => self.store_lock = Some(lock),
+            Err(err) => {
+                self.storage_error = Some(if err == crate::tasks::store::LOCK_CONFLICT {
+                    "Software Factory is running in another Pui window. Manage runs there, or retry after closing that window.".into()
+                } else {
+                    format!("Cannot open Factory storage: {err}")
+                });
+            }
+        }
+        match FactoryStore::load_from(&dir) {
+            Ok(store) => self.store = store,
+            Err(err) => self.storage_error = Some(err),
+        }
+        self.store_dir = Some(dir);
+    }
+
+    pub(super) fn storage_blocked(&self) -> Option<&str> {
+        self.storage_error.as_deref()
+    }
+
     pub fn persist(&mut self) {
+        if self.storage_blocked().is_some() {
+            return;
+        }
         if let Some(dir) = &self.store_dir
             && let Err(err) = self.store.save_to(dir)
         {
-            self.error = Some(err);
+            self.storage_error = Some(format!(
+                "Could not save Factory state: {err}. New work is paused to preserve existing records."
+            ));
         }
     }
 
@@ -407,7 +454,9 @@ impl Factory {
         self.store
             .runs
             .iter()
-            .filter(|r| r.status == RunStatus::Running)
+            // A run waiting for approval keeps its lane: resuming it must not
+            // exceed the limit after another intent has been admitted.
+            .filter(|r| matches!(r.status, RunStatus::Running | RunStatus::NeedsHuman))
             .count()
     }
 }
@@ -424,6 +473,10 @@ impl Pui {
         self.background_tasks.open = false;
         self.pr_pane.close();
         self.factory.open = true;
+        self.factory.inspector = None;
+        if self.factory.storage_blocked().is_some() {
+            return;
+        }
         // Ensure repo context entry exists for current workspace (non-mutating on disk).
         let cwd = self.prefs.cwd.clone();
         if !self.demo && self.factory.store.context_for(&cwd).is_none() && cwd.is_dir() {
@@ -433,8 +486,7 @@ impl Pui {
             pack.architecture = arch;
             pack.default_checks = checks;
             pack.last_scanned_at = Some(now);
-            let _ = pack.load_from_repo(&cwd);
-            let _ = self.factory.store.load_blueprints_from_repo(&cwd);
+            // Import repo-supplied settings only on the explicit Load action.
             self.factory.persist();
         }
         if !self.demo
@@ -455,11 +507,26 @@ impl Pui {
         path: Option<PathBuf>,
         agent_id: Option<String>,
     ) {
-        let target_repo = if cwd.is_dir() {
-            cwd
-        } else {
-            self.prefs.cwd.clone()
-        };
+        if self.factory.storage_blocked().is_some() {
+            self.open_factory();
+            return;
+        }
+        if self.factory.draft.open || self.factory.draft.refining_agent.is_some() {
+            self.open_factory();
+            self.factory.tab = FactoryTab::Queue;
+            self.factory.draft.open = true;
+            self.factory.error = Some("Your existing intent is still open. Finish or close it before sending another chat; nothing was replaced.".into());
+            return;
+        }
+        if !cwd.is_dir() {
+            self.open_factory();
+            self.factory.error = Some(format!(
+                "This chat’s folder is unavailable: {}. No intent was created. Restore the folder and try again.",
+                cwd.display()
+            ));
+            return;
+        }
+        let target_repo = cwd;
         if !self.demo
             && self.factory.store.context_for(&target_repo).is_none()
             && target_repo.is_dir()
@@ -470,7 +537,6 @@ impl Pui {
             pack.architecture = arch;
             pack.default_checks = checks;
             pack.last_scanned_at = Some(now);
-            let _ = pack.load_from_repo(&target_repo);
         }
 
         // Gather rich technical context (messages + modified files + ticket keys)
@@ -562,6 +628,11 @@ impl Pui {
         &mut self,
         launch_now: bool,
     ) -> Result<String, String> {
+        if self.factory.draft.refining_agent.is_some() {
+            return Err(
+                "Wait for the AI refiner or cancel it, then review and submit the intent.".into(),
+            );
+        }
         let now = crate::factory::now_secs();
         let cwd = self
             .factory
@@ -595,8 +666,17 @@ impl Pui {
             intent.trigger =
                 TriggerSource::Ticket(self.factory.draft.trigger_ticket.trim().to_owned());
         }
-        if let Ok(b) = self.factory.draft.budget_usd.trim().parse::<f64>() {
-            intent.budget_usd = b;
+        intent.budget_usd = self
+            .factory
+            .draft
+            .budget_usd
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| "Enter a numeric budget between $0.10 and $500.00.".to_owned())?;
+        if self.factory.store.blueprint(&intent.blueprint_id).is_none() {
+            return Err(
+                "This blueprint is no longer available. Select another before submitting.".into(),
+            );
         }
         let mut idx = 1usize;
         for line in self.factory.draft.criteria_lines.lines() {
@@ -631,6 +711,8 @@ impl Pui {
             }
         }
         intent.validate()?;
+        let source = self.ensure_agent();
+        self.admit_factory_intent(&intent.id, &source)?;
         intent.status = IntentStatus::Queued;
         let id = intent.id.clone();
         let title = intent.title.clone();
@@ -643,6 +725,13 @@ impl Pui {
             Some(id.clone()),
             None,
         );
+        // Persist before discarding the form or archiving a source chat. A failed
+        // write must not launch a worker or hide the only durable copy of the input.
+        self.factory.persist();
+        if let Some(reason) = self.factory.storage_blocked().map(str::to_owned) {
+            self.factory.admissions.remove(&id);
+            return Err(reason);
+        }
         let source_to_archive = self
             .factory
             .draft

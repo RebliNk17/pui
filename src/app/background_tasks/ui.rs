@@ -278,6 +278,7 @@ impl Pui {
                 !active.is_empty()
                     && n.background
                     && n.workflow_id.is_none()
+                    && n.factory_owner.is_none()
                     && n.parent.as_deref() == Some(active.as_str())
                     && is_node_running(n)
             })
@@ -576,6 +577,7 @@ impl Pui {
         self.files.close();
         self.inspector_panel = false;
         self.pr_pane.close();
+        self.factory.open = false;
         if let Some(id) = agent {
             self.background_tasks.open_agent(id);
         } else if let Some(id) = shell {
@@ -803,6 +805,7 @@ impl Pui {
             if !active.is_empty()
                 && node.background
                 && node.workflow_id.is_none()
+                && node.factory_owner.is_none()
                 && node.parent.as_deref() == Some(active)
             {
                 let snap = self.snapshot_agent(node);
@@ -1236,7 +1239,9 @@ impl Pui {
             .agents
             .nodes
             .values()
-            .filter(|n| n.background && n.parent.as_deref() == Some(parent_id))
+            .filter(|n| {
+                n.background && n.factory_owner.is_none() && n.parent.as_deref() == Some(parent_id)
+            })
             .map(|n| self.snapshot_agent(n))
             .collect();
         child_agents.sort_by_key(|a| std::cmp::Reverse(a.created));

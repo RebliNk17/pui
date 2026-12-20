@@ -169,15 +169,28 @@ impl ContextPack {
         if !dir.is_dir() {
             return Ok(false);
         }
-        if let Ok(arch) = fs::read_to_string(dir.join("architecture.md")) {
+        // Validate all supplied files before replacing any locally edited fields.
+        let read_optional = |name: &str| -> Result<Option<String>, String> {
+            let path = dir.join(name);
+            match fs::read_to_string(&path) {
+                Ok(raw) => Ok(Some(raw)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(format!("Cannot read {}: {err}", path.display())),
+            }
+        };
+        let architecture = read_optional("architecture.md")?;
+        let policies = read_optional("policies.md")?;
+        let meta = read_optional("context.json")?
+            .map(|raw| serde_json::from_str::<RepoContextMeta>(&raw))
+            .transpose()
+            .map_err(|e| format!("Invalid {}: {e}", dir.join("context.json").display()))?;
+        if let Some(arch) = architecture {
             self.architecture = arch;
         }
-        if let Ok(policies) = fs::read_to_string(dir.join("policies.md")) {
+        if let Some(policies) = policies {
             self.policies = policies;
         }
-        if let Ok(raw) = fs::read_to_string(dir.join("context.json")) {
-            let meta: RepoContextMeta = serde_json::from_str(&raw)
-                .map_err(|e| format!("Invalid {}: {e}", dir.join("context.json").display()))?;
+        if let Some(meta) = meta {
             self.decisions = meta.decisions;
             self.services = meta.services;
             self.default_checks = meta.default_checks;

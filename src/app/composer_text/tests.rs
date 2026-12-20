@@ -6,6 +6,60 @@ fn style(source: &str, needle: &str) -> Style {
 }
 
 #[test]
+fn visual_document_edits_markdown_in_place_and_keeps_formatted_source() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut source = String::from("## Design\n\nUse **שלום** and `cargo`.");
+    let id = egui::Id::new("factory-test-document");
+    let render = |source: &mut String, events| {
+        let mut changed = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    changed = edit_document(ui, id, source, "Type here").changed();
+                });
+            },
+        );
+        changed
+    };
+    assert!(!render(&mut source, vec![]));
+    ctx.memory_mut(|m| m.request_focus(id));
+    let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::one(CCursor::new(
+            source.chars().count(),
+        ))));
+    state.store(&ctx, id);
+    assert!(render(
+        &mut source,
+        vec![egui::Event::Text(" Done.".into())]
+    ));
+    assert_eq!(source, "## Design\n\nUse **שלום** and `cargo`. Done.");
+    let _ = ctx.run(Default::default(), |ctx| {
+        let (galley, _) = layout_presentation(ctx, &source, 400.0, None, None, true);
+        assert_eq!(galley.job.text, source);
+        let visible: String = galley
+            .rows
+            .iter()
+            .flat_map(|r| r.glyphs.iter().map(|g| g.chr))
+            .collect();
+        assert!(!visible.contains('#') && !visible.contains('*') && !visible.contains('`'));
+        assert!(
+            galley
+                .job
+                .sections
+                .iter()
+                .any(|s| s.format.font_id.size == 17.0)
+        );
+    });
+}
+
+#[test]
 fn rtl_composer_aligns_wrapped_prose_but_not_fenced_source() {
     let ctx = egui::Context::default();
     theme::install(&ctx);

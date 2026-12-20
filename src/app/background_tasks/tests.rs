@@ -117,6 +117,7 @@ fn sidebar_child_sessions_and_background_subagents_are_strictly_separated() {
     app.agents.nodes.insert(
         other_id.clone(),
         agents::Node {
+            factory_owner: None,
             id: other_id.clone(),
             parent: None,
             name: "Unrelated other project chat".into(),
@@ -713,6 +714,7 @@ fn detail_view_renders_markdown_stats_footer_warning_callout_and_fallbacks() {
         app.agents.nodes.insert(
             ok_id.clone(),
             agents::Node {
+                factory_owner: None,
                 id: ok_id.clone(),
                 parent: Some(root.clone()),
                 name: "Audit layout insets".into(),
@@ -818,6 +820,7 @@ fn detail_view_renders_markdown_stats_footer_warning_callout_and_fallbacks() {
         app.agents.nodes.insert(
             fail_id.clone(),
             agents::Node {
+                factory_owner: None,
                 id: fail_id.clone(),
                 parent: Some(root.clone()),
                 name: "Broken run".into(),
@@ -880,6 +883,7 @@ fn detail_view_renders_markdown_stats_footer_warning_callout_and_fallbacks() {
         app.agents.nodes.insert(
             stop_id.clone(),
             agents::Node {
+                factory_owner: None,
                 id: stop_id.clone(),
                 parent: Some(root.clone()),
                 name: "Cancelled run".into(),
@@ -943,6 +947,7 @@ fn detail_view_renders_markdown_stats_footer_warning_callout_and_fallbacks() {
         app.agents.nodes.insert(
             fresh_id.clone(),
             agents::Node {
+                factory_owner: None,
                 id: fresh_id.clone(),
                 parent: Some(root.clone()),
                 name: "Queued run".into(),

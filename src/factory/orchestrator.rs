@@ -299,11 +299,12 @@ pub fn build_capability_prompt(
         intent.autonomy.label()
     ));
 
-    // Hide holdout criteria from Build so the coding agent cannot game acceptance checks.
+    // Planning/design artifacts feed Build, so only the independent evaluator
+    // may receive a holdout, not any upstream stage generating those artifacts.
     let visible_criteria: Vec<_> = intent
         .acceptance_criteria
         .iter()
-        .filter(|c| capability != Capability::Build || !c.holdout)
+        .filter(|c| capability == Capability::Evaluate || !c.holdout)
         .collect();
     if !visible_criteria.is_empty() {
         prompt.push_str("## Acceptance Criteria\n");
@@ -345,7 +346,18 @@ pub fn build_capability_prompt(
     }
 
     if capability == Capability::Build && !run.evidence.checks.is_empty() {
-        let failed: Vec<_> = run.evidence.checks.iter().filter(|c| !c.passed).collect();
+        let failed: Vec<_> = run
+            .evidence
+            .checks
+            .iter()
+            .filter(|check| {
+                !check.passed
+                    && !intent
+                        .acceptance_criteria
+                        .iter()
+                        .any(|criterion| criterion.holdout && criterion.id == check.id)
+            })
+            .collect();
         if !failed.is_empty() {
             prompt.push_str("## Failed Frozen Checks to Fix\n");
             for chk in failed {

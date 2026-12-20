@@ -1331,6 +1331,7 @@ impl Pui {
             self.agents.nodes.insert(
                 id.to_owned(),
                 agents::Node {
+                    factory_owner: None,
                     id: id.to_owned(),
                     parent: Some(root.clone()),
                     name: name.to_owned(),

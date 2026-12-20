@@ -1287,7 +1287,7 @@ impl Pui {
         }
 
         if let Some(signal) = pr_trigger_signal {
-            self.notify_factory_pr_signal(&signal);
+            self.notify_factory_pr_signal(agent_id, &signal);
         }
 
         if auto_fix_enabled {

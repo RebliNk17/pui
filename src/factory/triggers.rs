@@ -11,6 +11,16 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 const MAX_SEEN_FINGERPRINTS: usize = 256;
 
+/// Only the Queued state is consumed by the automatic lane scheduler. An
+/// observed event without auto-launch permission stays reviewable as a draft.
+fn intake_status(auto_launch: bool) -> IntentStatus {
+    if auto_launch {
+        IntentStatus::Queued
+    } else {
+        IntentStatus::Draft
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScheduledTriggerRule {
     pub id: String,
@@ -290,7 +300,10 @@ pub fn handle_jira_signal(
         matches!(&i.trigger, TriggerSource::Ticket(k) if k.eq_ignore_ascii_case(&signal.key))
             && matches!(
                 i.status,
-                IntentStatus::Queued | IntentStatus::Running | IntentStatus::NeedsHuman
+                IntentStatus::Draft
+                    | IntentStatus::Queued
+                    | IntentStatus::Running
+                    | IntentStatus::NeedsHuman
             )
     });
     if already_active {
@@ -359,7 +372,7 @@ pub fn handle_jira_signal(
         blueprint_id,
         now,
     );
-    intent.status = IntentStatus::Queued;
+    intent.status = intake_status(auto_launch);
     intent.autonomy = autonomy;
     intent.risk_tier = risk_tier;
     intent.budget_usd = budget;
@@ -459,7 +472,7 @@ pub fn handle_pr_signal(
         blueprint_id,
         now,
     );
-    intent.status = IntentStatus::Queued;
+    intent.status = intake_status(auto_launch);
     intent.autonomy = autonomy;
     intent.risk_tier = RiskTier::Medium;
     intent.budget_usd = budget;
@@ -557,7 +570,7 @@ pub fn handle_scheduled_signal(
         blueprint_id,
         now,
     );
-    intent.status = IntentStatus::Queued;
+    intent.status = intake_status(auto_launch);
     intent.risk_tier = risk_tier;
     intent.autonomy = autonomy;
     intent.budget_usd = budget_usd;

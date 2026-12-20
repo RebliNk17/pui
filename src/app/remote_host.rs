@@ -3361,6 +3361,7 @@ mod tests {
         app.agents.nodes.insert(
             "agent-1".into(),
             agents::Node {
+                factory_owner: None,
                 id: "agent-1".into(),
                 parent: None,
                 name: "Main chat".into(),
@@ -3395,6 +3396,7 @@ mod tests {
         app.agents.nodes.insert(
             "agent-2".into(),
             agents::Node {
+                factory_owner: None,
                 id: "agent-2".into(),
                 parent: Some("agent-1".into()),
                 name: "local-sandbox".into(),
@@ -3429,6 +3431,7 @@ mod tests {
         app.agents.nodes.insert(
             "agent-4".into(),
             agents::Node {
+                factory_owner: None,
                 id: "agent-4".into(),
                 parent: Some("agent-1".into()),
                 name: "bg-helper".into(),
@@ -3533,6 +3536,7 @@ mod tests {
         app.agents.nodes.insert(
             "agent-2".into(),
             agents::Node {
+                factory_owner: None,
                 id: "agent-2".into(),
                 parent: None,
                 name: "Phone chat".into(),

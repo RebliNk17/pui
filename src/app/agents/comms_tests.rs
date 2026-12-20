@@ -215,6 +215,7 @@ fn family_notes_dir_resolves_identically_across_family_and_differs_across_famili
     app.agents.nodes.insert(
         other_root.clone(),
         Node {
+            factory_owner: None,
             id: other_root.clone(),
             parent: None,
             name: "Other family".into(),
@@ -303,6 +304,7 @@ fn sibling_messaging_succeeds_in_same_family_blocks_readonly_task_and_rejects_ot
     app.agents.nodes.insert(
         outsider.clone(),
         Node {
+            factory_owner: None,
             id: outsider.clone(),
             parent: None,
             name: "Unrelated root".into(),

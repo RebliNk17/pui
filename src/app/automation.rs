@@ -557,15 +557,18 @@ impl Pui {
                     job.completed = true;
                     job.enabled = false;
                 } else {
-                    cron_factory_signal = Some(crate::factory::triggers::ScheduledJobSignal {
-                        job_id: job.id.clone(),
-                        job_name: job.name.clone(),
-                        is_monitor: false,
-                        cwd: job.creator.cwd.clone(),
-                        message: job.message.clone(),
-                        output_excerpt: String::new(),
-                        fired_at: job.last_run.unwrap_or_else(now).max(0) as u64,
-                    });
+                    cron_factory_signal = Some((
+                        job.creator.id.clone(),
+                        crate::factory::triggers::ScheduledJobSignal {
+                            job_id: job.id.clone(),
+                            job_name: job.name.clone(),
+                            is_monitor: false,
+                            cwd: job.creator.cwd.clone(),
+                            message: job.message.clone(),
+                            output_excerpt: String::new(),
+                            fired_at: job.last_run.unwrap_or_else(now).max(0) as u64,
+                        },
+                    ));
                 }
             } else {
                 job.enabled = false;
@@ -574,8 +577,8 @@ impl Pui {
                 );
             }
         }
-        if let Some(signal) = cron_factory_signal {
-            self.notify_factory_scheduled_signal(&signal);
+        if let Some((owner, signal)) = cron_factory_signal {
+            self.notify_factory_scheduled_signal(&owner, &signal);
         }
         let _ = self.automation.persist();
     }
@@ -687,7 +690,7 @@ impl Pui {
                     return;
                 }
                 if let Some(signal) = monitor_factory_signal {
-                    self.notify_factory_scheduled_signal(&signal);
+                    self.notify_factory_scheduled_signal(&owner, &signal);
                 }
             }
             let connected = if owner == self.agents.active {

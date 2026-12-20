@@ -291,16 +291,15 @@ pub fn compute_scorecard(
     let quality = if !pack.checks.is_empty() {
         let passed = pack.checks.iter().filter(|c| c.passed).count();
         let total = pack.checks.len();
-        if passed == total && evaluator_passed != Some(false) {
-            DimensionResult {
-                status: GateStatus::Pass,
-                summary: format!("{passed}/{total} frozen checks passed"),
-            }
-        } else {
-            DimensionResult {
-                status: GateStatus::Fail,
-                summary: format!("{passed}/{total} checks passed"),
-            }
+        let (status, review) = match (passed == total, evaluator_passed) {
+            (false, _) => (GateStatus::Fail, "checks failed"),
+            (true, Some(false)) => (GateStatus::Fail, "review did not pass"),
+            (true, None) => (GateStatus::Pending, "awaiting independent review"),
+            (true, Some(true)) => (GateStatus::Pass, "review passed"),
+        };
+        DimensionResult {
+            status,
+            summary: format!("{passed}/{total} checks passed · {review}"),
         }
     } else if let Some(ok) = evaluator_passed {
         DimensionResult {
@@ -335,9 +334,13 @@ pub fn compute_scorecard(
     let security = if crit_or_high > 0 || security_agent_passed == Some(false) {
         DimensionResult {
             status: GateStatus::Fail,
-            summary: format!("{crit_or_high} high/critical finding(s)"),
+            summary: if crit_or_high > 0 {
+                format!("{crit_or_high} high/critical finding(s)")
+            } else {
+                "Security review did not pass".into()
+            },
         }
-    } else if security_agent_passed == Some(true) || !pack.diff.changed_files.is_empty() {
+    } else if security_agent_passed == Some(true) {
         if med > 0 {
             DimensionResult {
                 status: GateStatus::Warn,

@@ -952,6 +952,7 @@ impl Pui {
             }
 
             let node = agents::Node {
+                factory_owner: None,
                 id: child_id.clone(),
                 parent: Some(parent_id.clone()),
                 name: name.clone(),

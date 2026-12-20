@@ -78,6 +78,7 @@ pub struct Options {
     pub demo_agents: bool,
     pub demo_sidebar_density: bool,
     pub demo_kanban: bool,
+    pub demo_factory: Option<String>,
     pub demo_automation: bool,
     pub demo_task: bool,
     pub demo_task_proposal: bool,
@@ -371,6 +372,15 @@ fn main() -> eframe::Result {
             "--demo-automation" => {
                 options.demo = true;
                 options.demo_automation = true;
+            }
+            "--demo-factory"
+            | "--demo-factory=queue"
+            | "--demo-factory=context"
+            | "--demo-factory=governance"
+            | "--demo-factory=audit" => {
+                options.demo = true;
+                options.demo_factory =
+                    Some(arg.split_once('=').map_or("floor", |(_, tab)| tab).into());
             }
             "--demo-kanban" => {
                 options.demo = true;

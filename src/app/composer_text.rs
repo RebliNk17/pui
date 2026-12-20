@@ -8,6 +8,7 @@ use std::{ops::Range, sync::Arc};
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Style {
     bold: bool,
+    heading: u8,
     italic: bool,
     code: bool,
     link: bool,
@@ -271,10 +272,14 @@ pub(super) fn widget_id(_ctx: &egui::Context, label: &str) -> egui::Id {
 }
 
 fn selection(ctx: &egui::Context, source: &str) -> Option<Range<usize>> {
-    if !ctx.memory(|m| m.has_focus(composer_text::widget_id(ctx, "composer"))) {
+    selection_for(ctx, widget_id(ctx, "composer"), source)
+}
+
+fn selection_for(ctx: &egui::Context, id: egui::Id, source: &str) -> Option<Range<usize>> {
+    if !ctx.memory(|m| m.has_focus(id)) {
         return None;
     }
-    let state = egui::TextEdit::load_state(ctx, composer_text::widget_id(ctx, "composer"))?;
+    let state = egui::TextEdit::load_state(ctx, id)?;
     let range = state.cursor.char_range()?.as_sorted_char_range();
     Some(byte_index(source, range.start)..byte_index(source, range.end))
 }
@@ -303,7 +308,39 @@ fn presentation_galley(
     width: f32,
     selection: Option<Range<usize>>,
 ) -> Arc<egui::Galley> {
-    layout_presentation(ctx, source, width, selection, None).0
+    layout_presentation(ctx, source, width, selection, None, false).0
+}
+
+/// A styled text editor backed by the original Markdown, not a preview with a
+/// second buffer. Keep cursor, selection, clipboard, undo, and IME in source coordinates.
+pub(super) fn edit_document(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    source: &mut String,
+    hint: &str,
+) -> egui::Response {
+    let background = ui.painter().add(egui::Shape::Noop);
+    let mut layouter = |ui: &egui::Ui, text: &dyn TextBuffer, width| {
+        layout_presentation(
+            ui.ctx(),
+            text.as_str(),
+            width,
+            selection_for(ui.ctx(), id, text.as_str()),
+            None,
+            true,
+        )
+        .0
+    };
+    let edited = egui::TextEdit::multiline(source)
+        .id(id)
+        .frame(false)
+        .desired_width(f32::INFINITY)
+        .desired_rows(4)
+        .hint_text(hint)
+        .layouter(&mut layouter)
+        .show(ui);
+    decorate(ui, background, &edited, source);
+    edited.response
 }
 
 fn layout_presentation(
@@ -312,8 +349,25 @@ fn layout_presentation(
     width: f32,
     selection: Option<Range<usize>>,
     highlight: Option<&egui::Ui>,
+    document: bool,
 ) -> (Arc<egui::Galley>, Option<usize>) {
-    let presentation = Presentation::new(source, selection);
+    let mut presentation = Presentation::new(source, selection.clone());
+    if document {
+        for (event, range) in Parser::new(source).into_offset_iter() {
+            if let Event::Start(Tag::Heading { level, .. }) = event {
+                presentation.apply(range.clone(), |s| s.heading = level as u8);
+                let line = &source[range.clone()];
+                let hashes = line.bytes().take_while(|&b| b == b'#').count();
+                let end = range.start + hashes;
+                if hashes > 0
+                    && line[hashes..].starts_with(' ')
+                    && !editing(&(range.start..end + 1), selection.clone())
+                {
+                    presentation.hide(range.start..end + 1);
+                }
+            }
+        }
+    }
     let colors = theme::palette(ctx);
     let mut display = LayoutJob::default();
     let inset = if presentation.lists.is_empty() && presentation.blocks.is_empty() {
@@ -340,8 +394,14 @@ fn layout_presentation(
         let format = TextFormat {
             font_id: if style.code {
                 FontId::monospace(14.0)
-            } else if style.bold {
-                FontId::new(14.0, egui::FontFamily::Name("body-bold".into()))
+            } else if style.bold || style.heading != 0 {
+                let size = match style.heading {
+                    1 => 20.0,
+                    2 => 17.0,
+                    3..=6 => 15.0,
+                    _ => 14.0,
+                };
+                FontId::new(size, egui::FontFamily::Name("body-bold".into()))
             } else {
                 FontId::proportional(14.0)
             },
@@ -540,7 +600,7 @@ fn decorate_galley(
 pub(crate) fn show_message(ui: &mut egui::Ui, source: &str) {
     let width = ui.available_width();
     let background = ui.painter().add(egui::Shape::Noop);
-    let (mut galley, active) = layout_presentation(ui.ctx(), source, width, None, Some(ui));
+    let (mut galley, active) = layout_presentation(ui.ctx(), source, width, None, Some(ui), false);
     Arc::make_mut(&mut galley).rect.max.x = width;
     let response = ui.add(egui::Label::new(galley.clone()).selectable(true));
     decorate_galley(

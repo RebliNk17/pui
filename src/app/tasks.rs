@@ -940,6 +940,7 @@ impl Pui {
             .unwrap_or_default()
     }
     pub(super) fn open_task_from_board(&mut self, task: String, run: Option<String>) {
+        self.factory.open = false;
         self.tasks.activity_target = None;
         self.task_retry_recovery_reconciliation(&task);
         self.tasks.updates.requested = true;

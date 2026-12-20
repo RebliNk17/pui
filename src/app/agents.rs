@@ -6,7 +6,23 @@ use std::collections::BTreeMap;
 mod comms_tests;
 mod idle;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum FactoryWorkerOwner {
+    Stage { run_id: String, stage_idx: usize },
+    Refiner,
+}
+
+/// In-memory launch policy. Never reconstruct an executable run from saved IDs.
+#[derive(Clone)]
+pub(super) struct FactoryLaunchContext {
+    pub source: String,
+    pub pending_host_consent: Option<(usize, String)>,
+    permission: settings::PermissionMode,
+    model: Option<String>,
+}
+
 pub(super) struct Node {
+    pub factory_owner: Option<FactoryWorkerOwner>,
     pub id: String,
     pub parent: Option<String>,
     pub name: String,
@@ -202,6 +218,7 @@ pub(super) struct SideSessionReport {
 #[derive(Default)]
 pub(super) struct Agents {
     pub nodes: BTreeMap<String, Node>,
+    pub factory_runs: BTreeMap<String, FactoryLaunchContext>,
     pub(super) parked: BTreeMap<String, Chat>,
     recent_roots: std::collections::VecDeque<String>,
     pub active: String,
@@ -389,6 +406,7 @@ impl Pui {
         self.agents.nodes.insert(
             id.clone(),
             Node {
+                factory_owner: None,
                 id: id.clone(),
                 parent: None,
                 name: if name.is_empty() {
@@ -565,6 +583,7 @@ impl Pui {
             self.agents.nodes.insert(
                 record.id.clone(),
                 Node {
+                    factory_owner: None,
                     id: record.id,
                     parent: record.parent,
                     name: record.name,
@@ -809,6 +828,7 @@ impl Pui {
         self.agents.nodes.insert(
             id.clone(),
             Node {
+                factory_owner: None,
                 id: id.clone(),
                 parent: None,
                 name: self
@@ -863,7 +883,18 @@ impl Pui {
         {
             return;
         }
+        if let Some(owner) = self
+            .agents
+            .nodes
+            .get(id)
+            .and_then(|n| n.factory_owner.clone())
+        {
+            self.open_factory();
+            self.open_factory_inspector(owner, id.to_owned());
+            return;
+        }
         self.kanban.open = false;
+        self.factory.open = false;
         self.automation.open = false;
         self.tasks.open = false;
         if self.agents.nodes.get(id).is_some_and(|n| n.background) {
@@ -1368,7 +1399,7 @@ impl Pui {
             .agents
             .nodes
             .values()
-            .filter(|n| self.same_family(id, &n.id) && !n.stopped)
+            .filter(|n| n.factory_owner.is_none() && self.same_family(id, &n.id) && !n.stopped)
             .map(|n| format!("{} ({}) [{}]", n.name, n.id, n.status))
             .collect();
         if live.is_empty() {
@@ -1486,7 +1517,7 @@ impl Pui {
             node.failure = None;
             node.settled = false;
             node.result = None;
-            node.needs_report = node.parent.is_some();
+            node.needs_report = node.parent.is_some() && node.factory_owner.is_none();
             node.reported = node.parent.is_none();
         }
     }
@@ -1519,7 +1550,9 @@ impl Pui {
                 "Idle · process released".into()
             } else if node.setup.is_some() {
                 "Preparing worktree".into()
-            } else if node.needs_report && self.client.is_none() {
+            } else if (node.needs_report || node.factory_owner.is_some() && node.launch.is_none())
+                && self.client.is_none()
+            {
                 "Queued".into()
             } else {
                 label.into()
@@ -1563,6 +1596,14 @@ impl Pui {
                 node.finished_at = None;
             }
             if record["type"] == "agent_settled" {
+                if node.factory_owner.is_some() {
+                    if record["aborted"] == true {
+                        node.failure = Some("Factory worker was interrupted.".into());
+                    } else if self.client.is_none() && !node.settled && node.failure.is_none() {
+                        // poll_rpc also synthesizes a settle when transport exits. Partial output is not a verdict.
+                        node.failure = Some("Factory worker disconnected before settling.".into());
+                    }
+                }
                 node.settled = true;
                 if node.background {
                     node.finished_at = Some(std::time::SystemTime::now());
@@ -1683,54 +1724,129 @@ impl Pui {
         );
         true
     }
-    /// Dedicated worker launcher for Software Factory capabilities and the
-    /// "Structure with AI" Intent Refiner. Never blocks on foreground `ultracode_ready`,
-    /// resolves a guaranteed valid model (falling back cleanly to Pi's default instead
-    /// of `"/"`), and selects non-stalling permissions for sandboxed read-only / worktree lanes.
-    pub(in crate::app) fn spawn_factory_worker(
+    pub(super) fn factory_launch_context(
+        &self,
+        source: &str,
+    ) -> Result<FactoryLaunchContext, String> {
+        let state = if source == self.agents.active {
+            &self.state
+        } else {
+            &self
+                .agents
+                .parked
+                .get(source)
+                .ok_or("Originating Factory chat is unavailable.")?
+                .state
+        };
+        let context = FactoryLaunchContext {
+            permission: self.agent_settings(source).permission,
+            source: source.into(),
+            pending_host_consent: None,
+            model: (!state.provider.trim().is_empty() && !state.model.trim().is_empty())
+                .then(|| format!("{}/{}", state.provider.trim(), state.model.trim())),
+        };
+        self.factory_permission(&context)?;
+        Ok(context)
+    }
+
+    pub(super) fn factory_permission(
+        &self,
+        context: &FactoryLaunchContext,
+    ) -> Result<settings::PermissionMode, String> {
+        let parent = self
+            .agents
+            .nodes
+            .get(&context.source)
+            .ok_or("Originating Factory chat is unavailable.")?;
+        let current = self.agent_settings(&context.source).permission;
+        if parent.stopped
+            || parent.cloud_host.is_some()
+            || parent.access == "read-only"
+            || current == settings::PermissionMode::Plan
+            || context.permission == settings::PermissionMode::Plan
+        {
+            return Err(
+                "Factory execution requires a writable local chat outside Plan mode.".into(),
+            );
+        }
+        Ok(if current.rank() < context.permission.rank() {
+            current
+        } else {
+            context.permission
+        })
+    }
+
+    pub(super) fn owns_factory_worker(&self, id: &str, owner: &FactoryWorkerOwner) -> bool {
+        self.agents
+            .nodes
+            .get(id)
+            .is_some_and(|node| node.factory_owner.as_ref() == Some(owner))
+    }
+
+    fn unfinished_worker_count(&self) -> usize {
+        self.agents
+            .nodes
+            .values()
+            .filter(|node| {
+                node.parent.is_some()
+                    && !node.stopped
+                    && node.failure.is_none()
+                    && node.result.is_none()
+                    && !node.settled
+            })
+            .count()
+    }
+
+    pub(super) fn spawn_factory_worker(
         &mut self,
+        owner: FactoryWorkerOwner,
         name: &str,
         task: &str,
         access: &str,
         cwd: &std::path::Path,
         model_override: Option<String>,
     ) -> Result<String, String> {
-        let source = self.ensure_agent();
-        let access = match access {
-            "read-only" | "workspace" | "worktree" => access,
-            _ => "read-only",
-        };
-        let resolved_model = model_override
-            .map(|m| m.trim().to_owned())
-            .filter(|m| !m.is_empty())
-            .or_else(|| {
-                (!self.state.provider.trim().is_empty() && !self.state.model.trim().is_empty())
-                    .then(|| format!("{}/{}", self.state.provider.trim(), self.state.model.trim()))
-            })
-            .or_else(|| {
-                self.catalog
-                    .models
-                    .first()
-                    .map(|m| format!("{}/{}", m.model.provider, m.model.id))
-            });
-        // Read-only Factory workers are already strictly read-only at the sandbox/extension
-        // level, so use DontAsk to prevent invisible approval stalls. Mutating Build workers
-        // run inside an isolated Git worktree and default to AcceptEdits (or user's broader mode).
-        let permission = if access == "read-only" {
-            settings::PermissionMode::DontAsk
-        } else {
-            let cur = self.agent_settings(&source).permission;
-            match cur {
-                settings::PermissionMode::Bypass
-                | settings::PermissionMode::Auto
-                | settings::PermissionMode::AcceptEdits => cur,
-                _ => settings::PermissionMode::AcceptEdits,
+        let context = match &owner {
+            FactoryWorkerOwner::Refiner => {
+                let source = self.ensure_agent();
+                self.factory_launch_context(&source)?
             }
+            FactoryWorkerOwner::Stage { run_id, .. } => self
+                .agents
+                .factory_runs
+                .get(run_id)
+                .cloned()
+                .ok_or("Run has no live launch context; no worker was started.")?,
         };
+        let parent_mode = self.factory_permission(&context)?;
+        let permission = match access {
+            "read-only" => settings::PermissionMode::Plan,
+            "workspace" => parent_mode,
+            _ => return Err("Invalid Factory worker access.".into()),
+        };
+        let source = context.source;
+        let resolved_model = context.model.ok_or(
+            "Select a provider/model in the originating chat before starting a Factory worker.",
+        )?;
+        if let Some(required) = model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && required != resolved_model
+            && Some(required) != resolved_model.split_once('/').map(|(_, id)| id)
+        {
+            return Err(format!(
+                "Capability requires {required}, but the run was started with {resolved_model}. No model was substituted. Review the recipe and start a new run with your chosen provider/model."
+            ));
+        }
+        if self.unfinished_worker_count() >= 128 {
+            return Err("128 unfinished workers reached; wait for a worker to finish.".into());
+        }
 
         self.agents.next += 1;
         let id = format!("agent-{}", self.agents.next);
         let node = Node {
+            factory_owner: Some(owner),
             id: id.clone(),
             parent: Some(source.clone()),
             name: name.into(),
@@ -1758,7 +1874,7 @@ impl Pui {
             cloud_repo: None,
             background: true,
             workflow_id: None,
-            model: resolved_model,
+            model: Some(resolved_model),
             finished_at: None,
         };
         let mut chat = Chat::default();
@@ -1874,21 +1990,7 @@ impl Pui {
                 {
                     return Err("Dependencies must be existing descendants".into());
                 }
-                // Retained conversations are history, not execution capacity.
-                // Bound only unfinished children; the separate concurrency ceiling
-                // still controls live launches. Nothing is deleted to make room.
-                let unfinished = self
-                    .agents
-                    .nodes
-                    .values()
-                    .filter(|node| {
-                        node.parent.is_some()
-                            && !node.stopped
-                            && node.failure.is_none()
-                            && node.result.is_none()
-                            && !node.settled
-                    })
-                    .count();
+                let unfinished = self.unfinished_worker_count();
                 if unfinished >= 128 {
                     return Err("128 unfinished workers reached. Wait for completion or explicitly stop unneeded workers; retained history does not count. No chat or worktree was deleted.".into());
                 }
@@ -1949,6 +2051,7 @@ impl Pui {
                 self.agents.next += 1;
                 let id = format!("agent-{}", self.agents.next);
                 let mut node = Node {
+                    factory_owner: None,
                     id: id.clone(),
                     parent: Some(source.into()),
                     name: name.into(),
@@ -2028,23 +2131,12 @@ impl Pui {
                 Ok(response)
             }
             "list" => {
-                let unfinished = self
-                    .agents
-                    .nodes
-                    .values()
-                    .filter(|node| {
-                        node.parent.is_some()
-                            && !node.stopped
-                            && node.failure.is_none()
-                            && node.result.is_none()
-                            && !node.settled
-                    })
-                    .count();
+                let unfinished = self.unfinished_worker_count();
                 let retained = self.agents.nodes.len().saturating_sub(unfinished);
                 let notes_dir = self.family_notes_dir(source);
                 Ok(json!({
                     "agents": self.agents.nodes.values()
-                        .filter(|n| self.same_family(source, &n.id))
+                        .filter(|n| n.factory_owner.is_none() && self.same_family(source, &n.id))
                         .map(|n| {
                             let branch = if n.id == self.agents.active && !self.workspace.branch.is_empty() {
                                 Some(self.workspace.branch.clone())
@@ -2074,7 +2166,18 @@ impl Pui {
                 let target = protocol::string(request, "agent_id");
                 let message = protocol::string(request, "message");
                 let kind = protocol::string(request, "kind");
-                let allowed = target != source && self.same_family(source, target);
+                let allowed = target != source
+                    && self.same_family(source, target)
+                    && self
+                        .agents
+                        .nodes
+                        .get(target)
+                        .is_some_and(|n| n.factory_owner.is_none())
+                    && self
+                        .agents
+                        .nodes
+                        .get(source)
+                        .is_some_and(|n| n.factory_owner.is_none());
                 if !allowed || message.trim().is_empty() || message.chars().count() > 11000 {
                     return Err(
                         "Message only a session in the same family with a bounded, necessary message".into(),
@@ -2639,7 +2742,8 @@ impl Pui {
         let Some(node) = self.agents.nodes.get(&id) else {
             return;
         };
-        if !node.needs_report
+        if node.factory_owner.is_some()
+            || !node.needs_report
             || !node.settled
             || node.reported
             || (node.stopped && node.failure.is_none())
@@ -2758,7 +2862,7 @@ impl Pui {
         }
     }
     pub(super) fn start_waiting_agents(&mut self) {
-        if self.restoring_code() {
+        if self.restoring_code() || self.agents.exiting {
             return;
         }
         let mut running = self
@@ -2768,7 +2872,8 @@ impl Pui {
             .filter(|n| {
                 n.parent.is_some()
                     && !n.stopped
-                    && (n.status == "Working…"
+                    && ((n.factory_owner.is_some() && n.launch.is_some() && !n.settled)
+                        || n.status == "Working…"
                         || n.status == "Retrying provider…"
                         || n.status == "Connecting"
                         || n.status == "Compacting context…"
@@ -2807,7 +2912,9 @@ impl Pui {
                 || node.launch.is_some()
                 || node.stopped
                 || node.setup.is_some()
-                || !node.needs_report
+                || (!node.needs_report && node.factory_owner.is_none())
+                || node.factory_owner.is_some()
+                    && (node.settled || self.agents.idle.dormant.contains(&id))
                 || node.reported
                 || running >= self.prefs.agent_concurrency.clamp(1, 16)
             {
@@ -2832,6 +2939,25 @@ impl Pui {
                 continue;
             }
             let parent = node.parent.as_ref().unwrap();
+            if node.factory_owner.is_some() {
+                let mode = self.agent_settings(parent).permission;
+                if self
+                    .agents
+                    .nodes
+                    .get(parent)
+                    .is_none_or(|n| n.stopped || n.access == "read-only")
+                    || mode == settings::PermissionMode::Plan
+                    || node.permission.is_some_and(|p| p.rank() > mode.rank())
+                {
+                    let node = self.agents.nodes.get_mut(&id).unwrap();
+                    node.failure =
+                        Some("Originating chat no longer permits this Factory worker.".into());
+                    node.stopped = true;
+                    node.settled = true;
+                    node.status = "Blocked".into();
+                    continue;
+                }
+            }
             let (parent_model, thinking) = if parent == &self.agents.active {
                 let pm = if !self.state.provider.trim().is_empty()
                     && !self.state.model.trim().is_empty()
@@ -2920,10 +3046,21 @@ impl Pui {
             if session_path.is_some() {
                 let _ = client.send(protocol::command("get_entries"));
             }
-            let task = format!(
-                "Parent agent {parent} assigned this bounded task:\n{task}\n\nReturn a concise completion summary, files changed/findings, verification evidence, unresolved blockers. No progress chatter."
-            );
-            let _ = client.send(json!({"type":"prompt","message":task}));
+            let node = self.agents.nodes.get_mut(&id).unwrap();
+            let task = if node.factory_owner.is_some() {
+                task
+            } else {
+                format!(
+                    "Parent agent {parent} assigned this bounded task:\n{task}\n\nReturn a concise completion summary, files changed/findings, verification evidence, unresolved blockers. No progress chatter."
+                )
+            };
+            if let Err(err) = client.send(json!({"type":"prompt","message":task})) {
+                node.failure = Some(err);
+                node.stopped = true;
+                node.settled = true;
+                node.status = "Prompt delivery failed".into();
+                continue;
+            }
             if id == self.agents.active {
                 self.client = Some(client);
                 self.state.pending = true;
@@ -2987,6 +3124,7 @@ impl Pui {
             self.agents.nodes.insert(
                 id.clone(),
                 Node {
+                    factory_owner: None,
                     id: id.clone(),
                     parent: None,
                     name: name.into(),
@@ -3047,6 +3185,7 @@ impl Pui {
             self.agents.nodes.insert(
                 id.clone(),
                 Node {
+                    factory_owner: None,
                     id: id.clone(),
                     parent: Some(root.clone()),
                     name: name.into(),

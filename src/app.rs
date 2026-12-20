@@ -663,6 +663,15 @@ impl Pui {
             if options.demo_automation {
                 app.demo_automation();
                 app.open_automation();
+            } else if let Some(tab) = options.demo_factory.as_deref() {
+                app.open_factory();
+                app.factory.tab = match tab {
+                    "queue" => factory::FactoryTab::Queue,
+                    "context" => factory::FactoryTab::Context,
+                    "governance" => factory::FactoryTab::Governance,
+                    "audit" => factory::FactoryTab::Observability,
+                    _ => factory::FactoryTab::Floor,
+                };
             } else if options.demo_kanban {
                 app.demo_kanban_agents();
                 app.open_agents_board();
@@ -3100,7 +3109,8 @@ impl eframe::App for Pui {
         if self.screenshot.is_none() || self.agents.close_prompt {
             self.agent_close_guard(ctx);
         }
-        let confirming = self.changes.review_comments.confirming()
+        let confirming = ctx.memory(|m| m.top_modal_layer().is_some())
+            || self.changes.review_comments.confirming()
             || self.section_view.confirming()
             || self.tasks.attachment_confirming()
             || self.task_operations_confirming()
@@ -3120,6 +3130,7 @@ impl eframe::App for Pui {
             || self.quick_entry.is_open()
             || self.attention.open;
         let terminal_input = !self.settings_open
+            && !self.factory.open
             && !self.kanban.open
             && !self.automation.open
             && self.terminals.focused(ctx);
@@ -3129,6 +3140,7 @@ impl eframe::App for Pui {
             && !self.tasks.open
             && !self.automation.open
             && !terminal_input
+            && !self.factory.open
             && !self.side_chat_image_inputs(ctx)
         {
             self.image_inputs(ctx);
@@ -3208,8 +3220,13 @@ impl eframe::App for Pui {
             && !self.settings_open
             && !ctx.wants_keyboard_input()
             && (self.kanban.open || self.factory.open || self.automation.open)
+            && !self
+                .factory
+                .inspector
+                .as_ref()
+                .is_some_and(|i| self.factory.open && i.confirm_cancel)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if leaving_board {
+        if leaving_board && !(self.factory.open && self.factory.inspector.take().is_some()) {
             self.kanban.open = false;
             self.factory.open = false;
             self.automation.open = false;
@@ -3255,7 +3272,9 @@ impl eframe::App for Pui {
                 self.sidebar(ctx);
             }
             self.top_bar(ctx);
-            self.side_chat_bar(ctx);
+            if !self.factory.open {
+                self.side_chat_bar(ctx);
+            }
             if !attention_was_open
                 || self.attention.popup_rect.is_none()
                 || attention_layout_deferred

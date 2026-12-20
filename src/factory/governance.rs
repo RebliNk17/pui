@@ -16,6 +16,14 @@ pub enum PermissionScope {
 }
 
 impl PermissionScope {
+    pub fn required(capability: Capability) -> Self {
+        match capability {
+            Capability::Build => Self::WorktreeWrite,
+            Capability::Release => Self::ReleaseGated,
+            _ => Self::ReadOnly,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::ReadOnly => "Read-only",
@@ -86,12 +94,7 @@ pub fn default_protected_globs() -> Vec<String> {
 pub fn default_capability_permissions() -> BTreeMap<Capability, PermissionScope> {
     let mut map = BTreeMap::new();
     for cap in Capability::ALL {
-        let scope = match cap {
-            Capability::Build => PermissionScope::WorktreeWrite,
-            Capability::Release => PermissionScope::ReleaseGated,
-            _ => PermissionScope::ReadOnly,
-        };
-        map.insert(cap, scope);
+        map.insert(cap, PermissionScope::required(cap));
     }
     map
 }
@@ -122,6 +125,10 @@ pub enum GateDecision {
 }
 
 impl GovernancePolicy {
+    pub fn allows_stage(&self, capability: Capability) -> bool {
+        self.capability_permissions.get(&capability) == Some(&PermissionScope::required(capability))
+    }
+
     pub fn matched_protected_paths(&self, changed_files: &[String]) -> Vec<String> {
         changed_files
             .iter()

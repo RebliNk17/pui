@@ -575,7 +575,8 @@ impl Pui {
             let Some(node) = self.agents.nodes.get(cursor) else {
                 break;
             };
-            if !node.background {
+            // A Factory worker has a chat parent for runtime settings, not for task ownership.
+            if !node.background || node.factory_owner.is_some() {
                 return node.id.clone();
             }
             let Some(parent) = node.parent.as_deref() else {
@@ -617,7 +618,10 @@ impl Pui {
                 }
             }
             for node in self.agents.nodes.values() {
-                if node.background && node.parent.as_deref() == Some(cur.as_str()) {
+                if node.background
+                    && node.factory_owner.is_none()
+                    && node.parent.as_deref() == Some(cur.as_str())
+                {
                     total += 1;
                     if is_node_running(node) {
                         running += 1;
@@ -641,6 +645,7 @@ impl Pui {
         let mut finished = 0usize;
         for node in self.agents.nodes.values() {
             if node.background
+                && node.factory_owner.is_none()
                 && node.workflow_id.is_none()
                 && node.parent.as_deref() == Some(active)
             {
@@ -847,7 +852,10 @@ impl Pui {
                             .nodes
                             .values()
                             .filter(|n| {
-                                n.background && self.descendants(source, &n.id) && n.id != source
+                                n.background
+                                    && self.background_root_for(&n.id) == root
+                                    && self.descendants(source, &n.id)
+                                    && n.id != source
                             })
                             .map(|n| {
                                 let (children, running_children, failed_children) =
@@ -890,7 +898,10 @@ impl Pui {
                             return Ok(val);
                         }
                         if let Some(node) = self.agents.nodes.get(id).filter(|n| {
-                            n.background && self.descendants(source, &n.id) && n.id != source
+                            n.background
+                                && self.background_root_for(&n.id) == root
+                                && self.descendants(source, &n.id)
+                                && n.id != source
                         }) {
                             let summary = self
                                 .agents
@@ -923,7 +934,10 @@ impl Pui {
                             return Ok(json!({ "task_id": id, "stopped": stopped }));
                         }
                         if self.agents.nodes.get(id).is_some_and(|n| {
-                            n.background && self.descendants(source, &n.id) && n.id != source
+                            n.background
+                                && self.background_root_for(&n.id) == root
+                                && self.descendants(source, &n.id)
+                                && n.id != source
                         }) {
                             self.stop_agent_tree(id);
                             return Ok(json!({ "task_id": id, "stopped": true }));
@@ -1100,6 +1114,7 @@ impl Pui {
             .values()
             .filter(|n| {
                 n.background
+                    && n.factory_owner.is_none()
                     && self.background_root_for(&n.id) == active
                     && !is_node_running(n)
                     && self.background_child_counts(&n.id).1 == 0
@@ -1186,7 +1201,11 @@ impl Pui {
             .map(|a| (a.id.clone(), a))
             .collect();
         for node in self.agents.nodes.values() {
-            if !node.background || node.workflow_id.is_some() || is_node_running(node) {
+            if !node.background
+                || node.factory_owner.is_some()
+                || node.workflow_id.is_some()
+                || is_node_running(node)
+            {
                 continue;
             }
             let root_id = self.background_root_for(&node.id);
@@ -1405,6 +1424,7 @@ impl Pui {
                 self.agents.nodes.insert(
                     saved.id.clone(),
                     agents::Node {
+                        factory_owner: None,
                         id: saved.id.clone(),
                         parent: Some(parent_id.clone()),
                         name: saved.name,

@@ -381,6 +381,7 @@ impl Pui {
             return;
         }
         self.kanban.open = false;
+        self.factory.open = false;
         self.automation.open = false;
         self.tasks.open = false;
         if !folder.is_dir() {

@@ -87,6 +87,7 @@ pub fn compute_metrics(intents: &[Intent], runs: &[FactoryRun], now: u64) -> Fac
                 }
             }
             RunStatus::NeedsHuman => {
+                m.active_lanes += 1;
                 m.needs_human += 1;
                 if let Some(cap) = run.current_capability() {
                     *m.waiting_by_capability.entry(cap).or_default() += 1;
@@ -150,7 +151,7 @@ pub fn export_audit_markdown(
     out.push_str("# Pui Software Factory — Audit & Telemetry Report\n\n");
     out.push_str(&format!(
         "- **Intents**: {} total ({} queued)\n\
-         - **Runs**: {} active, {} awaiting human, {} shipped, {} failed\n\
+         - **Runs**: {} lanes in use ({} awaiting approval), {} shipped, {} failed\n\
          - **First-pass assurance**: {:.0}% (repair loop rate: {:.0}%)\n\
          - **Spend**: ${:.2} total (${:.2} last 24h)\n\n",
         metrics.total_intents,
@@ -165,8 +166,8 @@ pub fn export_audit_markdown(
         metrics.today_spend_usd,
     ));
 
-    out.push_str("## Runs & Evidence Summary\n\n");
-    for run in runs.iter().rev().take(30) {
+    out.push_str("## Runs & Evidence Summary (up to 30 recent runs)\n\n");
+    for run in runs.iter().take(30) {
         let passed = run
             .stages
             .iter()
@@ -199,10 +200,13 @@ pub fn export_audit_markdown(
         out.push('\n');
     }
 
-    out.push_str("## Immutable Audit Log (Latest 100 Events)\n\n");
+    out.push_str(&format!(
+        "## Audit log ({} retained events)\n\n",
+        audit.len()
+    ));
     out.push_str("| Timestamp | Actor | Capability | Kind | Summary |\n");
     out.push_str("|---|---|---|---|---|\n");
-    for ev in audit.iter().rev().take(100) {
+    for ev in audit.iter().rev() {
         let cap = ev.capability.map(|c| c.label()).unwrap_or("—");
         out.push_str(&format!(
             "| {} | {} | {} | `{}` | {} |\n",

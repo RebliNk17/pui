@@ -71,7 +71,7 @@ fn draw_split_icon(ui: &egui::Ui, rect: egui::Rect, color: Color32) {
 
 impl Pui {
     pub(in crate::app) fn split_view_visible(&self, ctx: &egui::Context) -> bool {
-        if !self.split_view.open || !split_view_supported(ctx) {
+        if self.factory.open || !self.split_view.open || !split_view_supported(ctx) {
             return false;
         }
         let Some(target) = self.split_view.target_agent.as_deref() else {
@@ -123,6 +123,7 @@ impl Pui {
             });
         }
         self.kanban.open = false;
+        self.factory.open = false;
         self.automation.open = false;
         self.split_view.target_agent = Some(agent_id.to_owned());
         self.split_view.open = true;
@@ -163,6 +164,7 @@ impl Pui {
             self.agents.nodes.insert(
                 id.clone(),
                 agents::Node {
+                    factory_owner: None,
                     id: id.clone(),
                     parent: None,
                     name: session.title,
@@ -1132,6 +1134,7 @@ mod tests {
         app.agents.nodes.insert(
             secondary.clone(),
             agents::Node {
+                factory_owner: None,
                 id: secondary.clone(),
                 parent: Some(primary.clone()),
                 name: "Secondary worker".into(),

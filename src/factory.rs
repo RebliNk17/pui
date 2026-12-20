@@ -80,14 +80,31 @@ pub fn default_store_dir() -> Option<PathBuf> {
 }
 
 impl FactoryStore {
-    pub fn load_from(dir: &Path) -> Self {
+    pub fn load_from(dir: &Path) -> Result<Self, String> {
         let path = dir.join("state.json");
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return Self::default();
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(format!("Cannot read {}: {err}", path.display())),
         };
-        let mut store: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut store: Self = serde_json::from_slice(&raw).map_err(|err| {
+            format!("Cannot read Factory records: {err}. The original file has not been changed.")
+        })?;
+        if store.version != SCHEMA_VERSION {
+            return Err(format!(
+                "Unsupported Factory data version {}. The original file has not been changed.",
+                store.version
+            ));
+        }
+        // Launch authority is window-local. In particular, never replay old trigger
+        // queues (whose persisted state did not distinguish auto-launch from draft).
+        for intent in &mut store.intents {
+            if intent.status == IntentStatus::Queued {
+                intent.status = IntentStatus::Draft;
+            }
+        }
         store.ensure_builtins();
-        store
+        Ok(store)
     }
 
     pub fn save_to(&self, dir: &Path) -> Result<(), String> {
@@ -619,6 +636,28 @@ mod tests {
     }
 
     #[test]
+    fn a_clean_diff_and_green_checks_do_not_claim_a_review_took_place() {
+        let mut pack = EvidencePack::default();
+        pack.diff.changed_files.push("src/lib.rs".into());
+        pack.checks.push(CheckEvidence {
+            id: "test".into(),
+            command: "fixture".into(),
+            passed: true,
+            exit_code: 0,
+            duration_ms: 1,
+            output_excerpt: String::new(),
+            ran_at: 1,
+        });
+        let policy = GovernancePolicy::default();
+        let waiting = assurance::compute_scorecard(&pack, &policy, 8.0, 0.0, None, None);
+        assert_eq!(waiting.quality.status, GateStatus::Pending);
+        assert_eq!(waiting.security.status, GateStatus::Pending);
+        assert!(!waiting.release_ready());
+        let passed = assurance::compute_scorecard(&pack, &policy, 8.0, 0.0, Some(true), Some(true));
+        assert!(passed.release_ready());
+    }
+
+    #[test]
     fn holdout_criteria_are_hidden_from_build_prompt_but_visible_to_evaluate() {
         let mut intent = Intent::new(
             "Rate limiter",
@@ -638,12 +677,26 @@ mod tests {
             .into_iter()
             .find(|b| b.id == "feature-delivery")
             .unwrap();
-        let run = FactoryRun::from_intent(&intent, &bp, 1000);
-
-        let build_prompt =
-            orchestrator::build_capability_prompt(&intent, &run, Capability::Build, "");
-        assert!(build_prompt.contains("Basic limit"));
-        assert!(!build_prompt.contains("Secret burst scenario"));
+        let mut run = FactoryRun::from_intent(&intent, &bp, 1000);
+        run.evidence.checks.push(CheckEvidence {
+            id: "H-1".into(),
+            command: "private-holdout-check".into(),
+            passed: false,
+            exit_code: 1,
+            duration_ms: 30,
+            output_excerpt: "Hidden fixture output".into(),
+            ran_at: 1000,
+        });
+        for cap in Capability::ALL
+            .into_iter()
+            .filter(|c| *c != Capability::Evaluate)
+        {
+            let prompt = orchestrator::build_capability_prompt(&intent, &run, cap, "");
+            assert!(prompt.contains("Basic limit"));
+            assert!(!prompt.contains("Secret burst scenario"));
+            assert!(!prompt.contains("private-holdout-check"));
+            assert!(!prompt.contains("Hidden fixture output"));
+        }
 
         let eval_prompt =
             orchestrator::build_capability_prompt(&intent, &run, Capability::Evaluate, "");
@@ -675,7 +728,7 @@ mod tests {
 
         let store_dir = tmp.join("store");
         store.save_to(&store_dir).unwrap();
-        let reloaded = FactoryStore::load_from(&store_dir);
+        let reloaded = FactoryStore::load_from(&store_dir).unwrap();
         assert!(reloaded.blueprint("feature-delivery").is_some());
         assert!(reloaded.context_for(&tmp).is_some());
         let _ = fs::remove_dir_all(&tmp);
