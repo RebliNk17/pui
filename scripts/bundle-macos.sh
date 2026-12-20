@@ -52,7 +52,8 @@ cp -R assets/third-party/svg "$resources/ThirdParty/svg"
 cp packaging/Info.plist "$app/Contents/Info.plist"
 # Cargo is the release-version source of truth.
 version=$(cargo pkgid --offline | awk -F# '{print $NF}' | awk -F@ '{print $NF}')
-python3 - "$app/Contents/Info.plist" "$bundle_id" "$display_name" "$version" "${CI_PIPELINE_IID:-1}" <<'PY'
+build_version="${CI_PIPELINE_IID:-$(date +%s)}"
+python3 - "$app/Contents/Info.plist" "$bundle_id" "$display_name" "$version" "$build_version" <<'PY'
 import plistlib
 import sys
 from pathlib import Path
@@ -70,6 +71,7 @@ python3 scripts/sign-macos.py "$app"
 if [[ -e dist/Pui.app ]]; then
   previous=$(mktemp -d "$PWD/dist/Pui.previous.XXXXXXXX")
   mv dist/Pui.app "$previous/Pui.app"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$previous/Pui.app" >/dev/null 2>&1 || true
   echo "Previous bundle retained at $previous/Pui.app"
 fi
 mv "$app" dist/Pui.app
