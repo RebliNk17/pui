@@ -223,6 +223,221 @@ fn render_kanban_run_card(
     resp.clicked()
 }
 
+fn apply_markdown_format(
+    ctx: &egui::Context,
+    edit_id: egui::Id,
+    value: &mut String,
+    prefix: &str,
+    suffix: &str,
+    placeholder: &str,
+) {
+    if let Some(state) = egui::TextEdit::load_state(ctx, edit_id)
+        && let Some(range) = state.cursor.char_range()
+    {
+        let [a, b] = range.sorted_cursors();
+        let start = value
+            .char_indices()
+            .nth(a.index)
+            .map(|(i, _)| i)
+            .unwrap_or(value.len());
+        let end = value
+            .char_indices()
+            .nth(b.index)
+            .map(|(i, _)| i)
+            .unwrap_or(value.len());
+        let selected = &value[start..end];
+        let inner = if selected.is_empty() {
+            placeholder
+        } else {
+            selected
+        };
+        let replacement = format!("{prefix}{inner}{suffix}");
+        value.replace_range(start..end, &replacement);
+        return;
+    }
+    if !value.is_empty() && !value.ends_with('\n') && prefix.starts_with('\n') {
+        value.push('\n');
+    }
+    value.push_str(prefix.trim_start_matches('\n'));
+    value.push_str(placeholder);
+    value.push_str(suffix);
+}
+
+/// Rich WYSIWYG-style Markdown Editor with a formatting toolbar (converts clicks to
+/// clean Markdown) and instant Preview / Split / Markdown view modes rendered via
+/// Pui's native themed Markdown engine.
+fn wysiwyg_markdown_editor(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    title: &str,
+    hint: &str,
+    value: &mut String,
+    mode: &mut ContextEditorMode,
+) -> bool {
+    let colors = theme::palette(ui.ctx());
+    let before = value.clone();
+    let edit_id = ui.make_persistent_id((id_salt, "md-editor"));
+
+    egui::Frame::new()
+        .fill(colors.surface)
+        .stroke(Stroke::new(1.0_f32, colors.border))
+        .corner_radius(11)
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+
+            // Top bar: Title + Mode selector (Preview / Split / Markdown)
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(title).size(12.5).strong().color(colors.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for m in ContextEditorMode::ALL.into_iter().rev() {
+                                let active = *mode == m;
+                                if action_pill(ui, m.label(), colors.accent, active, true).clicked()
+                                {
+                                    *mode = m;
+                                }
+                            }
+                        });
+                    });
+                });
+
+            // Formatting toolbar when editing (Split or Markdown)
+            if *mode != ContextEditorMode::Visual {
+                let (sep, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep, 0, colors.border);
+                egui::Frame::new()
+                    .fill(colors.bg.gamma_multiply(0.55))
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            for (label, tip, pre, suf, ph) in [
+                                ("H2", "Heading 2", "\n## ", "\n", "Section heading"),
+                                ("H3", "Heading 3", "\n### ", "\n", "Subsection"),
+                                ("B", "Bold", "**", "**", "bold text"),
+                                ("I", "Italic", "*", "*", "italic text"),
+                                ("`Code`", "Inline code", "`", "`", "symbol"),
+                                ("• List", "Bullet item", "\n- ", "", "List item"),
+                                ("1. List", "Numbered item", "\n1. ", "", "Step one"),
+                                ("> Quote", "Callout / Quote", "\n> ", "", "Important note"),
+                                ("</> Block", "Code block", "\n```\n", "\n```\n", "command"),
+                            ] {
+                                let resp = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(colors.muted),
+                                        )
+                                        .fill(colors.surface)
+                                        .stroke(Stroke::new(1.0_f32, colors.border))
+                                        .corner_radius(6)
+                                        .min_size(Vec2::new(0.0, 22.0)),
+                                    )
+                                    .on_hover_text(tip)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    apply_markdown_format(ui.ctx(), edit_id, value, pre, suf, ph);
+                                }
+                            }
+                        });
+                    });
+            }
+
+            let (sep2, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().rect_filled(sep2, 0, colors.border);
+
+            // Body pane(s)
+            egui::Frame::new()
+                .fill(colors.bg)
+                .corner_radius(egui::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 10,
+                    se: 10,
+                })
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let avail = ui.available_width();
+                    let effective = if *mode == ContextEditorMode::Split && avail < 640.0 {
+                        ContextEditorMode::Markdown
+                    } else {
+                        *mode
+                    };
+                    match effective {
+                        ContextEditorMode::Visual => {
+                            if value.trim().is_empty() {
+                                ui.label(RichText::new(hint).size(12.0).color(colors.dim));
+                            } else {
+                                crate::markdown::show(ui, value);
+                            }
+                        }
+                        ContextEditorMode::Markdown => {
+                            ui.add(
+                                egui::TextEdit::multiline(value)
+                                    .id(edit_id)
+                                    .hint_text(hint)
+                                    .frame(false)
+                                    .desired_rows(7)
+                                    .desired_width(f32::INFINITY)
+                                    .font(FontId::proportional(12.2)),
+                            );
+                        }
+                        ContextEditorMode::Split => {
+                            let half = ((avail - 16.0) / 2.0).max(200.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                ui.vertical(|ui| {
+                                    ui.set_width(half);
+                                    ui.label(RichText::new("Editor").size(10.0).color(colors.dim));
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::TextEdit::multiline(value)
+                                            .id(edit_id)
+                                            .hint_text(hint)
+                                            .frame(false)
+                                            .desired_rows(8)
+                                            .desired_width(half)
+                                            .font(FontId::proportional(12.0)),
+                                    );
+                                });
+                                let (vline, _) =
+                                    ui.allocate_exact_size(Vec2::new(1.0, 180.0), Sense::hover());
+                                ui.painter().rect_filled(vline, 0, colors.border);
+                                ui.vertical(|ui| {
+                                    ui.set_width(half);
+                                    ui.label(
+                                        RichText::new("Live Markdown Preview")
+                                            .size(10.0)
+                                            .color(colors.dim),
+                                    );
+                                    ui.add_space(3.0);
+                                    if value.trim().is_empty() {
+                                        ui.label(RichText::new(hint).size(12.0).color(colors.dim));
+                                    } else {
+                                        crate::markdown::show(ui, value);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                });
+        });
+
+    *value != before
+}
+
 fn factory_input(ui: &mut egui::Ui, value: &mut String, hint: &str, multiline: bool) {
     let colors = theme::palette(ui.ctx());
     egui::Frame::new()
@@ -1519,9 +1734,14 @@ impl Pui {
                     ui.add_space(8.0);
 
                     // Quick AI Intake box: paste a rough prompt, Jira key, or GitHub issue URL
-                    let refining = self.factory.draft.refining_agent.is_some();
+                    let refining_agent = self.factory.draft.refining_agent.clone();
+                    let refining = refining_agent.is_some();
+                    let live_refiner_status = refining_agent
+                        .as_deref()
+                        .map(|aid| self.factory_worker_live_status(aid));
                     let mut trigger_refine = false;
                     let mut cancel_refine = false;
+                    let mut inspect_refiner: Option<String> = None;
                     egui::Frame::new()
                         .fill(colors.accent.gamma_multiply(0.08))
                         .stroke(Stroke::new(1.0_f32, colors.accent.gamma_multiply(0.30)))
@@ -1544,11 +1764,22 @@ impl Pui {
                                         {
                                             cancel_refine = true;
                                         }
+                                        if let Some(aid) = &refining_agent
+                                            && self.agents.nodes.contains_key(aid)
+                                            && action_pill(ui, "Inspect worker", colors.blue, false, true)
+                                                .clicked()
+                                        {
+                                            inspect_refiner = Some(aid.clone());
+                                        }
                                         ui.spinner();
                                         ui.label(
-                                            RichText::new("Structuring…")
-                                                .size(11.5)
-                                                .color(colors.accent),
+                                            RichText::new(
+                                                live_refiner_status
+                                                    .as_deref()
+                                                    .unwrap_or("Structuring…"),
+                                            )
+                                            .size(11.5)
+                                            .color(colors.accent),
                                         );
                                     } else if action_pill(
                                         ui,
@@ -1578,6 +1809,9 @@ impl Pui {
                         self.start_intent_structuring();
                     } else if cancel_refine {
                         self.cancel_intent_structuring();
+                    } else if let Some(aid) = inspect_refiner {
+                        self.factory.open = false;
+                        self.open_background_tasks_panel(Some(aid), None);
                     }
                     ui.add_space(10.0);
 
@@ -2012,45 +2246,34 @@ impl Pui {
 
         ui.add_space(10.0);
 
-        // Editable Architecture & Policies
+        // Rich WYSIWYG Markdown Editors for Architecture & Policies
         {
+            let mut arch_mode = self.factory.arch_editor_mode;
+            let mut pol_mode = self.factory.policies_editor_mode;
             let pack = self.factory.store.context_for_mut(&cwd);
-            ui.label(
-                RichText::new("Architecture & Repository Topology (injected into every stage)")
-                    .size(12.0)
-                    .strong()
-                    .color(colors.text),
-            );
-            ui.add_space(4.0);
-            let before_arch = pack.architecture.clone();
-            factory_input(
+            if wysiwyg_markdown_editor(
                 ui,
+                "factory-arch-editor",
+                "Architecture & Repository Topology",
+                "Describe key modules, data flow, runtime boundaries, and invariants…",
                 &mut pack.architecture,
-                "Key modules, data flow, runtime boundaries, invariants…",
-                true,
-            );
-            if pack.architecture != before_arch {
+                &mut arch_mode,
+            ) {
                 changed = true;
             }
-
             ui.add_space(10.0);
-            ui.label(
-                RichText::new("Engineering Policies & Coding Standards")
-                    .size(12.0)
-                    .strong()
-                    .color(colors.text),
-            );
-            ui.add_space(4.0);
-            let before_pol = pack.policies.clone();
-            factory_input(
+            if wysiwyg_markdown_editor(
                 ui,
+                "factory-policies-editor",
+                "Engineering Policies & Coding Standards",
+                "Add team conventions, banned patterns, security rules, and testing requirements…",
                 &mut pack.policies,
-                "Conventions, banned patterns, security rules, testing requirements…",
-                true,
-            );
-            if pack.policies != before_pol {
+                &mut pol_mode,
+            ) {
                 changed = true;
             }
+            self.factory.arch_editor_mode = arch_mode;
+            self.factory.policies_editor_mode = pol_mode;
         }
 
         ui.add_space(12.0);

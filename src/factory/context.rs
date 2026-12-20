@@ -218,10 +218,8 @@ pub fn scan_repository(repo: &Path) -> (String, Vec<String>) {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("repository");
-    summary.push_str(&format!(
-        "Repository: `{repo_name}` (`{}`)\n",
-        repo.display()
-    ));
+    summary.push_str(&format!("## Repository: `{repo_name}`\n\n"));
+    summary.push_str(&format!("- **Path**: `{}`\n", repo.display()));
 
     let mut top_dirs = Vec::new();
     let mut top_files = Vec::new();
@@ -248,7 +246,7 @@ pub fn scan_repository(repo: &Path) -> (String, Vec<String>) {
     top_files.sort();
     if !top_dirs.is_empty() {
         summary.push_str(&format!(
-            "Top-level directories: `{}`\n",
+            "- **Top-level folders**: `{}`\n",
             top_dirs.join("`, `")
         ));
     }
@@ -291,7 +289,7 @@ pub fn scan_repository(repo: &Path) -> (String, Vec<String>) {
         stack.push("Kubernetes/Helm");
     }
     if !stack.is_empty() {
-        summary.push_str(&format!("Detected stack: {}\n", stack.join(", ")));
+        summary.push_str(&format!("- **Detected stack**: {}\n", stack.join(", ")));
     }
 
     for doc_name in ["AGENTS.md", "CLAUDE.md", "README.md"] {
@@ -299,9 +297,21 @@ pub fn scan_repository(repo: &Path) -> (String, Vec<String>) {
         if p.is_file()
             && let Ok(raw) = fs::read_to_string(&p)
         {
-            let excerpt = truncate_utf8(raw.trim(), 900);
+            // Keep complete lines cleanly so rendered Markdown never cuts mid-word.
+            let mut clean_lines = Vec::new();
+            let mut chars = 0usize;
+            for line in raw.trim().lines() {
+                if chars + line.len() > 850 && !clean_lines.is_empty() {
+                    break;
+                }
+                clean_lines.push(line);
+                chars += line.len() + 1;
+            }
+            let excerpt = clean_lines.join("\n");
             if !excerpt.is_empty() {
-                summary.push_str(&format!("\n### Excerpt from `{doc_name}`\n{excerpt}\n"));
+                summary.push_str(&format!(
+                    "\n### Guidelines from `{doc_name}`\n\n{excerpt}\n"
+                ));
                 break;
             }
         }

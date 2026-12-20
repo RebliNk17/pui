@@ -281,10 +281,32 @@ pub(in crate::app) enum HostJobResult {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::app) enum ContextEditorMode {
+    Visual,
+    #[default]
+    Split,
+    Markdown,
+}
+
+impl ContextEditorMode {
+    pub const ALL: [Self; 3] = [Self::Visual, Self::Split, Self::Markdown];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Visual => "Preview",
+            Self::Split => "Split",
+            Self::Markdown => "Markdown",
+        }
+    }
+}
+
 pub(in crate::app) struct Factory {
     pub open: bool,
     pub tab: FactoryTab,
     pub floor_kanban: bool,
+    pub arch_editor_mode: ContextEditorMode,
+    pub policies_editor_mode: ContextEditorMode,
     pub filter: QueueFilter,
     pub search: String,
     pub selected_run: Option<String>,
@@ -317,6 +339,8 @@ impl Default for Factory {
             open: false,
             tab: FactoryTab::Floor,
             floor_kanban: true,
+            arch_editor_mode: ContextEditorMode::Split,
+            policies_editor_mode: ContextEditorMode::Split,
             filter: QueueFilter::All,
             search: String::new(),
             selected_run: None,
@@ -449,14 +473,18 @@ impl Pui {
             let _ = pack.load_from_repo(&target_repo);
         }
 
-        // Gather messages from live active/parked state first, else read from `.jsonl` on disk.
-        let live_messages: Option<Vec<(String, String)>> = agent_id
+        // Gather rich technical context (messages + modified files + ticket keys)
+        // from live state first, falling back to the saved `.jsonl` transcript on disk.
+        let live_slice: Option<&[protocol::Message]> = agent_id
             .as_deref()
             .and_then(|aid| {
                 if aid == self.agents.active {
-                    Some(&self.state.messages)
+                    Some(self.state.messages.as_slice())
                 } else {
-                    self.agents.parked.get(aid).map(|c| &c.state.messages)
+                    self.agents
+                        .parked
+                        .get(aid)
+                        .map(|c| c.state.messages.as_slice())
                 }
             })
             .or_else(|| {
@@ -467,7 +495,7 @@ impl Pui {
                     .as_deref()
                     .is_some_and(|sf| sidebar_tree::same_path(Path::new(sf), p))
                 {
-                    Some(&self.state.messages)
+                    Some(self.state.messages.as_slice())
                 } else {
                     self.agents
                         .parked
@@ -478,26 +506,21 @@ impl Pui {
                                 .as_deref()
                                 .is_some_and(|sf| sidebar_tree::same_path(Path::new(sf), p))
                         })
-                        .map(|c| &c.state.messages)
+                        .map(|c| c.state.messages.as_slice())
                 }
             })
-            .filter(|msgs| !msgs.is_empty())
-            .map(|msgs| {
-                msgs.iter()
-                    .filter(|m| {
-                        matches!(m.role.as_str(), "user" | "assistant") && !m.text.trim().is_empty()
-                    })
-                    .map(|m| (m.role.clone(), m.text.clone()))
-                    .collect()
-            });
+            .filter(|msgs| !msgs.is_empty());
 
-        let messages = live_messages.unwrap_or_else(|| {
+        let digest = if let Some(msgs) = live_slice {
+            extract_digest_from_live(msgs)
+        } else {
             path.as_deref()
-                .map(extract_session_excerpt_from_jsonl)
+                .map(extract_digest_from_jsonl)
                 .unwrap_or_default()
-        });
+        };
 
-        let (objective, intake) = summarize_session_for_factory(&title, &messages);
+        let (smart_title, objective, intake) =
+            summarize_session_for_factory(&title, &target_repo, &digest);
         let default_autonomy = self.factory.store.policy.default_autonomy;
         let default_budget = self.factory.store.policy.default_run_budget_usd;
         let default_checks = self
@@ -510,19 +533,28 @@ impl Pui {
         self.factory
             .draft
             .reset(default_autonomy, default_budget, &default_checks);
-        self.factory.draft.title = title.trim().to_owned();
+        self.factory.draft.title = smart_title;
         self.factory.draft.objective = objective;
         self.factory.draft.raw_intake = intake;
+        if let Some(ticket) = digest.detected_ticket {
+            self.factory.draft.trigger_ticket = ticket;
+        }
         self.factory.draft.source_session = path.clone();
         self.factory.draft.target_repo = Some(target_repo);
         self.factory.draft.archive_source_session = path.is_some();
 
         self.open_factory();
         self.factory.tab = FactoryTab::Queue;
-        self.factory.notice = Some(
-            "Session loaded into Intent Studio — click \"✦ Structure with AI\" to expand criteria/checks or launch directly."
-                .into(),
-        );
+        if !self.demo && !cfg!(test) {
+            // Automatically run our read-only AI Intent Refiner to turn raw session
+            // notes into a clean engineering spec, criteria, checks & holdouts.
+            self.start_intent_structuring();
+        } else {
+            self.factory.notice = Some(
+                "Session loaded into Intent Studio — click \"✦ Structure with AI\" to expand criteria/checks or launch directly."
+                    .into(),
+            );
+        }
     }
 
     /// Creates and optionally launches a new Executable Intent from the Intent Studio form.
@@ -636,13 +668,82 @@ impl Pui {
     }
 }
 
-fn extract_session_excerpt_from_jsonl(path: &Path) -> Vec<(String, String)> {
+#[derive(Default)]
+struct SessionDigest {
+    messages: Vec<(String, String)>,
+    touched_files: Vec<String>,
+    detected_ticket: Option<String>,
+}
+
+fn push_unique_str(vec: &mut Vec<String>, val: &str, max: usize) {
+    let s = val.trim();
+    if !s.is_empty() && vec.len() < max && !vec.iter().any(|x| x == s) {
+        vec.push(s.to_owned());
+    }
+}
+
+fn detect_ticket_or_pr(text: &str) -> Option<String> {
+    for tok in text.split(|c: char| c.is_whitespace() || "<>\"'`()[]{}".contains(c)) {
+        if (tok.starts_with("https://github.com/")
+            && (tok.contains("/issues/") || tok.contains("/pull/")))
+            || tok.contains(".atlassian.net/browse/")
+        {
+            return Some(tok.trim_end_matches(['.', ',', ';', ':']).to_owned());
+        }
+        // Match Jira keys like ALTM-15402 or PROJ-123
+        if let Some((prefix, num)) = tok.trim_matches(['.', ',', ';', ':']).split_once('-')
+            && (2..=10).contains(&prefix.len())
+            && prefix.bytes().all(|b| b.is_ascii_uppercase())
+            && (2..=7).contains(&num.len())
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(format!("{prefix}-{num}"));
+        }
+    }
+    None
+}
+
+fn is_low_signal_chat_filler(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.len() < 14
+        || matches!(
+            lower.as_str(),
+            "ok" | "okay"
+                | "yes"
+                | "no"
+                | "thanks"
+                | "thank you"
+                | "go ahead"
+                | "do it"
+                | "continue"
+        )
+}
+
+fn extract_digest_from_live(messages: &[protocol::Message]) -> SessionDigest {
+    let mut digest = SessionDigest::default();
+    for m in messages {
+        if matches!(m.role.as_str(), "user" | "assistant") && !m.text.trim().is_empty() {
+            if digest.detected_ticket.is_none() {
+                digest.detected_ticket = detect_ticket_or_pr(&m.text);
+            }
+            digest.messages.push((m.role.clone(), m.text.clone()));
+        }
+        for t in &m.tools {
+            if matches!(t.name.as_str(), "edit" | "write") && !t.path.trim().is_empty() {
+                push_unique_str(&mut digest.touched_files, &t.path, 20);
+            }
+        }
+    }
+    digest
+}
+
+fn extract_digest_from_jsonl(path: &Path) -> SessionDigest {
     let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
+        return SessionDigest::default();
     };
     let mut reader = std::io::BufReader::new(file);
     let mut line = String::new();
-    let mut out = Vec::new();
+    let mut digest = SessionDigest::default();
     while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
         let trimmed = line.trim();
         if trimmed.starts_with('{')
@@ -653,16 +754,33 @@ fn extract_session_excerpt_from_jsonl(path: &Path) -> Vec<(String, String)> {
             if matches!(role, "user" | "assistant") {
                 let text = extract_message_text(msg);
                 if !text.trim().is_empty() {
-                    out.push((role.to_owned(), text));
+                    if digest.detected_ticket.is_none() {
+                        digest.detected_ticket = detect_ticket_or_pr(&text);
+                    }
+                    digest.messages.push((role.to_owned(), text));
+                }
+                if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
+                    for item in arr {
+                        if item.get("type").and_then(|t| t.as_str()) == Some("toolCall")
+                            && let Some(tname) = item.get("name").and_then(|n| n.as_str())
+                            && matches!(tname, "edit" | "write")
+                            && let Some(p) = item
+                                .get("arguments")
+                                .and_then(|a| a.get("path"))
+                                .and_then(|p| p.as_str())
+                        {
+                            push_unique_str(&mut digest.touched_files, p, 20);
+                        }
+                    }
                 }
             }
         }
         line.clear();
-        if out.len() >= 120 {
+        if digest.messages.len() >= 180 {
             break;
         }
     }
-    out
+    digest
 }
 
 fn extract_message_text(msg: &Value) -> String {
@@ -686,55 +804,106 @@ fn extract_message_text(msg: &Value) -> String {
     String::new()
 }
 
-fn summarize_session_for_factory(title: &str, messages: &[(String, String)]) -> (String, String) {
-    if messages.is_empty() {
+fn summarize_session_for_factory(
+    title: &str,
+    repo: &Path,
+    digest: &SessionDigest,
+) -> (String, String, String) {
+    let clean_title = title.trim();
+    if digest.messages.is_empty() {
+        let t = if clean_title.is_empty() {
+            "New factory task".to_owned()
+        } else {
+            clean_title.to_owned()
+        };
         return (
-            title.trim().to_owned(),
-            format!(
-                "Promote session \"{}\" into a Software Factory intent.",
-                title.trim()
-            ),
+            t.clone(),
+            t.clone(),
+            format!("Repository: {}\nGoal: {t}", repo.display()),
         );
     }
-    let user_prompts: Vec<&str> = messages
+
+    let substantive_users: Vec<&str> = digest
+        .messages
         .iter()
         .filter(|(r, _)| r == "user")
         .map(|(_, t)| t.trim())
-        .filter(|t| !t.is_empty())
+        .filter(|t| {
+            !is_low_signal_chat_filler(t)
+                && !t.starts_with("The conversation history before this point")
+        })
         .collect();
-    let latest_assistant = messages
+    let latest_assistant = digest
+        .messages
         .iter()
         .rev()
         .find(|(r, _)| r == "assistant")
         .map(|(_, t)| t.trim())
         .filter(|t| !t.is_empty());
 
-    let mut objective = String::new();
-    if let Some(first_user) = user_prompts.first() {
-        objective.push_str(&crate::factory::context::truncate_utf8(first_user, 700));
-    } else {
-        objective.push_str(title.trim());
-    }
-    if user_prompts.len() > 1
-        && let Some(last_user) = user_prompts.last()
+    let smart_title = if let Some(ticket) = &digest.detected_ticket
+        && !clean_title.contains(ticket.as_str())
+        && !ticket.starts_with("https://")
     {
-        objective.push_str("\n\nLatest request:\n");
-        objective.push_str(&crate::factory::context::truncate_utf8(last_user, 450));
+        format!("{ticket}: {clean_title}")
+    } else {
+        clean_title.to_owned()
+    };
+
+    let mut objective = String::new();
+    if let Some(last_req) = substantive_users.last() {
+        objective.push_str(&crate::factory::context::truncate_utf8(last_req, 650));
+    } else if let Some(first_user) = digest
+        .messages
+        .iter()
+        .find(|(r, _)| r == "user")
+        .map(|(_, t)| t.trim())
+    {
+        objective.push_str(&crate::factory::context::truncate_utf8(first_user, 650));
+    } else {
+        objective.push_str(clean_title);
+    }
+    if let Some(reply) = latest_assistant {
+        objective.push_str("\n\nLatest findings / context:\n");
+        objective.push_str(&crate::factory::context::truncate_utf8(reply, 600));
+    }
+    if !digest.touched_files.is_empty() {
+        objective.push_str(&format!(
+            "\n\nRelevant files already touched: {}",
+            digest.touched_files.join(", ")
+        ));
     }
 
-    let mut intake = format!("Promoted from chat session: \"{}\"\n", title.trim());
-    if !user_prompts.is_empty() {
-        intake.push_str("\nUser prompts:\n");
-        for p in user_prompts.iter().take(4) {
+    let mut intake = format!(
+        "Repository: {}\nOriginal chat title: {}\n",
+        repo.display(),
+        clean_title
+    );
+    if let Some(ticket) = &digest.detected_ticket {
+        intake.push_str(&format!("Referenced ticket/PR: {ticket}\n"));
+    }
+    if !digest.touched_files.is_empty() {
+        intake.push_str(&format!(
+            "Files already edited in chat: {}\n",
+            digest.touched_files.join(", ")
+        ));
+    }
+    if !substantive_users.is_empty() {
+        intake.push_str("\nKey user requirements (most recent last):\n");
+        let start = substantive_users.len().saturating_sub(4);
+        for req in &substantive_users[start..] {
             intake.push_str(&format!(
                 "- {}\n",
-                crate::factory::context::truncate_utf8(p, 400)
+                crate::factory::context::truncate_utf8(req, 420)
             ));
         }
     }
     if let Some(reply) = latest_assistant {
-        intake.push_str("\nLatest assistant context:\n");
-        intake.push_str(&crate::factory::context::truncate_utf8(reply, 900));
+        intake.push_str("\nLatest assistant technical summary / open items:\n");
+        intake.push_str(&crate::factory::context::truncate_utf8(reply, 1200));
     }
-    (objective, intake)
+    intake.push_str(
+        "\n\nSynthesize this into a concrete, self-contained engineering specification (ignore casual chat phrasing; focus on the actual remaining work, files, and verifiable checks).",
+    );
+    (smart_title, objective, intake)
 }

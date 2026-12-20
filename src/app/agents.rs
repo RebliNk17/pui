@@ -1683,6 +1683,97 @@ impl Pui {
         );
         true
     }
+    /// Dedicated worker launcher for Software Factory capabilities and the
+    /// "Structure with AI" Intent Refiner. Never blocks on foreground `ultracode_ready`,
+    /// resolves a guaranteed valid model (falling back cleanly to Pi's default instead
+    /// of `"/"`), and selects non-stalling permissions for sandboxed read-only / worktree lanes.
+    pub(in crate::app) fn spawn_factory_worker(
+        &mut self,
+        name: &str,
+        task: &str,
+        access: &str,
+        cwd: &std::path::Path,
+        model_override: Option<String>,
+    ) -> Result<String, String> {
+        let source = self.ensure_agent();
+        let access = match access {
+            "read-only" | "workspace" | "worktree" => access,
+            _ => "read-only",
+        };
+        let resolved_model = model_override
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty())
+            .or_else(|| {
+                (!self.state.provider.trim().is_empty() && !self.state.model.trim().is_empty())
+                    .then(|| format!("{}/{}", self.state.provider.trim(), self.state.model.trim()))
+            })
+            .or_else(|| {
+                self.catalog
+                    .models
+                    .first()
+                    .map(|m| format!("{}/{}", m.model.provider, m.model.id))
+            });
+        // Read-only Factory workers are already strictly read-only at the sandbox/extension
+        // level, so use DontAsk to prevent invisible approval stalls. Mutating Build workers
+        // run inside an isolated Git worktree and default to AcceptEdits (or user's broader mode).
+        let permission = if access == "read-only" {
+            settings::PermissionMode::DontAsk
+        } else {
+            let cur = self.agent_settings(&source).permission;
+            match cur {
+                settings::PermissionMode::Bypass
+                | settings::PermissionMode::Auto
+                | settings::PermissionMode::AcceptEdits => cur,
+                _ => settings::PermissionMode::AcceptEdits,
+            }
+        };
+
+        self.agents.next += 1;
+        let id = format!("agent-{}", self.agents.next);
+        let node = Node {
+            id: id.clone(),
+            parent: Some(source.clone()),
+            name: name.into(),
+            cwd: cwd.to_path_buf(),
+            path: None,
+            access: access.into(),
+            permission: Some(permission),
+            status: "Queued".into(),
+            last_activity: Some(std::time::SystemTime::now()),
+            created: Some(std::time::SystemTime::now()),
+            children: Vec::new(),
+            stopped: false,
+            reported: false,
+            needs_report: false,
+            settled: false,
+            launch: None,
+            failure: None,
+            result: None,
+            report_summary: None,
+            task: task.into(),
+            depends: Vec::new(),
+            setup: None,
+            worktree: None,
+            cloud_host: None,
+            cloud_repo: None,
+            background: true,
+            workflow_id: None,
+            model: resolved_model,
+            finished_at: None,
+        };
+        let mut chat = Chat::default();
+        chat.state.session_name = name.into();
+        self.agents.nodes.insert(id.clone(), node);
+        if let Some(parent_node) = self.agents.nodes.get_mut(&source) {
+            parent_node.children.push(id.clone());
+        }
+        self.agents.parked.insert(id.clone(), chat);
+        // Kick off immediately instead of waiting for a later poll cycle.
+        self.start_waiting_agents();
+        self.ctx.request_repaint();
+        Ok(id)
+    }
+
     pub(super) fn agent_control(&mut self, source: &str, request: &Value) -> Result<Value, String> {
         let action = protocol::string(request, "action");
         match action {
@@ -2742,28 +2833,52 @@ impl Pui {
             }
             let parent = node.parent.as_ref().unwrap();
             let (parent_model, thinking) = if parent == &self.agents.active {
-                (
-                    format!("{}/{}", self.state.provider, self.state.model),
-                    self.state.thinking.clone(),
-                )
+                let pm = if !self.state.provider.trim().is_empty()
+                    && !self.state.model.trim().is_empty()
+                {
+                    Some(format!(
+                        "{}/{}",
+                        self.state.provider.trim(),
+                        self.state.model.trim()
+                    ))
+                } else {
+                    self.catalog
+                        .models
+                        .first()
+                        .map(|m| format!("{}/{}", m.model.provider, m.model.id))
+                };
+                (pm, self.state.thinking.clone())
             } else if let Some(chat) = self.agents.parked.get(parent) {
-                (
-                    format!("{}/{}", chat.state.provider, chat.state.model),
-                    chat.state.thinking.clone(),
-                )
+                let pm = if !chat.state.provider.trim().is_empty()
+                    && !chat.state.model.trim().is_empty()
+                {
+                    Some(format!(
+                        "{}/{}",
+                        chat.state.provider.trim(),
+                        chat.state.model.trim()
+                    ))
+                } else {
+                    self.catalog
+                        .models
+                        .first()
+                        .map(|m| format!("{}/{}", m.model.provider, m.model.id))
+                };
+                (pm, chat.state.thinking.clone())
             } else {
                 continue;
             };
             let chosen_model = node
                 .model
                 .as_deref()
-                .filter(|m| !m.is_empty())
-                .unwrap_or(&parent_model);
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && *m != "/")
+                .or(parent_model.as_deref());
+            let chosen_thinking = (!thinking.trim().is_empty()).then_some(thinking.as_str());
             let mut launch = worker_launch(
                 node.access == "read-only",
                 &node.name,
-                Some(chosen_model),
-                Some(&thinking),
+                chosen_model,
+                chosen_thinking,
             );
             let notes_dir = self.family_notes_dir(&id);
             if let Some(notes_dir) = &notes_dir {

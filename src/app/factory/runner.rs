@@ -113,28 +113,67 @@ impl Pui {
             &default_checks,
             &self.factory.store.blueprints,
         );
-        let source = self.ensure_agent();
-        let req = json!({
-            "action": "spawn_background",
-            "name": "Factory · Structure Intent with AI",
-            "task": prompt,
-            "access": "read-only",
-            "cwd": cwd.to_string_lossy().to_string(),
-        });
-        match self.agent_control(&source, &req) {
-            Ok(resp) => {
-                if let Some(aid) = resp["agent_id"].as_str().map(str::to_owned) {
-                    if let Some(node) = self.agents.nodes.get_mut(&aid) {
-                        node.needs_report = false;
-                    }
-                    self.factory.draft.refining_agent = Some(aid);
-                    self.factory.notice =
-                        Some("Structuring executable intent with read-only AI worker…".into());
-                }
+        match self.spawn_factory_worker(
+            "Factory · Structure Intent with AI",
+            &prompt,
+            "read-only",
+            &cwd,
+            None,
+        ) {
+            Ok(aid) => {
+                self.factory.draft.refining_agent = Some(aid);
+                self.factory.notice =
+                    Some("Structuring executable intent with read-only AI worker…".into());
             }
             Err(err) => {
                 self.factory.draft.error = Some(format!("Could not start AI refiner: {err}"));
             }
+        }
+    }
+
+    pub(in crate::app) fn factory_worker_live_status(&self, agent_id: &str) -> String {
+        let Some(node) = self.agents.nodes.get(agent_id) else {
+            return "Disconnected".into();
+        };
+        let state = if agent_id == self.agents.active {
+            Some(&self.state)
+        } else {
+            self.agents.parked.get(agent_id).map(|c| &c.state)
+        };
+        if let Some(st) = state {
+            if let Some(err) = &st.error {
+                return format!("Error: {}", crate::factory::context::truncate_utf8(err, 90));
+            }
+            if let Some(tool) = st
+                .messages
+                .last()
+                .and_then(|m| m.tools.iter().rev().find(|t| !t.finished))
+            {
+                let target = if tool.path.is_empty() {
+                    tool.command.as_str()
+                } else {
+                    tool.path.as_str()
+                };
+                if target.is_empty() {
+                    return format!("Running `{}`…", tool.name);
+                }
+                return format!(
+                    "Running `{}` · {}",
+                    tool.name,
+                    crate::factory::context::truncate_utf8(target, 48)
+                );
+            }
+            if st.stream.is_some() {
+                return "Writing response…".into();
+            }
+            if st.busy || st.pending {
+                return "Thinking…".into();
+            }
+        }
+        if node.status.is_empty() {
+            "Starting…".into()
+        } else {
+            node.status.clone()
         }
     }
 
@@ -549,35 +588,39 @@ impl Pui {
         }
         // 0. Poll any in-flight "Structure with AI" Intent Refiner worker.
         if let Some(refiner_id) = self.factory.draft.refining_agent.clone() {
-            let result = self.agents.nodes.get(&refiner_id).and_then(|node| {
-                if !node.settled && !node.stopped {
-                    return None;
-                }
-                let text = if refiner_id == self.agents.active {
-                    self.state
-                        .messages
-                        .iter()
-                        .rev()
-                        .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
-                        .map(|m| m.text.clone())
-                        .unwrap_or_default()
-                } else {
-                    self.agents
-                        .parked
-                        .get(&refiner_id)
-                        .and_then(|c| {
-                            c.state
-                                .messages
+            let outcome = match self.agents.nodes.get(&refiner_id) {
+                None => Some((
+                    Some("AI refiner worker exited unexpectedly.".to_owned()),
+                    String::new(),
+                )),
+                Some(node) => {
+                    let chat_state = if refiner_id == self.agents.active {
+                        Some(&self.state)
+                    } else {
+                        self.agents.parked.get(&refiner_id).map(|c| &c.state)
+                    };
+                    let state_error = chat_state
+                        .filter(|s| !s.busy && !s.pending)
+                        .and_then(|s| s.error.clone());
+                    let text = chat_state
+                        .and_then(|s| {
+                            s.messages
                                 .iter()
                                 .rev()
                                 .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
                                 .map(|m| m.text.clone())
                         })
-                        .unwrap_or_default()
-                };
-                Some((node.failure.clone(), text))
-            });
-            if let Some((failure, text)) = result {
+                        .unwrap_or_default();
+                    let finished = node.settled
+                        || node.stopped
+                        || state_error.is_some()
+                        || (!text.is_empty()
+                            && chat_state
+                                .is_some_and(|s| !s.busy && !s.pending && s.stream.is_none()));
+                    finished.then(|| (node.failure.clone().or(state_error), text))
+                }
+            };
+            if let Some((failure, text)) = outcome {
                 self.factory.draft.refining_agent = None;
                 if let Some(err) = failure {
                     self.factory.draft.error = Some(format!("AI refiner failed: {err}"));
@@ -634,60 +677,58 @@ impl Pui {
             .collect();
 
         for (run_id, stage_idx, agent_id) in running_stages {
-            let (settled, stopped, failure, cost, artifact) = {
-                let Some(node) = self.agents.nodes.get(&agent_id) else {
-                    continue;
-                };
-                let cost = if agent_id == self.agents.active {
-                    self.state.cost
+            let Some(node_snapshot) = self.agents.nodes.get(&agent_id).map(|node| {
+                let chat_state = if agent_id == self.agents.active {
+                    Some(&self.state)
                 } else {
-                    self.agents
-                        .parked
-                        .get(&agent_id)
-                        .map(|c| c.state.cost)
-                        .unwrap_or(0.0)
+                    self.agents.parked.get(&agent_id).map(|c| &c.state)
                 };
-                let last_text = if agent_id == self.agents.active {
-                    self.state
-                        .messages
-                        .iter()
-                        .rev()
-                        .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
-                        .map(|m| m.text.clone())
-                        .unwrap_or_default()
-                } else {
-                    self.agents
-                        .parked
-                        .get(&agent_id)
-                        .and_then(|c| {
-                            c.state
-                                .messages
-                                .iter()
-                                .rev()
-                                .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
-                                .map(|m| m.text.clone())
-                        })
-                        .unwrap_or_default()
-                };
-                (
-                    node.settled,
-                    node.stopped,
-                    node.failure.clone(),
-                    cost,
-                    last_text,
-                )
+                let cost = chat_state.map(|s| s.cost).unwrap_or(0.0);
+                let state_error = chat_state
+                    .filter(|s| !s.busy && !s.pending)
+                    .and_then(|s| s.error.clone());
+                let last_text = chat_state
+                    .and_then(|s| {
+                        s.messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
+                            .map(|m| m.text.clone())
+                    })
+                    .unwrap_or_default();
+                let done = node.settled
+                    || node.stopped
+                    || state_error.is_some()
+                    || (!last_text.is_empty()
+                        && chat_state.is_some_and(|s| !s.busy && !s.pending && s.stream.is_none()));
+                (done, node.failure.clone().or(state_error), cost, last_text)
+            }) else {
+                // Worker no longer exists in memory (e.g. after app relaunch) — re-kick cleanly.
+                if let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == run_id)
+                    && let Some(stage) = run.stages.get_mut(stage_idx)
+                {
+                    stage.agent_id = None;
+                    stage.status = StageStatus::Pending;
+                }
+                self.advance_factory_run(&run_id, true);
+                continue;
             };
+            let (done, failure, cost, artifact) = node_snapshot;
+            let live_summary = (!done).then(|| self.factory_worker_live_status(&agent_id));
 
-            // Keep live cost updated while running.
+            // Keep live cost and live activity status updated while running.
             if let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == run_id)
                 && let Some(stage) = run.stages.get_mut(stage_idx)
             {
                 let delta = (cost - stage.cost_usd).max(0.0);
                 stage.cost_usd = cost;
                 run.total_cost_usd += delta;
+                if let Some(summary) = live_summary {
+                    stage.summary = summary;
+                }
             }
 
-            if settled || stopped {
+            if done {
                 self.finish_factory_agent_stage(&run_id, stage_idx, failure, artifact);
             }
         }
@@ -1441,42 +1482,27 @@ impl Pui {
         } else {
             "read-only"
         };
-        let source = self.ensure_agent();
-        let mut req = json!({
-            "action": "spawn_background",
-            "name": format!("Factory · {} · {}", cap.label(), intent.title),
-            "task": prompt,
-            "access": access,
-            "cwd": work_cwd.to_string_lossy().to_string(),
-        });
-        if let Some(model) = model_override {
-            req["model"] = json!(model);
-        }
-
+        let worker_name = format!("Factory · {} · {}", cap.label(), intent.title);
         let now = crate::factory::now_secs();
-        match self.agent_control(&source, &req) {
-            Ok(resp) => {
-                if let Some(agent_id) = resp["agent_id"].as_str().map(str::to_owned) {
-                    if let Some(node) = self.agents.nodes.get_mut(&agent_id) {
-                        node.needs_report = false;
-                    }
-                    let stage = &mut self.factory.store.runs[run_idx].stages[stage_idx];
-                    stage.status = StageStatus::Running;
-                    stage.attempt = stage.attempt.saturating_add(1);
-                    stage.started_at = Some(now);
-                    stage.agent_id = Some(agent_id.clone());
-                    self.factory.store.record_audit(
-                        AuditActor::Agent,
-                        "stage_started",
-                        format!(
-                            "Launched {} worker `{agent_id}` ({access}) for `{run_id}`",
-                            cap.label()
-                        ),
-                        Some(run_id.to_owned()),
-                        Some(intent.id),
-                        Some(cap),
-                    );
-                }
+        match self.spawn_factory_worker(&worker_name, &prompt, access, &work_cwd, model_override) {
+            Ok(agent_id) => {
+                let stage = &mut self.factory.store.runs[run_idx].stages[stage_idx];
+                stage.status = StageStatus::Running;
+                stage.attempt = stage.attempt.saturating_add(1);
+                stage.started_at = Some(now);
+                stage.agent_id = Some(agent_id.clone());
+                stage.summary = "Starting worker…".into();
+                self.factory.store.record_audit(
+                    AuditActor::Agent,
+                    "stage_started",
+                    format!(
+                        "Launched {} worker `{agent_id}` ({access}) for `{run_id}`",
+                        cap.label()
+                    ),
+                    Some(run_id.to_owned()),
+                    Some(intent.id),
+                    Some(cap),
+                );
             }
             Err(err) => {
                 let stage = &mut self.factory.store.runs[run_idx].stages[stage_idx];
