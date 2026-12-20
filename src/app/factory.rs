@@ -284,6 +284,7 @@ pub(in crate::app) enum HostJobResult {
 pub(in crate::app) struct Factory {
     pub open: bool,
     pub tab: FactoryTab,
+    pub floor_kanban: bool,
     pub filter: QueueFilter,
     pub search: String,
     pub selected_run: Option<String>,
@@ -315,6 +316,7 @@ impl Default for Factory {
         Self {
             open: false,
             tab: FactoryTab::Floor,
+            floor_kanban: true,
             filter: QueueFilter::All,
             search: String::new(),
             selected_run: None,

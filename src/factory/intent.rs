@@ -42,19 +42,6 @@ impl Capability {
         }
     }
 
-    pub fn short(self) -> &'static str {
-        match self {
-            Self::Understand => "UND",
-            Self::Plan => "PLN",
-            Self::Design => "DSN",
-            Self::Build => "BLD",
-            Self::Evaluate => "EVL",
-            Self::Secure => "SEC",
-            Self::Release => "REL",
-            Self::Operate => "OPS",
-        }
-    }
-
     pub fn description(self) -> &'static str {
         match self {
             Self::Understand => {

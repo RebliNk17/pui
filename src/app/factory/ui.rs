@@ -88,6 +88,141 @@ fn action_pill(
     }
 }
 
+fn kanban_column_frame(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+    count: usize,
+    hue: Color32,
+    mut on_header_click: impl FnMut(),
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let colors = theme::palette(ui.ctx());
+    egui::Frame::new()
+        .fill(colors.surface)
+        .stroke(Stroke::new(1.0_f32, colors.border))
+        .corner_radius(11)
+        .inner_margin(egui::Margin::symmetric(10, 10))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width((width - 22.0).max(160.0));
+                // Top colored column accent bar
+                let (bar, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), Sense::hover());
+                ui.painter().rect_filled(bar, 2, hue.gamma_multiply(0.75));
+                ui.add_space(6.0);
+                let header = ui
+                    .horizontal(|ui| {
+                        ui.label(RichText::new(title).size(12.0).strong().color(colors.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            status_pill(ui, &count.to_string(), hue);
+                        });
+                    })
+                    .response
+                    .interact(Sense::click())
+                    .on_hover_text("Click to configure this stage's capability recipe")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if header.clicked() {
+                    on_header_click();
+                }
+                ui.add_space(6.0);
+                body(ui);
+            });
+        });
+}
+
+fn render_kanban_run_card(
+    ui: &mut egui::Ui,
+    run: &FactoryRun,
+    selected: bool,
+    col_hue: Color32,
+) -> bool {
+    let colors = theme::palette(ui.ctx());
+    let fill = if selected {
+        colors.accent_bg
+    } else {
+        colors.bg
+    };
+    let border = if selected {
+        colors.accent.gamma_multiply(0.55)
+    } else {
+        colors.border
+    };
+    let stage_word = run
+        .pending_gate
+        .as_ref()
+        .map(|g| format!("{} gate", g.capability.label()))
+        .or_else(|| run.current_capability().map(|c| c.label().to_owned()))
+        .unwrap_or_else(|| run.status.label().to_owned());
+
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(9, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                status_pill(ui, &stage_word, col_hue);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("${:.2}", run.total_cost_usd))
+                            .size(10.5)
+                            .color(colors.muted),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&run.intent_title)
+                        .size(11.8)
+                        .strong()
+                        .color(colors.text),
+                )
+                .wrap(),
+            );
+            ui.add_space(5.0);
+            // Compact segmented progress bar across full stages
+            let bar_w = ui.available_width();
+            let seg_count = run.stages.len().max(1);
+            let gap = 2.0;
+            let seg_w = ((bar_w - gap * (seg_count - 1) as f32) / seg_count as f32).max(6.0);
+            let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 4.0), Sense::hover());
+            for (i, st) in run.stages.iter().enumerate() {
+                let x = bar_rect.left() + i as f32 * (seg_w + gap);
+                let r =
+                    egui::Rect::from_min_size(egui::pos2(x, bar_rect.top()), Vec2::new(seg_w, 4.0));
+                let c = match st.status {
+                    StageStatus::Passed => colors.green,
+                    StageStatus::Running => colors.accent,
+                    StageStatus::WaitingHuman => colors.amber,
+                    StageStatus::Failed => colors.red,
+                    StageStatus::Pending | StageStatus::Skipped => colors.border,
+                };
+                ui.painter().rect_filled(r, 2, c);
+            }
+            if run.repairs_used > 0 || run.pr_url.is_some() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if run.repairs_used > 0 {
+                        status_pill(ui, &format!("{} repair", run.repairs_used), colors.amber);
+                    }
+                    if let Some(pr) = &run.pr_url {
+                        ui.hyperlink_to(
+                            RichText::new("View PR →").size(10.5).color(colors.blue),
+                            pr,
+                        );
+                    }
+                });
+            }
+        })
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.clicked()
+}
+
 fn factory_input(ui: &mut egui::Ui, value: &mut String, hint: &str, multiline: bool) {
     let colors = theme::palette(ui.ctx());
     egui::Frame::new()
@@ -368,120 +503,38 @@ impl Pui {
 
         ui.add_space(4.0);
 
-        // 2. Gartner 8-Capability Network Strip
-        egui::Frame::new()
-            .fill(colors.surface)
-            .stroke(Stroke::new(1.0_f32, colors.border))
-            .corner_radius(11)
-            .inner_margin(egui::Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("8-Capability SDLC Network")
-                            .size(12.5)
-                            .strong()
-                            .color(colors.text),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let hint = if let Some(b) = metrics.bottleneck {
-                            format!("Active bottleneck: {}", b.label())
-                        } else {
-                            "Click any capability to configure its recipe".into()
-                        };
-                        ui.label(RichText::new(hint).size(10.5).color(colors.muted));
-                    });
-                });
-                ui.add_space(8.0);
-                let inner_w = ui.available_width();
-                let cap_cols = if inner_w >= 760.0 {
-                    8
-                } else if inner_w >= 460.0 {
-                    4
-                } else {
-                    2
-                };
-                let tile_w = ((inner_w - 6.0 * (cap_cols - 1) as f32) / cap_cols as f32).max(76.0);
-                for row in Capability::ALL.chunks(cap_cols) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for cap in row {
-                            let active =
-                                metrics.active_by_capability.get(cap).copied().unwrap_or(0);
-                            let waiting =
-                                metrics.waiting_by_capability.get(cap).copied().unwrap_or(0);
-                            let hue = cap_color(*cap, colors);
-                            let fill = if active > 0 || waiting > 0 {
-                                hue.gamma_multiply(0.14)
-                            } else {
-                                colors.bg
-                            };
-                            let border = if active > 0 || waiting > 0 {
-                                hue.gamma_multiply(0.42)
-                            } else {
-                                colors.border
-                            };
-                            let resp = egui::Frame::new()
-                                .fill(fill)
-                                .stroke(Stroke::new(1.0_f32, border))
-                                .corner_radius(8)
-                                .inner_margin(egui::Margin::symmetric(8, 7))
-                                .show(ui, |ui| {
-                                    ui.vertical(|ui| {
-                                        ui.set_width((tile_w - 18.0).max(52.0));
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(cap.short())
-                                                    .size(9.5)
-                                                    .strong()
-                                                    .color(hue),
-                                            );
-                                            if active > 0 {
-                                                ui.label(
-                                                    RichText::new(format!("• {active}"))
-                                                        .size(9.5)
-                                                        .strong()
-                                                        .color(colors.green),
-                                                );
-                                            }
-                                            if waiting > 0 {
-                                                ui.label(
-                                                    RichText::new(format!("! {waiting}"))
-                                                        .size(9.5)
-                                                        .strong()
-                                                        .color(colors.amber),
-                                                );
-                                            }
-                                        });
-                                        ui.label(
-                                            RichText::new(cap.label())
-                                                .size(11.5)
-                                                .strong()
-                                                .color(colors.text),
-                                        );
-                                    });
-                                })
-                                .response
-                                .interact(Sense::click())
-                                .on_hover_text(cap.description())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if resp.clicked() {
-                                self.factory.selected_capability = *cap;
-                                self.factory.tab = FactoryTab::Context;
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
+        // 2. Production Pipeline Kanban Board (plain full words — zero acronyms)
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Production Pipeline")
+                    .size(13.5)
+                    .strong()
+                    .color(colors.text),
+            );
+            if let Some(b) = metrics.bottleneck {
+                status_pill(
+                    ui,
+                    &format!("Active stage: {}", b.label()),
+                    cap_color(b, colors),
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if action_pill(ui, "List", colors.accent, !self.factory.floor_kanban, true)
+                    .clicked()
+                {
+                    self.factory.floor_kanban = false;
+                }
+                if action_pill(ui, "Kanban", colors.accent, self.factory.floor_kanban, true)
+                    .clicked()
+                {
+                    self.factory.floor_kanban = true;
                 }
             });
+        });
+        ui.add_space(6.0);
 
-        ui.add_space(12.0);
-
-        // 3. Human Escalation & Gate Inbox
-        self.render_factory_jira_board(ui);
-        ui.add_space(10.0);
-
+        // Human Escalation & Gate Inbox (kept top-priority when any run needs sign-off)
         let gated_runs: Vec<FactoryRun> = self
             .factory
             .store
@@ -493,33 +546,213 @@ impl Pui {
         if !gated_runs.is_empty() {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Human Escalations & Release Gates")
-                        .size(13.5)
+                    RichText::new("Needs Your Approval")
+                        .size(13.0)
                         .strong()
                         .color(colors.amber),
                 );
-                status_pill(
-                    ui,
-                    &format!("{} awaiting judgment", gated_runs.len()),
-                    colors.amber,
-                );
+                status_pill(ui, &format!("{} waiting", gated_runs.len()), colors.amber);
             });
             ui.add_space(6.0);
             for run in gated_runs {
                 self.render_escalation_card(ui, &run);
                 ui.add_space(8.0);
             }
-            ui.add_space(6.0);
+            ui.add_space(4.0);
         }
 
-        // 4. Production Runs + Run Inspector
-        ui.label(
-            RichText::new("Production Runs & Evidence Inspector")
-                .size(13.5)
-                .strong()
-                .color(colors.text),
-        );
-        ui.add_space(6.0);
+        if self.factory.floor_kanban {
+            self.render_factory_kanban_board(ui);
+            ui.add_space(12.0);
+            // Selected run Evidence Inspector directly below the Kanban board
+            if let Some(selected_id) = self.factory.selected_run.clone()
+                && let Some(run) = self
+                    .factory
+                    .store
+                    .runs
+                    .iter()
+                    .find(|r| r.id == selected_id)
+                    .cloned()
+            {
+                ui.label(
+                    RichText::new("Selected Run · Evidence & Stage Inspector")
+                        .size(13.0)
+                        .strong()
+                        .color(colors.text),
+                );
+                ui.add_space(6.0);
+                self.render_run_inspector(ui, &run);
+                ui.add_space(12.0);
+            }
+        } else {
+            self.render_factory_runs_list(ui, avail);
+            ui.add_space(12.0);
+        }
+
+        // Jira Backlog Board (preserved below pipeline)
+        self.render_factory_jira_board(ui);
+    }
+
+    fn render_factory_kanban_board(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::palette(ui.ctx());
+        let queued_intents: Vec<_> = self
+            .factory
+            .store
+            .intents
+            .iter()
+            .filter(|i| matches!(i.status, IntentStatus::Queued | IntentStatus::Draft))
+            .cloned()
+            .collect();
+        let runs = self.factory.store.runs.clone();
+        if self.factory.selected_run.is_none() {
+            self.factory.selected_run = runs.first().map(|r| r.id.clone());
+        }
+        let selected_id = self.factory.selected_run.clone();
+
+        let mut plan_design = Vec::new();
+        let mut build_runs = Vec::new();
+        let mut verify_runs = Vec::new();
+        let mut approval_runs = Vec::new();
+        let mut shipped_runs = Vec::new();
+        let mut failed_runs = Vec::new();
+
+        for run in &runs {
+            match run.status {
+                RunStatus::NeedsHuman => approval_runs.push(run.clone()),
+                RunStatus::Shipped => shipped_runs.push(run.clone()),
+                RunStatus::Failed | RunStatus::Cancelled => failed_runs.push(run.clone()),
+                RunStatus::Queued => plan_design.push(run.clone()),
+                RunStatus::Running => match run.current_capability() {
+                    Some(Capability::Understand | Capability::Plan | Capability::Design) => {
+                        plan_design.push(run.clone())
+                    }
+                    Some(Capability::Build) => build_runs.push(run.clone()),
+                    Some(Capability::Evaluate | Capability::Secure) => {
+                        verify_runs.push(run.clone())
+                    }
+                    Some(Capability::Release | Capability::Operate) | None => {
+                        shipped_runs.push(run.clone())
+                    }
+                },
+            }
+        }
+
+        let has_failed = !failed_runs.is_empty();
+        let col_count = if has_failed { 7 } else { 6 };
+        let gap = 8.0;
+        let avail = ui.available_width();
+        let col_w = ((avail - gap * (col_count - 1) as f32) / col_count as f32).max(205.0);
+
+        let mut launch_intent_id: Option<String> = None;
+        let mut configure_cap: Option<Capability> = None;
+
+        egui::ScrollArea::horizontal()
+            .id_salt("factory-kanban-board-scroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+
+                    // Column 1: Queued Intents
+                    kanban_column_frame(ui, col_w, "Queued", queued_intents.len(), colors.muted, || {}, |ui| {
+                        if queued_intents.is_empty() {
+                            ui.label(
+                                RichText::new("No queued intents")
+                                    .size(11.0)
+                                    .color(colors.dim),
+                            );
+                        } else {
+                            for intent in &queued_intents {
+                                egui::Frame::new()
+                                    .fill(colors.bg)
+                                    .stroke(Stroke::new(1.0_f32, colors.border))
+                                    .corner_radius(8)
+                                    .inner_margin(egui::Margin::symmetric(9, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&intent.title)
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(colors.text),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(3.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            status_pill(ui, intent.risk_tier.label(), colors.blue);
+                                            if action_pill(ui, "Launch", colors.green, true, true)
+                                                .clicked()
+                                            {
+                                                launch_intent_id = Some(intent.id.clone());
+                                            }
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        }
+                    });
+
+                    // Columns 2..6 (+ optional Failed)
+                    let mut run_columns: Vec<(&str, Color32, Option<Capability>, Vec<FactoryRun>)> = vec![
+                        ("Understand & Plan", colors.accent, Some(Capability::Understand), plan_design),
+                        ("Build", colors.blue, Some(Capability::Build), build_runs),
+                        ("Evaluate & Secure", colors.amber, Some(Capability::Evaluate), verify_runs),
+                        ("Needs Approval", colors.amber, Some(Capability::Release), approval_runs),
+                        ("Shipped", colors.green, Some(Capability::Operate), shipped_runs),
+                    ];
+                    if has_failed {
+                        run_columns.push(("Failed", colors.red, None, failed_runs));
+                    }
+
+                    for (col_title, col_hue, target_cap, col_runs) in run_columns {
+                        let mut clicked_header = false;
+                        kanban_column_frame(
+                            ui,
+                            col_w,
+                            col_title,
+                            col_runs.len(),
+                            col_hue,
+                            || clicked_header = true,
+                            |ui| {
+                                if col_runs.is_empty() {
+                                    ui.label(
+                                        RichText::new("Empty")
+                                            .size(11.0)
+                                            .color(colors.dim),
+                                    );
+                                } else {
+                                    for run in &col_runs {
+                                        let is_sel =
+                                            selected_id.as_deref() == Some(run.id.as_str());
+                                        if render_kanban_run_card(ui, run, is_sel, col_hue) {
+                                            self.factory.selected_run = Some(run.id.clone());
+                                        }
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                            },
+                        );
+                        if clicked_header
+                            && let Some(cap) = target_cap
+                        {
+                            configure_cap = Some(cap);
+                        }
+                    }
+                });
+            });
+
+        if let Some(id) = launch_intent_id {
+            self.start_factory_run_for_intent(&id);
+        } else if let Some(cap) = configure_cap {
+            self.factory.selected_capability = cap;
+            self.factory.tab = FactoryTab::Context;
+        }
+    }
+
+    fn render_factory_runs_list(&mut self, ui: &mut egui::Ui, avail: f32) {
+        let colors = theme::palette(ui.ctx());
         if self.factory.store.runs.is_empty() {
             egui::Frame::new()
                 .fill(colors.surface)
@@ -537,7 +770,7 @@ impl Pui {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Click \"+ New intent\" to queue an executable specification and run it through the 8-capability SDLC pipeline.",
+                            "Click \"+ New intent\" or use \"Send to Software Factory\" on any chat in the sidebar.",
                         )
                         .size(12.0)
                         .color(colors.muted),
