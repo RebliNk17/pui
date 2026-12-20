@@ -272,6 +272,10 @@ pub(in crate::app) enum HostJobResult {
         stage_idx: usize,
         evidence: CheckEvidence,
     },
+    JiraPollDone {
+        cwd: PathBuf,
+        result: Result<Vec<(crate::jira::Ticket, crate::jira::Status)>, String>,
+    },
 }
 
 pub(in crate::app) struct Factory {
@@ -297,6 +301,8 @@ pub(in crate::app) struct Factory {
     pub exported_report_path: Option<PathBuf>,
     pub host_rx: Vec<Receiver<HostJobResult>>,
     pub pending_host_runs: std::collections::BTreeSet<String>,
+    pub jira_poll_in_flight: bool,
+    pub last_jira_poll: Option<std::time::Instant>,
 }
 
 impl Default for Factory {
@@ -324,6 +330,8 @@ impl Default for Factory {
             exported_report_path: None,
             host_rx: Vec::new(),
             pending_host_runs: std::collections::BTreeSet::new(),
+            jira_poll_in_flight: false,
+            last_jira_poll: None,
         }
     }
 }

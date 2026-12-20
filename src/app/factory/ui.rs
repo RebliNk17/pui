@@ -361,10 +361,12 @@ impl Pui {
                         .corner_radius(10)
                         .inner_margin(egui::Margin::symmetric(12, 9))
                         .show(ui, |ui| {
-                            ui.set_width(card_w - 26.0);
-                            ui.label(RichText::new(*title).size(10.5).color(colors.muted));
-                            ui.add_space(2.0);
-                            ui.label(RichText::new(value).size(16.0).strong().color(*hue));
+                            ui.vertical(|ui| {
+                                ui.set_width((card_w - 26.0).max(76.0));
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.label(RichText::new(*title).size(10.5).color(colors.muted));
+                                ui.label(RichText::new(value).size(16.0).strong().color(*hue));
+                            });
                         });
                 }
             });
@@ -432,37 +434,40 @@ impl Pui {
                                 .corner_radius(8)
                                 .inner_margin(egui::Margin::symmetric(8, 7))
                                 .show(ui, |ui| {
-                                    ui.set_width((tile_w - 18.0).max(52.0));
-                                    ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width((tile_w - 18.0).max(52.0));
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(cap.short())
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .color(hue),
+                                            );
+                                            if active > 0 {
+                                                ui.label(
+                                                    RichText::new(format!("• {active}"))
+                                                        .size(9.5)
+                                                        .strong()
+                                                        .color(colors.green),
+                                                );
+                                            }
+                                            if waiting > 0 {
+                                                ui.label(
+                                                    RichText::new(format!("! {waiting}"))
+                                                        .size(9.5)
+                                                        .strong()
+                                                        .color(colors.amber),
+                                                );
+                                            }
+                                        });
                                         ui.label(
-                                            RichText::new(cap.short())
-                                                .size(9.5)
+                                            RichText::new(cap.label())
+                                                .size(11.5)
                                                 .strong()
-                                                .color(hue),
+                                                .color(colors.text),
                                         );
-                                        if active > 0 {
-                                            ui.label(
-                                                RichText::new(format!("• {active}"))
-                                                    .size(9.5)
-                                                    .strong()
-                                                    .color(colors.green),
-                                            );
-                                        }
-                                        if waiting > 0 {
-                                            ui.label(
-                                                RichText::new(format!("! {waiting}"))
-                                                    .size(9.5)
-                                                    .strong()
-                                                    .color(colors.amber),
-                                            );
-                                        }
                                     });
-                                    ui.label(
-                                        RichText::new(cap.label())
-                                            .size(11.5)
-                                            .strong()
-                                            .color(colors.text),
-                                    );
                                 })
                                 .response
                                 .interact(Sense::click())
@@ -2479,6 +2484,126 @@ impl Pui {
                         let active = self.factory.store.triggers.pr_autonomy == mode;
                         if action_pill(ui, mode.label(), colors.blue, active, true).clicked() {
                             self.factory.store.triggers.pr_autonomy = mode;
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // Jira Ticket Status → Software Factory Lifecycle Trigger
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Jira Ticket Status → Software Factory Lifecycle (Atlassian MCP)")
+                            .size(12.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    if self.factory.store.triggers.jira.trigger_count > 0 {
+                        status_pill(
+                            ui,
+                            &format!("{} triggered", self.factory.store.triggers.jira.trigger_count),
+                            colors.green,
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let poll_label = if self.factory.jira_poll_in_flight {
+                            "Syncing Jira…"
+                        } else {
+                            "Check Jira now"
+                        };
+                        if action_pill(
+                            ui,
+                            poll_label,
+                            colors.accent,
+                            false,
+                            !self.factory.jira_poll_in_flight,
+                        )
+                        .clicked()
+                        {
+                            self.trigger_jira_poll_now();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let prev_jira_en = self.factory.store.triggers.jira.enabled;
+                let prev_jira_me = self.factory.store.triggers.jira.only_assigned_to_me;
+                let prev_jira_auto = self.factory.store.triggers.jira.auto_launch;
+                ui.checkbox(
+                    &mut self.factory.store.triggers.jira.enabled,
+                    "Watch Jira via Atlassian MCP (~60s) and start planning & development when a ticket moves to a target status",
+                );
+                ui.checkbox(
+                    &mut self.factory.store.triggers.jira.only_assigned_to_me,
+                    "Only trigger on tickets assigned to me (`assignee = currentUser()`)",
+                );
+                ui.checkbox(
+                    &mut self.factory.store.triggers.jira.auto_launch,
+                    "Auto-launch Jira intents into an isolated Git worktree lane immediately",
+                );
+                if self.factory.store.triggers.jira.enabled != prev_jira_en
+                    || self.factory.store.triggers.jira.only_assigned_to_me != prev_jira_me
+                    || self.factory.store.triggers.jira.auto_launch != prev_jira_auto
+                {
+                    changed = true;
+                    if self.factory.store.triggers.jira.enabled && !prev_jira_en {
+                        self.trigger_jira_poll_now();
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Project key:").size(11.5).color(colors.muted));
+                    let prev_proj = self.factory.store.triggers.jira.project_key.clone();
+                    ui.allocate_ui(Vec2::new(90.0, 28.0), |ui| {
+                        factory_input(
+                            ui,
+                            &mut self.factory.store.triggers.jira.project_key,
+                            "ALTM or *",
+                            false,
+                        );
+                    });
+                    if self.factory.store.triggers.jira.project_key != prev_proj {
+                        changed = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Trigger statuses (comma-separated):")
+                            .size(11.5)
+                            .color(colors.muted),
+                    );
+                    let prev_st = self.factory.store.triggers.jira.trigger_statuses.clone();
+                    ui.allocate_ui(Vec2::new(280.0, 28.0), |ui| {
+                        factory_input(
+                            ui,
+                            &mut self.factory.store.triggers.jira.trigger_statuses,
+                            "In Progress, Ready for Dev, In Development",
+                            false,
+                        );
+                    });
+                    if self.factory.store.triggers.jira.trigger_statuses != prev_st {
+                        changed = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Jira blueprint:").size(11.5).color(colors.muted));
+                    for bp in &bps {
+                        let active = self.factory.store.triggers.jira.blueprint_id == bp.id;
+                        if action_pill(ui, &bp.name, colors.accent, active, true).clicked() {
+                            self.factory.store.triggers.jira.blueprint_id = bp.id.clone();
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Jira autonomy:").size(11.5).color(colors.muted));
+                    for mode in AutonomyMode::ALL {
+                        let active = self.factory.store.triggers.jira.autonomy == mode;
+                        if action_pill(ui, mode.label(), colors.blue, active, true).clicked() {
+                            self.factory.store.triggers.jira.autonomy = mode;
                             changed = true;
                         }
                     }

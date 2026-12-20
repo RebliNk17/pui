@@ -742,6 +742,43 @@ mod tests {
         // Same firing timestamp deduplicates.
         assert!(triggers::handle_scheduled_signal(&mut store, &job_sig, 3005).is_none());
         assert_eq!(store.intents.len(), 2);
+
+        // Jira ticket status trigger: moving a ticket to "In Progress" enqueues & auto-launches once.
+        store.triggers.jira.enabled = true;
+        store.triggers.jira.project_key = "ALTM".into();
+        store.triggers.jira.trigger_statuses = "In Progress, Ready for Dev".into();
+        store.triggers.jira.auto_launch = true;
+
+        let jira_todo = triggers::JiraTicketSignal {
+            key: "ALTM-15900".into(),
+            summary: "Add PostgreSQL TLS enforcement".into(),
+            description: "Enforce sslmode=require across app and migrator".into(),
+            status: "To Do".into(),
+            issue_type: "Task".into(),
+            priority: "High".into(),
+            url: "https://chainalysis.atlassian.net/browse/ALTM-15900".into(),
+            cwd: PathBuf::from("/tmp/infra"),
+        };
+        assert!(triggers::handle_jira_signal(&mut store, &jira_todo, 4000).is_none());
+
+        let mut jira_in_progress = jira_todo;
+        jira_in_progress.status = "In Progress".into();
+        let jira_out = triggers::handle_jira_signal(&mut store, &jira_in_progress, 4010).unwrap();
+        assert!(jira_out.auto_launch);
+        assert_eq!(store.intents.len(), 3);
+        assert_eq!(
+            store.intents[0].title,
+            "ALTM-15900: Add PostgreSQL TLS enforcement"
+        );
+        assert_eq!(
+            store.intents[0].trigger,
+            TriggerSource::Ticket("ALTM-15900".into())
+        );
+        assert_eq!(store.triggers.jira.trigger_count, 1);
+
+        // Repeated poll while still in "In Progress" does not duplicate.
+        assert!(triggers::handle_jira_signal(&mut store, &jira_in_progress, 4040).is_none());
+        assert_eq!(store.intents.len(), 3);
     }
 
     #[test]

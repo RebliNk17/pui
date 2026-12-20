@@ -32,6 +32,8 @@ pub struct Ticket {
 #[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Status {
     pub summary: String,
+    #[serde(default)]
+    pub description: String,
     pub status: String,
     pub issue_type: String,
     pub priority: String,
@@ -711,6 +713,17 @@ fn visit_jira_value(
                     .unwrap_or_default()
                     .trim()
                     .to_owned();
+                let description = map
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        fields
+                            .and_then(|f| f.get("description"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
                 let status = map
                     .get("status")
                     .and_then(|s| s.as_str().or_else(|| s.get("name").and_then(Value::as_str)))
@@ -800,6 +813,7 @@ fn visit_jira_value(
                         key,
                         Status {
                             summary,
+                            description,
                             status: if status.is_empty() {
                                 "Open".into()
                             } else {
@@ -1412,6 +1426,172 @@ fn fetch_from_atlassian_mcp(key: &str, cfg: &AtlassianConfig) -> Result<Status, 
     statuses
         .remove(key)
         .ok_or_else(|| "Ticket not found or inaccessible".to_owned())
+}
+
+/// Queries Atlassian MCP `searchJiraIssuesUsingJql` to discover tickets matching
+/// the Software Factory's Jira trigger rule.
+pub fn search_jira_issues(
+    jql: &str,
+    cfg: &AtlassianConfig,
+) -> Result<Vec<(Ticket, Status)>, String> {
+    if cfg.mcp_url.is_some() && cfg.oauth_token.is_some() {
+        let mcp_url = cfg.mcp_url.as_deref().ok_or("Missing Atlassian MCP URL")?;
+        let token = cfg
+            .oauth_token
+            .as_deref()
+            .ok_or("Atlassian MCP OAuth token unavailable")?;
+        let cloud_id = cfg
+            .base_url
+            .as_deref()
+            .and_then(|u| {
+                u.strip_prefix("https://")
+                    .or_else(|| u.strip_prefix("http://"))
+            })
+            .map(|u| u.trim_end_matches('/'))
+            .filter(|u| !u.is_empty())
+            .unwrap_or("chainalysis.atlassian.net");
+
+        let init_payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "pui", "version": "1.1.1"}
+            }
+        })
+        .to_string();
+
+        let run_curl = |args: &[&str]| -> Result<String, String> {
+            let mut command = Command::new("curl");
+            if let Some(path) = rpc::child_path() {
+                command.env("PATH", path);
+            }
+            command.args(args);
+            if let Some(ca) = cfg.ca_bundle.as_deref()
+                && Path::new(ca).is_file()
+            {
+                command.args(["--cacert", ca]);
+            }
+            let mut child = command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| "curl unavailable for Atlassian MCP")?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or("Atlassian MCP stdout unavailable")?;
+            let reader = std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = stdout.take(512 * 1024).read_to_end(&mut bytes);
+                bytes
+            });
+            let start = Instant::now();
+            let success = loop {
+                if let Some(status) = child.try_wait().map_err(|_| "Atlassian MCP fetch failed")? {
+                    break status.success();
+                }
+                if start.elapsed() > Duration::from_secs(12) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            };
+            let bytes = reader.join().map_err(|_| "Atlassian MCP reader failed")?;
+            if !success {
+                return Err("Atlassian MCP request failed".into());
+            }
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        };
+
+        let auth_header = format!("Authorization: Bearer {token}");
+        let init_out = run_curl(&[
+            "-sS",
+            "-i",
+            "--max-time",
+            "10",
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            "Accept: application/json, text/event-stream",
+            "-H",
+            &auth_header,
+            "-d",
+            &init_payload,
+            mcp_url,
+        ])?;
+
+        let session_id = init_out
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| v.trim().to_owned())
+            })
+            .filter(|s| !s.is_empty())
+            .ok_or("Atlassian MCP session initialization failed")?;
+
+        let call_payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "searchJiraIssuesUsingJql",
+                "arguments": {
+                    "cloudId": cloud_id,
+                    "jql": jql,
+                    "maxResults": 10,
+                    "view": "compact"
+                }
+            }
+        })
+        .to_string();
+        let session_header = format!("Mcp-Session-Id: {session_id}");
+        let call_out = run_curl(&[
+            "-sS",
+            "--max-time",
+            "10",
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            "Accept: application/json, text/event-stream",
+            "-H",
+            &auth_header,
+            "-H",
+            &session_header,
+            "-d",
+            &call_payload,
+            mcp_url,
+        ])?;
+
+        let mut found = BTreeMap::new();
+        let mut statuses = BTreeMap::new();
+        for line in call_out.lines() {
+            let trimmed = line.trim();
+            let json_part = trimmed
+                .strip_prefix("data:")
+                .map(str::trim)
+                .unwrap_or(trimmed);
+            if (json_part.starts_with('{') || json_part.starts_with('['))
+                && let Ok(val) = serde_json::from_str::<Value>(json_part)
+            {
+                visit_jira_value(&val, cfg.base_url.as_deref(), &mut found, &mut statuses);
+            }
+        }
+        let mut results = Vec::new();
+        for (key, ticket) in found {
+            if let Some(st) = statuses.remove(&key) {
+                results.push((ticket, st));
+            }
+        }
+        return Ok(results);
+    }
+    Err("Atlassian MCP OAuth connection not configured".into())
 }
 
 fn fetch_from_jira_rest(key: &str, cfg: &AtlassianConfig) -> Status {

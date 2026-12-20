@@ -181,6 +181,50 @@ impl Pui {
         }
     }
 
+    pub(in crate::app) fn notify_factory_jira_signal(
+        &mut self,
+        signal: &crate::factory::triggers::JiraTicketSignal,
+    ) {
+        if self.demo {
+            return;
+        }
+        let now = crate::factory::now_secs();
+        if let Some(outcome) =
+            crate::factory::triggers::handle_jira_signal(&mut self.factory.store, signal, now)
+        {
+            self.factory.notice = Some(format!(
+                "Jira {} moved to `{}` — queued Factory intent `{}`.",
+                signal.key, signal.status, outcome.intent_id
+            ));
+            if outcome.auto_launch {
+                self.start_factory_run_for_intent(&outcome.intent_id);
+            }
+            self.factory.persist();
+        }
+    }
+
+    pub(in crate::app) fn trigger_jira_poll_now(&mut self) {
+        if self.demo || cfg!(test) || self.factory.jira_poll_in_flight {
+            return;
+        }
+        let cwd = self.prefs.cwd.clone();
+        let Some(cfg) = crate::jira::detect_atlassian_config(Some(&cwd)) else {
+            self.factory.error = Some("Atlassian MCP is not configured or signed in yet.".into());
+            return;
+        };
+        let jql = self.factory.store.triggers.jira.build_jql();
+        self.factory.jira_poll_in_flight = true;
+        self.factory.last_jira_poll = Some(Instant::now());
+        let (tx, rx) = mpsc::channel();
+        self.factory.host_rx.push(rx);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::jira::search_jira_issues(&jql, &cfg);
+            let _ = tx.send(HostJobResult::JiraPollDone { cwd, result });
+            ctx.request_repaint();
+        });
+    }
+
     pub(in crate::app) fn start_factory_run_for_intent(&mut self, intent_id: &str) {
         let Some(intent) = self
             .factory
@@ -546,6 +590,22 @@ impl Pui {
                 self.start_factory_run_for_intent(&intent_id);
             }
         }
+
+        // 4. Periodic Jira status watcher (~60s) when `store.triggers.jira.enabled` is ON.
+        if !cfg!(test)
+            && self.factory.store.triggers.jira.enabled
+            && !self.factory.jira_poll_in_flight
+        {
+            let poll_interval = Duration::from_secs(60);
+            match self.factory.last_jira_poll {
+                None => self.trigger_jira_poll_now(),
+                Some(last) if last.elapsed() >= poll_interval => self.trigger_jira_poll_now(),
+                Some(last) => {
+                    self.ctx
+                        .request_repaint_after(poll_interval.saturating_sub(last.elapsed()));
+                }
+            }
+        }
     }
 
     fn finish_factory_agent_stage(
@@ -873,6 +933,24 @@ impl Pui {
                 );
                 self.advance_factory_run(&run_id, false);
                 self.factory.persist();
+            }
+            HostJobResult::JiraPollDone { cwd, result } => {
+                self.factory.jira_poll_in_flight = false;
+                if let Ok(items) = result {
+                    for (ticket, st) in items {
+                        let signal = crate::factory::triggers::JiraTicketSignal {
+                            key: ticket.key,
+                            summary: st.summary,
+                            description: st.description,
+                            status: st.status,
+                            issue_type: st.issue_type,
+                            priority: st.priority,
+                            url: st.url.unwrap_or(ticket.url),
+                            cwd: cwd.clone(),
+                        };
+                        self.notify_factory_jira_signal(&signal);
+                    }
+                }
             }
         }
     }

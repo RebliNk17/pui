@@ -161,6 +161,7 @@ fn jira_ticket_keys_and_urls_render_inline_capsules_in_prose_bold_and_code() {
         "ALTM-14666".to_owned(),
         crate::jira::Status {
             summary: "enforce PostgreSQL TLS (sslmode=require)".into(),
+            description: String::new(),
             status: "In Progress".into(),
             issue_type: "Task".into(),
             priority: "High".into(),
