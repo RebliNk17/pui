@@ -3330,7 +3330,9 @@ impl eframe::App for Pui {
                 )
             } else {
                 let split_shown = self.split_view_panel(ctx);
-                if !split_shown && !self.prefs.hide_inspector && ctx.screen_rect().width() > 1110.0
+                if !split_shown
+                    && !self.prefs.hide_inspector
+                    && ctx.screen_rect().width() > views::DETAILS_MIN_WIDTH
                 {
                     self.inspector(ctx);
                 }

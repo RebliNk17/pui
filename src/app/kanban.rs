@@ -344,14 +344,14 @@ impl Pui {
                 // intended for a column that has reached its top/bottom.
                 ui.style_mut().always_scroll_the_only_direction = false;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Agents board").size(25.0).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(if self.demo { "DEMO · example agents" } else { "Live status" })
-                            .size(11.0).color(if self.demo { colors.amber } else { colors.green }));
-                    });
+                    theme::workspace_heading(ui, Icon::Board, "Agents board");
+                    if self.demo {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(theme::small(ui, "Design preview"));
+                        });
+                    }
                 });
-                ui.label(RichText::new("One place to see what every agent is doing.").size(12.0).color(colors.muted));
-                ui.add_space(20.0);
+                ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
                     egui::ComboBox::from_id_salt("board-project")
                         .selected_text(self.kanban.project.as_ref().map(|p| sessions::project_name(p)).unwrap_or_else(|| "All projects".into()))
@@ -436,7 +436,7 @@ impl Pui {
                 #[cfg(not(test))]
                 let _ = board_scroll;
                 ui.add_space(10.0);
-                ui.label(RichText::new("Click an agent to open its session · Statuses update automatically, no manual dragging")
+                ui.label(RichText::new("Click an agent to open its session.")
                     .size(10.0).color(colors.dim));
             });
         if let Some(target) = target {

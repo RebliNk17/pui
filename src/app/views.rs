@@ -1,4 +1,6 @@
 use super::*;
+mod panels;
+pub(super) use panels::DETAILS_MIN_WIDTH;
 
 /// Shared unified titlebar height across the sidebar header and workspace top bar.
 pub(super) const TOP_BAR_HEIGHT: f32 = 46.0;
@@ -48,9 +50,9 @@ impl Pui {
                     let right_reserve = if narrow {
                         68.0
                     } else if split_view::split_view_supported(ctx) {
-                        332.0
+                        306.0
                     } else {
-                        298.0
+                        272.0
                     };
                     let width = (ui.available_width() - right_reserve).max(40.0);
                     self.navigation_header(ui, width);
@@ -72,8 +74,12 @@ impl Pui {
                         }
                         notifications_button = Some(self.notifications_button(ui));
                         self.split_view_toolbar_button(ui);
-                        let response =
-                            icons::button(ui, Icon::Terminal, "Terminal · current project");
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Terminal,
+                            "Terminal · current project",
+                            self.terminals.is_open(),
+                        );
                         #[cfg(test)]
                         ctx.data_mut(|data| {
                             data.insert_temp(
@@ -81,10 +87,6 @@ impl Pui {
                                 response.rect,
                             )
                         });
-                        if self.terminals.is_open() {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::Terminal, colors.text);
-                        }
                         if response.clicked() {
                             self.kanban.open = false;
                             self.factory.open = false;
@@ -92,15 +94,16 @@ impl Pui {
                             self.terminals.toggle(ctx, &self.prefs.cwd, self.demo);
                             self.focus_composer = !self.terminals.is_open();
                         }
-                        let response = icons::button(ui, Icon::Globe, "Browser · Chromium");
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Globe,
+                            "Browser",
+                            self.files.browser_open(),
+                        );
                         #[cfg(test)]
                         ctx.data_mut(|data| {
                             data.insert_temp(egui::Id::new("browser-toolbar-button"), response.rect)
                         });
-                        if self.files.browser_open() {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::Globe, colors.text);
-                        }
                         if response.clicked() {
                             self.kanban.open = false;
                             self.factory.open = false;
@@ -111,15 +114,16 @@ impl Pui {
                             self.background_tasks.open = false;
                             self.pr_pane.close();
                         }
-                        let response = icons::button(ui, Icon::Folder, "Browse workspace files");
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Folder,
+                            "Browse workspace files",
+                            self.files.files_open(),
+                        );
                         #[cfg(test)]
                         ctx.data_mut(|data| {
                             data.insert_temp(egui::Id::new("files-toolbar-button"), response.rect)
                         });
-                        if self.files.files_open() {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::Folder, colors.text);
-                        }
                         if response.clicked() {
                             self.kanban.open = false;
                             self.factory.open = false;
@@ -130,15 +134,12 @@ impl Pui {
                             self.background_tasks.open = false;
                             self.pr_pane.close();
                         }
-                        let response = icons::button(
+                        let response = icons::toggle_button(
                             ui,
                             Icon::File,
                             "Changes · current Git and recorded edits",
+                            self.inspector_panel,
                         );
-                        if self.inspector_panel {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::File, colors.text);
-                        }
                         if response.clicked() {
                             self.kanban.open = false;
                             self.factory.open = false;
@@ -153,96 +154,7 @@ impl Pui {
                                 self.refresh_workspace();
                             }
                         }
-                        let active_pr = self.active_bound_pr().map(|b| (b.number, b.auto_fix));
-                        let pr_tip = match active_pr {
-                            Some((num, true)) => format!("Pull request · #{num} · Auto-fix ON"),
-                            Some((num, false)) => format!("Pull request · #{num}"),
-                            None => "Pull request".into(),
-                        };
-                        let response = icons::button(ui, Icon::Branch, &pr_tip);
-                        if self.pr_pane.open {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::Branch, colors.text);
-                        } else if active_pr.is_some_and(|(_, auto)| auto) {
-                            ui.painter().circle_filled(
-                                response.rect.right_top() + egui::vec2(-5.0, 5.0),
-                                3.0,
-                                colors.accent,
-                            );
-                        }
-                        if response.clicked() {
-                            self.kanban.open = false;
-                            self.automation.open = false;
-                            self.files.close();
-                            self.inspector_panel = false;
-                            self.background_tasks.open = false;
-                            self.background_tasks.expanded = false;
-                            self.pr_pane.open = !self.pr_pane.open;
-                            if !self.pr_pane.open {
-                                self.pr_pane.expanded = false;
-                            }
-                        }
-                        let (bg_running, bg_finished) = self.active_background_counts();
-                        let bg_tip = if bg_running > 0 {
-                            format!("Background tasks · {bg_running} running")
-                        } else if bg_finished > 0 {
-                            format!("Background tasks · {bg_finished} finished")
-                        } else {
-                            "Background tasks".into()
-                        };
-                        let response = icons::button(ui, Icon::Agents, &bg_tip);
-                        if self.background_tasks.open {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::Agents, colors.text);
-                        } else if bg_running > 0 {
-                            ui.painter().circle_filled(
-                                response.rect.right_top() + egui::vec2(-5.0, 5.0),
-                                3.0,
-                                colors.accent,
-                            );
-                        }
-                        if response.clicked() {
-                            self.kanban.open = false;
-                            self.automation.open = false;
-                            self.files.close();
-                            self.inspector_panel = false;
-                            self.pr_pane.close();
-                            self.background_tasks.open = !self.background_tasks.open;
-                            if !self.background_tasks.open {
-                                self.background_tasks.expanded = false;
-                            }
-                        }
-                        let active = !self.prefs.hide_inspector
-                            && !self.inspector_panel
-                            && !self.background_tasks.open
-                            && !self.pr_pane.open
-                            && !self.files.is_open();
-                        let response = icons::button(ui, Icon::Details, "Session details · ⌘I");
-                        if active {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::Details, colors.text);
-                        }
-                        if response.clicked() {
-                            self.kanban.open = false;
-                            self.automation.open = false;
-                            if self.files.is_open() {
-                                self.files.close();
-                                self.prefs.hide_inspector = false;
-                            } else if self.inspector_panel {
-                                self.inspector_panel = false;
-                                self.prefs.hide_inspector = false;
-                            } else if self.background_tasks.open {
-                                self.background_tasks.open = false;
-                                self.background_tasks.expanded = false;
-                                self.prefs.hide_inspector = false;
-                            } else if self.pr_pane.open {
-                                self.pr_pane.close();
-                                self.prefs.hide_inspector = false;
-                            } else {
-                                self.prefs.hide_inspector = !self.prefs.hide_inspector;
-                            }
-                        }
-                        response.context_menu(|ui| self.prefs.cards.menu(ui));
+                        self.chat_panels_menu(ui);
                     });
                 });
             });

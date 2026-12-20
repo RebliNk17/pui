@@ -867,14 +867,14 @@ impl Pui {
                                 icons::inline(ui, Icon::Agents, colors.dim);
                                 ui.add_space(6.0);
                                 ui.label(
-                                    RichText::new("Background tasks appear here")
-                                        .size(12.5)
-                                        .color(colors.muted),
+                                    RichText::new("No background tasks yet")
+                                        .size(13.0)
+                                        .color(colors.text),
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(
-                                        "Background subagents, long-running shell commands, and monitors started by this chat show up here.",
+                                        "Workers, commands, and monitors started by this chat appear here.",
                                     )
                                     .size(11.0)
                                     .color(colors.dim),

@@ -1355,12 +1355,7 @@ impl Browser {
                     ui.add_space(6.0);
                     ui.label(theme::small(
                         ui,
-                        "Enter a URL above, including localhost development servers.",
-                    ));
-                    ui.add_space(12.0);
-                    ui.label(theme::small(
-                        ui,
-                        "Chromium · Console & DevTools · Desktop & mobile previews",
+                        "Enter a web address or localhost URL above.",
                     ));
                 });
                 return;
@@ -1378,21 +1373,18 @@ impl Browser {
         else {
             ui.vertical_centered(|ui| {
                 ui.add_space(((ui.available_height() - 180.0) / 2.0).max(20.0));
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
-                let c = rect.center();
-                ui.painter().add(egui::Shape::closed_line(vec![
-                    c + egui::vec2(-17.0, -12.0), c + egui::vec2(-5.0, -12.0),
-                    c + egui::vec2(0.0, -7.0), c + egui::vec2(17.0, -7.0),
-                    c + egui::vec2(17.0, 13.0), c + egui::vec2(-17.0, 13.0),
-                ], Stroke::new(2.0, colors.muted)));
-                ui.add_space(12.0);
-                ui.label(RichText::new("Open files appear here").size(15.0).color(colors.muted));
-                ui.add_space(6.0);
-                ui.label(RichText::new("Pick a file in the tree to read it.").size(12.0).color(colors.muted));
+                icons::inline(ui, Icon::Folder, colors.muted);
                 ui.add_space(8.0);
-                ui.add(egui::Label::new(theme::small(ui,
-                    "Open a file or HTTP/HTTPS page above, or select a workspace file. Sensitive and oversized files are blocked."))
-                    .wrap().halign(Align::Center));
+                ui.label(
+                    RichText::new("Open files appear here")
+                        .size(15.0)
+                        .color(colors.text),
+                );
+                ui.add(
+                    egui::Label::new(theme::small(ui, "Choose a workspace file to preview it."))
+                        .wrap()
+                        .halign(Align::Center),
+                );
             });
             return;
         };

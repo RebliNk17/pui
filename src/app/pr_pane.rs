@@ -3004,7 +3004,7 @@ impl Pui {
                 ui.horizontal(|ui| {
                     icons::inline(ui, Icon::Branch, colors.accent);
                     ui.label(
-                        RichText::new("No pull request bound")
+                        RichText::new("Link a pull request")
                             .size(13.0)
                             .strong()
                             .color(colors.text),
@@ -3014,15 +3014,15 @@ impl Pui {
                 ui.add(
                     egui::Label::new(theme::small(
                         ui,
-                        "Detect the PR for this branch or bind a GitHub PR URL to inspect CI checks, merge conflicts, reviews, and enable Auto-fix.",
+                        "Find this branch’s pull request, or paste its GitHub link below.",
                     ))
                     .wrap(),
                 );
                 ui.add_space(10.0);
                 let detect_label = if detecting {
-                    "Detecting branch PR…"
+                    "Finding pull request…"
                 } else {
-                    "Detect branch PR"
+                    "Find branch pull request"
                 };
                 if prompt_ui::button(ui, detect_label, prompt_ui::Button::Primary, !detecting)
                     .clicked()
@@ -3033,7 +3033,7 @@ impl Pui {
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(8.0);
-                ui.label(theme::small(ui, "Or paste a GitHub pull request URL"));
+                ui.label(theme::small(ui, "GitHub link"));
                 ui.add_space(4.0);
                 let submit_url = ui
                     .horizontal(|ui| {
@@ -3046,16 +3046,12 @@ impl Pui {
                                 "https://github.com/owner/repo/pull/123",
                             ),
                         );
-                        let enter = resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let can_bind = !self.pr_pane.url_input.trim().is_empty();
-                        let clicked = prompt_ui::button(
-                            ui,
-                            "Bind",
-                            prompt_ui::Button::Secondary,
-                            can_bind,
-                        )
-                        .clicked();
+                        let clicked =
+                            prompt_ui::button(ui, "Link", prompt_ui::Button::Secondary, can_bind)
+                                .clicked();
                         (enter || clicked) && can_bind
                     })
                     .inner;
@@ -3097,7 +3093,7 @@ impl Pui {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Bind").size(11.0).color(colors.accent),
+                                            RichText::new("Link").size(11.0).color(colors.accent),
                                         )
                                         .frame(false),
                                     )

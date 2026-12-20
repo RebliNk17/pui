@@ -108,7 +108,9 @@ fn docked_tree_is_right_of_preview_and_reads_only_clicked_files_while_busy() {
         settle(&mut app.files);
         frame(&ctx, &mut app, vec![]);
         let output = frame(&ctx, &mut app, vec![]);
-        assert!(text(&output, "Open files appear here").x < text(&output, "README.md").x);
+        let file_entry = text(&output, "README.md");
+        assert!(text(&output, "Open files appear here").x < file_entry.x);
+        assert!(text(&output, "Choose a workspace file to preview it.").x < file_entry.x);
         assert!(app.files.tabs.is_empty());
         assert_eq!(
             app.files.directories.len(),

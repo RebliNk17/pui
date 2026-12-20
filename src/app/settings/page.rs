@@ -24,22 +24,42 @@ enum Page {
     Remote,
 }
 impl Page {
-    const ALL: [Self; 14] = [
-        Self::General,
-        Self::Appearance,
-        Self::Notifications,
-        Self::Shortcuts,
-        Self::Remote,
-        Self::Permissions,
-        Self::Hooks,
-        Self::Memory,
-        Self::Personas,
-        Self::Insights,
-        Self::Providers,
-        Self::Models,
-        Self::Resources,
-        Self::Marketplace,
+    const GROUPS: [(&'static str, &'static [Self]); 3] = [
+        (
+            "Workspace",
+            &[
+                Self::General,
+                Self::Appearance,
+                Self::Notifications,
+                Self::Shortcuts,
+            ],
+        ),
+        (
+            "Agent behavior",
+            &[
+                Self::Permissions,
+                Self::Hooks,
+                Self::Memory,
+                Self::Personas,
+                Self::Insights,
+            ],
+        ),
+        (
+            "Connections & tools",
+            &[
+                Self::Providers,
+                Self::Models,
+                Self::Resources,
+                Self::Marketplace,
+                Self::Remote,
+            ],
+        ),
     ];
+    fn all() -> impl Iterator<Item = Self> {
+        Self::GROUPS
+            .into_iter()
+            .flat_map(|(_, pages)| pages.iter().copied())
+    }
     fn title(self) -> &'static str {
         match self {
             Self::General => "General",
@@ -60,30 +80,20 @@ impl Page {
     }
     fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "Messages, context and agent runtime defaults.",
-            Self::Appearance => "Choose a theme, workspace layout and interface scale.",
-            Self::Notifications => "Choose how agents let you know their work is finished.",
-            Self::Shortcuts => "Shortcuts available across Pui.",
+            Self::General => "Manage messages, context, agent defaults and updates.",
+            Self::Appearance => "Choose your theme, layout and interface scale.",
+            Self::Notifications => "Choose how Pui notifies you when work is complete.",
+            Self::Shortcuts => "Keyboard commands across Pui.",
             Self::Permissions => "Choose what your agent can do without asking.",
-            Self::Hooks => {
-                "Deterministic shell hooks triggered on PreToolUse, PostToolUse, Stop, and prompt lifecycle events."
-            }
-            Self::Memory => {
-                "Learned preferences, repo gotchas, and build/test conventions persisted across sessions."
-            }
-            Self::Personas => {
-                "Reusable subagent personas loaded from .claude/agents/*.md and .pi/agents/*.md."
-            }
-            Self::Insights => {
-                "Spend, prompt cache efficiency, tool failure hotspots, and 1-click friction fixes."
-            }
-            Self::Models => "Defaults for new chats and the models Pi provides.",
-            Self::Providers => "Connected model providers, managed by Pi.",
+            Self::Hooks => "Run shell commands when agent events occur.",
+            Self::Memory => "Keep preferences and project conventions across chats.",
+            Self::Personas => "Manage reusable profiles for subagents.",
+            Self::Insights => "Review spending, cache usage and tool failures.",
+            Self::Models => "Manage available models and defaults for new chats.",
+            Self::Providers => "Connect and manage model providers.",
             Self::Resources => "Manage skills, MCP servers, extensions and Pi packages.",
-            Self::Marketplace => {
-                "Discover and 1-click install curated MCP servers, skills, hook packs, and agent personas."
-            }
-            Self::Remote => "Connect Pui Mobile on Android (and iOS) to this host over Tailscale.",
+            Self::Marketplace => "Browse MCP servers, skills, hook packs and personas.",
+            Self::Remote => "Connect Pui Mobile to this computer over Tailscale.",
         }
     }
     fn keywords(self) -> &'static str {
@@ -145,9 +155,10 @@ impl Page {
         }
     }
     fn matches(self, query: &str) -> bool {
-        format!("{} {}", self.title(), self.keywords())
-            .to_lowercase()
-            .contains(query)
+        query.is_empty()
+            || format!("{} {}", self.title(), self.keywords())
+                .to_lowercase()
+                .contains(query)
     }
 }
 pub(in crate::app) struct SearchEntry {
@@ -158,8 +169,7 @@ pub(in crate::app) struct SearchEntry {
 
 /// Curated setting labels and aliases only; never search credentials/config values.
 pub(in crate::app) fn search_entries() -> Vec<SearchEntry> {
-    let mut entries: Vec<_> = Page::ALL
-        .into_iter()
+    let mut entries: Vec<_> = Page::all()
         .map(|page| SearchEntry {
             title: page.title(),
             page: page.title(),
@@ -361,13 +371,72 @@ impl View {
             self.search.clear();
             return;
         }
-        if let Some(page) = Page::ALL
-            .into_iter()
-            .find(|p| p.title().eq_ignore_ascii_case(name))
-        {
+        if let Some(page) = Page::all().find(|p| p.title().eq_ignore_ascii_case(name)) {
             self.page = page;
             self.search.clear();
         }
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::palette(ui.ctx());
+        let search = ui.add(
+            theme::text_field(&mut self.search, "Search settings")
+                .id_salt("settings-search")
+                .desired_width(ui.available_width()),
+        );
+        let query = self.search.trim().to_lowercase();
+        if !self.page.matches(&query)
+            && let Some(page) = Page::all().find(|p| p.matches(&query))
+        {
+            self.page = page;
+        }
+
+        ui.add_space(6.0);
+        let mut list = egui::ScrollArea::vertical()
+            .id_salt("settings-pages")
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false]);
+        if search.changed() {
+            list = list.vertical_scroll_offset(0.0);
+        }
+        list.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let mut any = false;
+            for (group, pages) in Page::GROUPS {
+                let mut matches = pages
+                    .iter()
+                    .copied()
+                    .filter(|p| p.matches(&query))
+                    .peekable();
+                if matches.peek().is_none() {
+                    continue;
+                }
+                if any {
+                    ui.add_space(12.0);
+                }
+                any = true;
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(7, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(group).size(11.0).strong().color(colors.muted));
+                    });
+                for page in matches {
+                    if navigation(ui, page, self.page == page).clicked() {
+                        self.page = page;
+                    }
+                }
+            }
+            if !any {
+                ui.label(theme::small(ui, "No matching settings"));
+                ui.add_space(4.0);
+                if prompt_ui::button(ui, "Clear search", prompt_ui::Button::Secondary, true)
+                    .clicked()
+                {
+                    self.search.clear();
+                    search.request_focus();
+                }
+            }
+        });
     }
 }
 
@@ -587,10 +656,15 @@ fn keycaps(ui: &mut egui::Ui, keys: &[&str]) {
 }
 fn navigation(ui: &mut egui::Ui, page: Page, selected: bool) -> egui::Response {
     let colors = crate::theme::palette(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), theme::CONTROL_HEIGHT),
+    let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), theme::CONTROL_HEIGHT));
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("settings-page", page)),
         Sense::click(),
     );
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     if selected || response.hovered() {
         ui.painter().rect_filled(
             rect,
@@ -600,6 +674,14 @@ fn navigation(ui: &mut egui::Ui, page: Page, selected: bool) -> egui::Response {
             } else {
                 colors.surface
             },
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            8,
+            Stroke::new(1.0, colors.accent),
+            egui::StrokeKind::Inside,
         );
     }
     icons::draw(
@@ -824,12 +906,6 @@ impl Pui {
             self.settings_open = false;
             self.focus_composer = true;
         }
-        let query = self.settings_view.search.trim().to_lowercase();
-        if !query.is_empty() && !self.settings_view.page.matches(&query) {
-            if let Some(page) = Page::ALL.into_iter().find(|p| p.matches(&query)) {
-                self.settings_view.page = page;
-            }
-        }
         self.settings_navigation_header(ctx);
         egui::SidePanel::left("settings-navigation")
             .exact_width(244.0)
@@ -840,43 +916,19 @@ impl Pui {
                     .fill(colors.settings_nav)
                     .inner_margin(12),
             )
-            .show(ctx, |ui| {
-                ui.add_space(8.0);
-                ui.add(
-                    theme::text_field(&mut self.settings_view.search, "Search settings")
-                        .id_salt("settings-search")
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(13.0);
-                for (group, pages) in [("App", &Page::ALL[..5]), ("Agent", &Page::ALL[5..])] {
-                    let visible: Vec<_> = pages
-                        .iter()
-                        .copied()
-                        .filter(|p| p.matches(&query))
-                        .collect();
-                    if visible.is_empty() {
-                        continue;
-                    }
-                    ui.label(RichText::new(group).size(11.0).color(colors.dim));
-                    ui.add_space(3.0);
-                    for page in visible {
-                        if navigation(ui, page, self.settings_view.page == page).clicked() {
-                            self.settings_view.page = page;
-                        }
-                    }
-                    ui.add_space(18.0);
-                }
-                if !query.is_empty() && !Page::ALL.iter().any(|p| p.matches(&query)) {
-                    ui.label(theme::small(ui, "No matching settings"));
-                }
-            });
+            .show(ctx, |ui| self.settings_view.sidebar(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(colors.settings_bg))
             .show(ctx, |ui| {
-                // Keep native titlebar dragging available in the blank top margin.
+                // Keep native titlebar dragging within the page's blank top margin.
+                let top_margin = if self.settings_view.page == Page::Resources {
+                    42.0
+                } else {
+                    20.0
+                };
                 let drag = egui::Rect::from_min_size(
                     ui.max_rect().min,
-                    Vec2::new(ui.available_width(), 42.0),
+                    Vec2::new(ui.available_width(), top_margin),
                 );
                 if ui
                     .interact(drag, ui.id().with("settings-titlebar"), Sense::drag())
@@ -904,24 +956,20 @@ impl Pui {
                             ui.add_space(padding);
                             ui.vertical(|ui| {
                                 ui.set_width(width);
-                                ui.add_space(72.0);
+                                ui.add_space(top_margin);
                                 let page = self.settings_view.page;
-                                ui.label(
-                                    RichText::new(page.title())
-                                        .size(26.0)
-                                        .strong()
-                                        .color(colors.text),
-                                );
-                                ui.add_space(1.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(page.subtitle())
-                                            .size(12.5)
-                                            .color(colors.muted),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    theme::workspace_heading(ui, page.icon(), page.title());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(page.subtitle())
+                                                .size(12.5)
+                                                .color(colors.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                                 match page {
                                     Page::General => self.settings_general(ui),
                                     Page::Appearance => self.settings_appearance(ui),

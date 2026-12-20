@@ -123,7 +123,7 @@ impl Pui {
                 && !self.inspector_panel
                 && !self.background_tasks.open
                 && !self.pr_pane.open,
-            inspector_available: ctx.screen_rect().width() > 1110.0,
+            inspector_available: ctx.screen_rect().width() > views::DETAILS_MIN_WIDTH,
             files: self.files.files_open(),
             browser: self.files.browser_open(),
             changes: self.inspector_panel,
