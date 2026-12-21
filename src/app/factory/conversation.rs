@@ -13,7 +13,7 @@ pub(super) struct ConversationUi {
     pub(super) workspace: bool,
     focus: bool,
     opener: Option<egui::Id>,
-    drafts: HashMap<Option<Address>, (String, bool)>,
+    draft: String,
     pending: HashMap<String, Pending>,
     revisions: HashMap<Address, (u64, usize, String)>,
     last_capture: Option<Instant>,
@@ -491,7 +491,7 @@ impl Pui {
             } // The primary Inspect worker button already opens the current root.
             let label = if self.owns_address(&key) {
                 format!(
-                    "Chat with {}",
+                    "View output · {}",
                     public_text(&self.agents.nodes[key.target()].name, 60)
                 )
             } else {

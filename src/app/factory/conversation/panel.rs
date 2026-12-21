@@ -32,7 +32,7 @@ fn factory_message_box(
     let pane_width = ui.available_width();
     let frame = egui::Frame::NONE
         .fill(c.bg)
-        .corner_radius(11)
+        .corner_radius(8)
         .stroke(egui::Stroke::new(
             1.,
             if focused { c.selection_bg } else { c.border },
@@ -41,7 +41,7 @@ fn factory_message_box(
     let response = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 2.;
-        let edit_height = 38.;
+        let edit_height = if draft.is_empty() { 24. } else { 38. };
         let width = ui.available_width();
         ui.allocate_ui_with_layout(
             egui::vec2(width, edit_height),
@@ -61,7 +61,7 @@ fn factory_message_box(
                                 .frame(false)
                                 .margin(egui::Margin::symmetric(3, 2))
                                 .hint_text(egui::RichText::new(copy.hint).color(c.muted))
-                                .desired_rows(2)
+                                .desired_rows(1)
                                 .char_limit(2000)
                                 .desired_width(f32::INFINITY),
                         );
@@ -284,11 +284,15 @@ impl Pui {
             ui.horizontal(|ui| {
                 if workspace {
                     ui.label(theme::caption(ui, "WORKSPACE CONVERSATION"));
-                } else if ui.button("Factory chat").clicked() {
+                } else if ui.link("Open orchestrator").clicked() {
                     self.open_factory_chat();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let close = ui.button("Close chat");
+                    let close = ui.link(if workspace {
+                        "Close chat"
+                    } else {
+                        "Close output"
+                    });
                     if focus && !workspace {
                         close.request_focus();
                     }
@@ -302,7 +306,7 @@ impl Pui {
                 egui::RichText::new(if workspace {
                     "Factory orchestrator"
                 } else {
-                    "Worker conversation"
+                    "Worker output"
                 })
                 .size(23.)
                 .strong(),
@@ -325,20 +329,21 @@ impl Pui {
             !i.saved_only && i.address.as_ref().is_some_and(|k| !self.owns_address(k))
         });
         ui.separator();
-        let focus_message = egui::Id::new(("factory-conversation-compose", &key));
-        if !refiner && !unavailable {
-            let compose_height = (if workspace { 110. } else { 146. })
-                + if self.factory.error.is_some() {
-                    26.
-                } else {
-                    0.
-                };
+        let focus_message = egui::Id::new("factory-orchestrator-compose");
+        if workspace {
+            let compose_height = (if self.factory.conversation.draft.is_empty() {
+                84.
+            } else {
+                98.
+            }) + if self.factory.error.is_some() {
+                26.
+            } else {
+                0.
+            };
             egui::TopBottomPanel::bottom("factory-conversation-compose-panel")
                 .exact_height(compose_height)
-                .frame(egui::Frame::NONE.inner_margin(16))
-                .show_inside(ui, |ui| {
-                    self.conversation_compose(ui, workspace, key.clone(), focus, focus_message)
-                });
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 8)))
+                .show_inside(ui, |ui| self.conversation_compose(ui, focus, focus_message));
         }
         egui::ScrollArea::vertical()
             .id_salt(("factory-conversation-scroll", workspace, &key))
@@ -372,7 +377,7 @@ impl Pui {
             });
     }
     fn prepare_factory_prompt(&mut self, ctx: &egui::Context, id: egui::Id, prompt: &str) {
-        let draft = &mut self.factory.conversation.drafts.entry(None).or_default().0;
+        let draft = &mut self.factory.conversation.draft;
         if draft.is_empty() {
             draft.push_str(prompt);
             let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -385,19 +390,12 @@ impl Pui {
         }
         ctx.memory_mut(|m| m.request_focus(id));
     }
-    fn conversation_compose(
-        &mut self,
-        ui: &mut egui::Ui,
-        workspace: bool,
-        key: Option<Address>,
-        focus: bool,
-        focus_message: egui::Id,
-    ) {
+    fn conversation_compose(&mut self, ui: &mut egui::Ui, focus: bool, focus_message: egui::Id) {
         let c = theme::palette(ui.ctx());
         let rect = ui.available_rect_before_wrap();
         ui.painter().hline(
             rect.expand2(egui::vec2(16., 0.)).x_range(),
-            rect.top() - 16.,
+            rect.top() - 8.,
             egui::Stroke::new(1., c.border),
         );
         if let Some(err) = self.factory.error.as_deref() {
@@ -411,76 +409,14 @@ impl Pui {
             )
             .on_hover_text(err);
         }
-        let model = key
-            .as_ref()
-            .filter(|k| {
-                self.agents
-                    .factory_runs
-                    .get(&k.run)
-                    .is_some_and(|c| c.source == self.agents.active)
-            })
-            .and_then(|k| self.eligible_question_model(k).ok());
-        let draft = self
-            .factory
-            .conversation
-            .drafts
-            .entry(key.clone())
-            .or_default();
-        if !workspace {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut draft.1, false, "Ask a question");
-                ui.selectable_value(&mut draft.1, true, "Request a change");
-            });
-        }
-        let (label, description) = if workspace {
-            ("Worker questions use credits", "Status and proposals use local records. Explicit worker questions may incur provider usage.".into())
-        } else if draft.1 {
-            (
-                "Draft only",
-                "Propose a follow-up for review without changing approved work.".into(),
-            )
-        } else if let Some(model) = model {
-            (
-                "Live Q&A uses credits",
-                format!(
-                    "Ask {model} a question. Provider usage applies; a reply is not a verdict."
-                ),
-            )
-        } else {
-            (
-                "Saved record only",
-                "No worker restart or provider call.".into(),
-            )
-        };
-        let hint = if workspace {
-            "Message Factory…"
-        } else if draft.1 {
-            "Propose a change…"
-        } else {
-            "Ask the worker…"
-        };
-        if factory_message_box(
-            ui,
-            &mut draft.0,
-            focus_message,
-            ComposerCopy {
-                hint,
-                label,
-                disclosure: description,
-            },
-            focus && workspace,
-        ) {
-            let question = std::mem::take(&mut draft.0);
-            let change = draft.1;
-            if workspace {
-                self.factory_query(&question)
-            } else if let Some(k) = key {
-                if change {
-                    self.propose_worker_change(k, &question);
-                } else {
-                    self.ask_address(k, &question, false);
-                }
-            }
+        let draft = &mut self.factory.conversation.draft;
+        if factory_message_box(ui, draft, focus_message, ComposerCopy {
+            hint: "Message Factory…",
+            label: "Worker questions use credits",
+            disclosure: "Status and proposals use local records. Explicit worker questions may incur provider usage.".into(),
+        }, focus) {
+            let question = std::mem::take(draft);
+            self.factory_query(&question);
         }
     }
     fn render_chat_turn(&mut self, ui: &mut egui::Ui, turn: &Turn, workspace: bool) {
@@ -526,20 +462,6 @@ impl Pui {
                 self.factory.error = Some(err);
             }
         });
-    }
-    pub(super) fn propose_worker_change(&mut self, key: Address, change: &str) {
-        let Some(run) = self.address_run(&key) else {
-            self.factory.error = Some("Source run is unavailable.".into());
-            return;
-        };
-        let repo = std::fs::canonicalize(&run.repo).ok();
-        let change = public_text(change, 2000);
-        let mut t = Turn::new(&change, false, Some(key.clone()));
-        t.tasks.push(key.task);
-        t.repo = repo;
-        t.proposal = Some(change);
-        t.answer="Proposed change only. Review a new task before queuing it; the original brief is unchanged.".into();
-        self.store_turn(t);
     }
     pub(super) fn review_chat_proposal(&mut self, id: &str) -> Result<(), String> {
         if let Some(e) = self.factory.storage_blocked() {

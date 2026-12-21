@@ -145,6 +145,12 @@ fn stage_inspect_stays_in_factory_and_renders_styled_task_and_output() {
             .push(protocol::Message {
                 role: "assistant".into(),
                 text: "### Findings\n\n- **Retry** budget is unbounded.".into(),
+                tools: vec![protocol::Tool {
+                    name: "read".into(),
+                    finished: true,
+                    output: "PRIVATE_TOOL_OUTPUT_DO_NOT_DISPLAY".into(),
+                    ..Default::default()
+                }],
                 ..Default::default()
             });
         app.factory.floor_kanban = false;
@@ -187,6 +193,20 @@ fn stage_inspect_stays_in_factory_and_renders_styled_task_and_output() {
             "no raw Markdown"
         );
         assert!(has(&shown, "Cancel run…"));
+        assert!(has(&shown, "read 1 file"));
+        for forbidden in [
+            "Tool call",
+            "Tool result",
+            "PRIVATE_TOOL_OUTPUT_DO_NOT_DISPLAY",
+            "Ask a question",
+            "Request a change",
+            "Message Factory…",
+        ] {
+            assert!(
+                !has(&shown, forbidden),
+                "unexpected worker-view content: {forbidden}"
+            );
+        }
 
         click(&ctx, &mut app, "‹ Back to Factory");
         assert!(app.factory.inspector.is_none());
@@ -345,7 +365,7 @@ fn chat_header_and_narrow_keyboard_back_preserve_the_task_and_factories_draft() 
     theme::install(&ctx);
     let (_, aid) = stage_run(&mut app);
     let root = app.agents.active.clone();
-    let shown = click(&ctx, &mut app, "Chat with Factory");
+    let shown = click(&ctx, &mut app, "Orchestrator");
     assert!(has(&shown, "Factory orchestrator") && has(&shown, "Inspect worker"));
     let task = app.factory.desk.selected.clone();
     app.factory.draft.title = "untouched".into();
@@ -370,7 +390,8 @@ fn chat_header_and_narrow_keyboard_back_preserve_the_task_and_factories_draft() 
         out
     };
     let shown = narrow(&mut app, vec![]);
-    assert!(has(&shown, "Worker conversation"));
+    assert!(has(&shown, "Worker output"));
+    assert!(!has(&shown, "Message Factory…"));
     assert!(
         !has(&shown, "Connect tasks…") && !shown.iter().any(|(t, _)| t == "Software Factory"),
         "narrow view does not leave underlying task actions active"

@@ -38,15 +38,60 @@ enum WorkerSnapshot {
     },
 }
 
-fn explicit_pass(artifact: &str, key: &str) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Verdict {
+    Pass,
+    Fail,
+    Missing,
+    Multiple,
+    Invalid,
+}
+
+fn read_verdict(artifact: &str, key: &str) -> Verdict {
     let mut verdicts = artifact.lines().filter_map(|line| {
         let (label, value) = line.trim().split_once(':')?;
         label.eq_ignore_ascii_case(key).then_some(value.trim())
     });
-    verdicts
-        .next()
-        .is_some_and(|v| v.eq_ignore_ascii_case("PASS"))
-        && verdicts.next().is_none()
+    let Some(first) = verdicts.next() else {
+        return Verdict::Missing;
+    };
+    if verdicts.next().is_some() {
+        return Verdict::Multiple;
+    }
+    if first.eq_ignore_ascii_case("PASS") {
+        Verdict::Pass
+    } else if first.eq_ignore_ascii_case("FAIL") {
+        Verdict::Fail
+    } else {
+        Verdict::Invalid
+    }
+}
+
+fn explicit_pass(artifact: &str, key: &str) -> bool {
+    read_verdict(artifact, key) == Verdict::Pass
+}
+
+pub(super) fn verdict_review_reason(cap: Capability, artifact: &str) -> Option<&'static str> {
+    let key = match cap {
+        Capability::Evaluate => "VERDICT",
+        Capability::Secure => "SECURITY_VERDICT",
+        _ => return None,
+    };
+    match read_verdict(artifact, key) {
+        Verdict::Pass => None,
+        Verdict::Fail => Some(
+            "The worker reported a failing verdict. Review its findings before choosing what to change.",
+        ),
+        Verdict::Missing => Some(
+            "The worker did not report a verdict. Review its saved output for missing inputs or access before trying again.",
+        ),
+        Verdict::Multiple => Some(
+            "The worker reported more than one verdict. The Factory cannot accept an ambiguous result.",
+        ),
+        Verdict::Invalid => Some(
+            "The worker reported a verdict in an unrecognized format. The saved result needs review.",
+        ),
+    }
 }
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -1175,21 +1220,11 @@ impl Pui {
 
         // Parse explicit verdicts for Evaluate and Secure capabilities.
         let mut stage_failed = failure;
-        let verdict_key = match cap {
-            Capability::Evaluate => Some("VERDICT"),
-            Capability::Secure => Some("SECURITY_VERDICT"),
-            _ => None,
-        };
         if stage_failed.is_none() && artifact.trim().is_empty() {
-            stage_failed = Some("Worker settled without a final artifact.".into());
+            stage_failed = Some("The worker ended without saving a final response. Review the worker activity before trying again.".into());
         }
-        if stage_failed.is_none()
-            && let Some(key) = verdict_key
-            && !explicit_pass(&artifact, key)
-        {
-            stage_failed = Some(format!(
-                "Expected one explicit {key}: PASS line; verdict was missing, ambiguous, or failed."
-            ));
+        if stage_failed.is_none() {
+            stage_failed = verdict_review_reason(cap, &artifact).map(str::to_owned);
         }
         // Preserve a previous gate's verdict when the next independent gate settles.
         let passed = |other| {

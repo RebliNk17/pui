@@ -196,7 +196,7 @@ impl Pui {
                         self.factory.tab = FactoryTab::Context;
                     }
                     let chat = ui.add(
-                        egui::Button::new(RichText::new("Chat with Factory").size(11.5).strong())
+                        egui::Button::new(RichText::new("Orchestrator").size(11.5).strong())
                             .fill(colors.accent_bg)
                             .stroke(Stroke::new(1., colors.selection_bg))
                             .corner_radius(7)

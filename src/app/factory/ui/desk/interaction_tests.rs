@@ -258,7 +258,7 @@ fn approved_desk_keeps_long_request_behind_a_disclosure_and_preserves_geometry_i
     );
     assert!(pos(&before, "Run steps").unwrap().y < 400.);
     assert!(pos(&before, &objective).is_none());
-    click(&ctx, &mut app, w, "Chat with Factory");
+    click(&ctx, &mut app, w, "Orchestrator");
     assert!(app.factory.conversation.workspace);
     frame(&ctx, &mut app, w, vec![]);
     let chat = frame(&ctx, &mut app, w, vec![]);
@@ -302,7 +302,7 @@ fn approved_desk_keeps_long_request_behind_a_disclosure_and_preserves_geometry_i
     frame(&ctx, &mut app, w, vec![ui_key(egui::Key::Escape)]);
     assert!(!app.factory.conversation.workspace);
     assert_eq!(app.factory.desk.selected, selected);
-    click(&ctx, &mut app, w, "Original request");
+    click(&ctx, &mut app, w, "Read full request");
     let expanded = frame(&ctx, &mut app, w, vec![]);
     assert!(
         pos(&expanded, &objective).is_some(),

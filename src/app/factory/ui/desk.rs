@@ -150,12 +150,21 @@ fn rows(factory: &Factory) -> Vec<Row> {
 // The masthead is only a preview; the exact original remains in its disclosure.
 fn objective_preview(objective: &str) -> String {
     let mut text = String::new();
-    for word in objective
+    let meaningful = objective
         .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or_default()
-        .split_whitespace()
-    {
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let line = meaningful
+        .clone()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            !line.contains("://")
+                && !lower.starts_with("use browser mcp")
+                && !lower.starts_with("see link")
+        })
+        .or_else(|| meaningful.into_iter().find(|line| !line.contains("://")))
+        .unwrap_or_default();
+    for word in line.split_whitespace() {
         if word.contains("https://") || word.contains("http://") {
             continue;
         }
@@ -271,7 +280,11 @@ impl Pui {
                 let preview = objective_preview(&intent.objective);
                 let mut text = egui::text::LayoutJob::simple(preview, FontId::proportional(14.), c.muted, ui.available_width().min(610.));
                 text.wrap.max_rows = 2;
+                let truncated = intent.objective.trim() != text.text;
                 ui.label(ui.fonts(|fonts| fonts.layout_job(text)));
+                if truncated && ui.link("Read full request").clicked() {
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new(("desk-reveal-brief", &intent.id)), true));
+                }
                 ui.add_space(8.);
                 ui.horizontal_wrapped(|ui| {
                     status_pill(ui, state.label(), rail::tone(state, c));

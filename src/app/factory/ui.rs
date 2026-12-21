@@ -1099,6 +1099,16 @@ impl Pui {
             .as_ref()
             .map(|g| g.reason.as_str())
             .unwrap_or("Awaiting human sign-off");
+        // Older runs stored one catch-all message. Diagnose its retained artifact
+        // for display without changing the gate or re-evaluating permission.
+        let reason = if reason.starts_with("Expected one explicit ") {
+            run.stages
+                .get(run.current_stage_idx)
+                .and_then(|stage| super::runner::verdict_review_reason(gate_cap, &stage.artifact))
+                .unwrap_or(reason)
+        } else {
+            reason
+        };
         let ready = run.evidence.scorecard.release_ready();
         let host_consent = self.factory_host_consent_pending(&run.id);
 
@@ -1106,11 +1116,12 @@ impl Pui {
             .fill(colors.surface)
             .stroke(Stroke::new(1.0_f32, colors.amber.gamma_multiply(0.45)))
             .corner_radius(11)
-            .inner_margin(egui::Margin::symmetric(14, 12))
+            .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.spacing_mut().interact_size.y = 22.;
                 ui.horizontal_wrapped(|ui| {
-                    status_pill(ui, &format!("{} Gate", gate_cap.label()), colors.amber);
+                    ui.label(RichText::new(format!("{} needs review", gate_cap.label())).size(15.).strong());
                     if self.factory.desk.board || self.factory.tab != FactoryTab::Floor {
                         ui.label(RichText::new(&run.intent_title).size(13.).strong().color(colors.text));
                     }
@@ -1158,21 +1169,13 @@ impl Pui {
                     }
                 });
 
-                ui.add_space(8.0);
-                let note = self
-                    .factory
-                    .gate_note_inputs
-                    .entry(run.id.clone())
-                    .or_default();
-                factory_input(
-                    ui,
-                    note,
-                    "Optional approval note, override rationale, or revision feedback…",
-                    false,
-                );
+                ui.add_space(4.0);
+                let note = self.factory.gate_note_inputs.entry(run.id.clone()).or_default();
+                egui::CollapsingHeader::new(if ready || host_consent { "Add a review note" } else { "Write revision feedback or override rationale" })
+                    .id_salt(("factory-gate-note", &run.id))
+                    .show(ui, |ui| factory_input(ui, note, "Review note…", false));
                 let current_note = note.clone();
-
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     if ready || host_consent {

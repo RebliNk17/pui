@@ -24,6 +24,7 @@ pub(super) fn card(ui: &egui::Ui) -> egui::Frame {
 }
 pub(super) fn section(ui: &mut egui::Ui, name: &str, meta: impl Into<String>) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.y = 18.;
         ui.label(RichText::new(name).size(13.).strong());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
@@ -51,9 +52,6 @@ impl Pui {
             && !r.unresolved_worker
         {
             self.render_escalation_card(ui, r);
-            if let Some(err) = &r.error {
-                ui.colored_label(c.red, err);
-            }
             return;
         }
         let cap = run
@@ -387,7 +385,7 @@ impl Pui {
                     ""
                 };
                 let width = ui.available_width();
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 42.), Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 36.), Sense::hover());
                 let response = ui.interact(rect, id.with("toggle"), Sense::click());
                 if response.clicked() {
                     fold.toggle(ui);
@@ -485,10 +483,19 @@ impl Pui {
                             ));
                         }
                         if let Some(error) = &s.error {
-                            ui.colored_label(c.red, error);
+                            let explanation = if error.starts_with("Expected one explicit ") {
+                                crate::app::factory::runner::verdict_review_reason(
+                                    s.capability,
+                                    &s.artifact,
+                                )
+                                .unwrap_or(error)
+                            } else {
+                                error
+                            };
+                            ui.label(RichText::new(explanation).size(12.).color(c.muted));
                         }
                         if !s.summary.trim().is_empty() && s.error.as_ref() != Some(&s.summary) {
-                            ui.label(&s.summary);
+                            crate::app::factory::inspector::contained_markdown(ui, &s.summary);
                         } else if s.status == StageStatus::Pending && s.attempt == 0 {
                             ui.label(theme::small(ui, "Not started. No worker output yet."));
                         }
@@ -498,7 +505,7 @@ impl Pui {
                         };
                         if let Some(aid) = &s.agent_id
                             && self.owns_factory_worker(aid, &owner)
-                            && action_pill(ui, "Inspect worker", c.blue, false, true).clicked()
+                            && ui.link("Inspect worker").clicked()
                         {
                             self.open_factory_inspector(owner, aid.clone());
                         }
@@ -508,7 +515,7 @@ impl Pui {
                         }
                         if !s.artifact.trim().is_empty() {
                             ui.collapsing("Saved stage output", |ui| {
-                                ui.add(egui::Label::new(&s.artifact).wrap().selectable(true));
+                                crate::app::factory::inspector::contained_markdown(ui, &s.artifact);
                             });
                         }
                     });
@@ -521,7 +528,7 @@ impl Pui {
         ui.add_space(5.);
         ui.label(theme::small(
             ui,
-            "Expand a step, then click a worker or subagent to open its conversation.",
+            "Expand a step to see saved output and worker activity.",
         ));
     }
     fn desk_aside(&mut self, ui: &mut egui::Ui, r: &FactoryRun, t: &Intent) {

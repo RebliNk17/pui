@@ -2104,6 +2104,35 @@ fn earlier_actions(ui: &mut egui::Ui, id: egui::Id, count: usize, expanded: &mut
     }
     activate
 }
+/// Reuse the transcript activity disclosure with names and outcomes only.
+/// Never pass original worker Tool objects: they may carry private paths, input,
+/// output, media, and actionable navigation records.
+pub(crate) fn public_activity<'a>(
+    ui: &mut egui::Ui,
+    entries: impl IntoIterator<Item = (&'a str, Option<bool>)>,
+) {
+    let tools: Vec<_> = entries
+        .into_iter()
+        .map(|(name, outcome)| crate::protocol::Tool {
+            name: name.to_owned(),
+            finished: outcome.is_some(),
+            failed: outcome == Some(false),
+            ..Default::default()
+        })
+        .collect();
+    if !tools.is_empty() {
+        let refs: Vec<_> = tools.iter().collect();
+        activity(
+            ui,
+            &refs,
+            0,
+            false,
+            false,
+            &mut crate::media::Gallery::default(),
+        );
+    }
+}
+
 fn activity(
     ui: &mut egui::Ui,
     items: &[&crate::protocol::Tool],

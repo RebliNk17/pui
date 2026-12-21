@@ -85,7 +85,7 @@ pub(super) fn retain_external_links(commands: &mut Vec<egui::OutputCommand>, fro
 
 /// Native styled Markdown without reply-only affordances (no Run-in-Terminal buttons),
 /// with link side effects contained to external browsers.
-fn contained_markdown(ui: &mut egui::Ui, source: &str) {
+pub(super) fn contained_markdown(ui: &mut egui::Ui, source: &str) {
     let before = ui.ctx().output(|o| o.commands.len());
     crate::markdown::show(ui, source);
     ui.ctx()
@@ -515,6 +515,17 @@ fn empty_output(snapshot: &Snapshot) -> String {
     }
 }
 
+fn tool_outcome(text: &str) -> Option<(&str, bool)> {
+    let (name, outcome) = text
+        .strip_suffix(" · raw output withheld")?
+        .rsplit_once(" · ")?;
+    match outcome {
+        "completed" => Some((name, true)),
+        "failed" => Some((name, false)),
+        _ => None,
+    }
+}
+
 fn render(ui: &mut egui::Ui, snapshot: &Snapshot, task_expanded: bool, agent_id: &str) -> Action {
     let colors = theme::palette(ui.ctx());
     let mut action = Action::None;
@@ -647,13 +658,47 @@ fn render(ui: &mut egui::Ui, snapshot: &Snapshot, task_expanded: bool, agent_id:
 
     section(ui, "Output");
     card(ui, colors.surface, colors.border, |ui| {
-        for e in &snapshot.entries {
-            ui.label(theme::caption(ui, &e.role));
-            if e.role == "Worker" {
-                contained_markdown(ui, &e.text);
-            } else {
-                ui.label(&e.text);
+        let mut index = 0;
+        while index < snapshot.entries.len() {
+            let entry = &snapshot.entries[index];
+            if !matches!(entry.role.as_str(), "Tool call" | "Tool result") {
+                if entry.role == "Worker" {
+                    contained_markdown(ui, &entry.text);
+                } else {
+                    ui.label(theme::small(ui, &entry.text));
+                }
+                index += 1;
+                continue;
             }
+            let start = index;
+            let mut tools = Vec::new();
+            while let Some(entry) = snapshot.entries.get(index) {
+                match entry.role.as_str() {
+                    "Tool call" => {
+                        let result = snapshot
+                            .entries
+                            .get(index + 1)
+                            .and_then(|next| {
+                                (next.role == "Tool result").then_some(next.text.as_str())
+                            })
+                            .and_then(tool_outcome)
+                            .filter(|(name, _)| *name == entry.text);
+                        tools.push((entry.text.as_str(), result.map(|(_, ok)| ok)));
+                        index += 1 + usize::from(result.is_some());
+                    }
+                    "Tool result" => {
+                        // A bounded record can start after the matching call was pruned.
+                        if let Some((name, ok)) = tool_outcome(&entry.text) {
+                            tools.push((name, Some(ok)));
+                        }
+                        index += 1;
+                    }
+                    _ => break,
+                }
+            }
+            ui.push_id((agent_id, start), |ui| {
+                crate::transcript::public_activity(ui, tools)
+            });
         }
         if let Some(output) = &snapshot.output {
             contained_markdown(ui, output);

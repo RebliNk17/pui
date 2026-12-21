@@ -288,7 +288,10 @@ fn proposals_keep_repository_verified_originals_rules_and_review_before_fresh_ad
     )
     .unwrap();
     attachments::save_originals(a.factory.store_dir.as_deref(), i).unwrap();
-    a.propose_worker_change(key.clone(), "Review focus order");
+    a.factory_query(&format!(
+        "Create a task: Review focus order for {}",
+        key.task
+    ));
     let id = a
         .factory
         .store
@@ -314,7 +317,7 @@ fn proposals_keep_repository_verified_originals_rules_and_review_before_fresh_ad
     assert_eq!(d.non_goals, "Do not deploy");
     assert_eq!(d.design_rules, "Use native controls");
     assert_eq!(d.attachments[0].preview(), Some("original bytes"));
-    assert_eq!(d.objective, "Review focus order");
+    assert_eq!(d.objective, format!("Review focus order for {}", key.task));
     assert!(!d.open_pr && d.holdout_lines.is_empty() && d.operate_command.is_empty());
     a.factory.draft.criteria_lines = "Focus sequence exercised".into();
     let new = a.submit_factory_intent(false).unwrap();

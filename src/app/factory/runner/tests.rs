@@ -326,6 +326,26 @@ fn factory_gate_denies_missing_conflicting_or_wrong_verdict() {
         assert_eq!(app.factory.store.runs[0].current_stage_idx, 0);
     }
     assert!(explicit_pass("Evidence follows.\nVERDICT: PASS", "VERDICT"));
+    for (artifact, reason) in [
+        ("No final line", "did not report a verdict"),
+        ("SECURITY_VERDICT: FAIL", "reported a failing verdict"),
+        (
+            "SECURITY_VERDICT: FAIL\nSECURITY_VERDICT: PASS",
+            "more than one verdict",
+        ),
+        ("SECURITY_VERDICT: MAYBE", "unrecognized format"),
+    ] {
+        assert!(
+            verdict_review_reason(Capability::Secure, artifact)
+                .unwrap()
+                .contains(reason)
+        );
+        assert!(!explicit_pass(artifact, "SECURITY_VERDICT"));
+    }
+    assert_eq!(
+        verdict_review_reason(Capability::Secure, "SECURITY_VERDICT: PASS"),
+        None
+    );
 }
 
 #[test]
