@@ -501,157 +501,260 @@ impl Pui {
             && self.state.dialogs.is_empty()
             && (self.state.ready() || self.state.busy);
 
-        // Collapsible drawer header attached cleanly at the top of the composer card.
-        let header_w = ui.available_width();
-        let (hdr_rect, hdr_resp) =
-            ui.allocate_exact_size(Vec2::new(header_w, 24.0), Sense::click());
-        let hdr_resp = hdr_resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(if open {
-                "Collapse queued messages"
-            } else {
-                "Expand queued messages"
-            });
-        if hdr_resp.hovered() {
-            ui.painter().rect_filled(hdr_rect, 6, colors.hover);
-        }
-        let chev_rect = egui::Rect::from_center_size(
-            egui::pos2(hdr_rect.left() + 10.0, hdr_rect.center().y),
-            Vec2::splat(14.0),
-        );
-        icons::chevron(ui, chev_rect, open, colors.accent);
-        let title_galley = ui.painter().layout_no_wrap(
-            format!("{} queued", queue.len()),
-            FontId::new(11.5, egui::FontFamily::Name("body-bold".into())),
-            colors.accent,
-        );
-        let title_x = chev_rect.right() + 4.0;
-        ui.painter().galley(
-            egui::pos2(title_x, hdr_rect.center().y - title_galley.size().y * 0.5),
-            title_galley.clone(),
-            colors.accent,
-        );
-        if !open && !first_preview.is_empty() {
-            let preview_x = title_x + title_galley.size().x + 8.0;
-            let preview_w = (hdr_rect.right() - preview_x - 6.0).max(0.0);
-            if preview_w > 24.0 {
-                let preview = ui.painter().layout_no_wrap(
-                    format!("— {}", first_preview.replace('\n', " ")),
-                    FontId::proportional(11.5),
-                    colors.muted,
-                );
-                let clip = egui::Rect::from_min_max(
-                    egui::pos2(preview_x, hdr_rect.top()),
-                    egui::pos2(hdr_rect.right() - 6.0, hdr_rect.bottom()),
-                );
-                ui.painter().with_clip_rect(clip).galley(
-                    egui::pos2(preview_x, hdr_rect.center().y - preview.size().y * 0.5),
-                    preview,
-                    colors.muted,
-                );
-            }
-        }
-        if hdr_resp.clicked() {
-            ui.ctx().data_mut(|d| d.insert_temp(collapse_id, !open));
-        }
+        // Flush recessed drawer block docked cleanly at the top of the composer card
+        // matching the approved mockup: crisp vector chevron header, hairline divider,
+        // single-baseline 28px rows with centered 18px Steer badge + 22x22 hover icons.
+        let drawer_fill = colors.bg.linear_multiply(0.85);
+        let drawer_frame = egui::Frame::new()
+            .fill(drawer_fill)
+            .stroke(Stroke::new(1.0, colors.border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::ZERO);
+        drawer_frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
 
-        if open {
-            // Bounded vertical scroll keeps large queues from swallowing the chat transcript.
-            egui::ScrollArea::vertical()
-                .id_salt(("queued-messages-scroll", &path))
-                .max_height(132.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    for (index, message) in queue.iter().enumerate() {
-                        ui.push_id(index, |ui| {
-                            let row_rect = egui::Rect::from_min_size(
-                                ui.cursor().min,
-                                Vec2::new(ui.available_width(), 26.0),
-                            );
-                            let row_hovered = ui.rect_contains_pointer(row_rect);
-                            if row_hovered {
-                                ui.painter().rect_filled(row_rect, 6, colors.hover);
-                            }
-                            ui.horizontal(|ui| {
-                                ui.set_height(26.0);
-                                ui.spacing_mut().item_spacing.x = 6.0;
+            let header_w = ui.available_width();
+            let (hdr_rect, hdr_resp) =
+                ui.allocate_exact_size(Vec2::new(header_w, 28.0), Sense::click());
+            let hdr_resp = hdr_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if open {
+                    "Collapse queued messages"
+                } else {
+                    "Expand queued messages"
+                });
+            if hdr_resp.hovered() {
+                ui.painter().rect_filled(hdr_rect, 7, colors.hover);
+            }
+            let chev_rect = egui::Rect::from_center_size(
+                egui::pos2(hdr_rect.left() + 14.0, hdr_rect.center().y),
+                Vec2::splat(13.0),
+            );
+            icons::chevron(ui, chev_rect, open, colors.accent);
+            let title_galley = ui.painter().layout_no_wrap(
+                format!("{} queued", queue.len()),
+                FontId::new(11.5, egui::FontFamily::Name("body-bold".into())),
+                colors.accent,
+            );
+            let title_x = chev_rect.right() + 5.0;
+            ui.painter().galley(
+                egui::pos2(title_x, hdr_rect.center().y - title_galley.size().y * 0.5),
+                title_galley.clone(),
+                colors.accent,
+            );
+            if !open && !first_preview.is_empty() {
+                let preview_x = title_x + title_galley.size().x + 8.0;
+                let preview_w = (hdr_rect.right() - preview_x - 10.0).max(0.0);
+                if preview_w > 24.0 {
+                    let preview = ui.painter().layout_no_wrap(
+                        format!("— {}", first_preview.replace('\n', " ")),
+                        FontId::proportional(11.5),
+                        colors.muted,
+                    );
+                    let clip = egui::Rect::from_min_max(
+                        egui::pos2(preview_x, hdr_rect.top()),
+                        egui::pos2(hdr_rect.right() - 10.0, hdr_rect.bottom()),
+                    );
+                    ui.painter().with_clip_rect(clip).galley(
+                        egui::pos2(preview_x, hdr_rect.center().y - preview.size().y * 0.5),
+                        preview,
+                        colors.muted,
+                    );
+                }
+            }
+            if hdr_resp.clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(collapse_id, !open));
+            }
+
+            if open {
+                // Hairline separator between header and rows.
+                ui.painter().line_segment(
+                    [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
+                    Stroke::new(1.0, colors.border),
+                );
+                // Bounded vertical scroll keeps large queues from swallowing the chat transcript.
+                egui::ScrollArea::vertical()
+                    .id_salt(("queued-messages-scroll", &path))
+                    .max_height(132.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let total = queue.len();
+                        for (index, message) in queue.iter().enumerate() {
+                            ui.push_id(index, |ui| {
+                                let row_w = ui.available_width();
+                                let (row_rect, _) = ui
+                                    .allocate_exact_size(Vec2::new(row_w, 28.0), Sense::hover());
+                                let row_hovered = ui.rect_contains_pointer(row_rect);
+                                if row_hovered {
+                                    ui.painter().rect_filled(row_rect, 0, colors.hover);
+                                }
+                                let cy = row_rect.center().y;
+
+                                // 1. Centered 18px Steer / Follow-up badge on the exact centerline.
                                 let badge_label = message.mode.label();
-                                egui::Frame::new()
-                                    .fill(colors.accent_bg)
-                                    .corner_radius(4)
-                                    .inner_margin(egui::Margin::symmetric(5, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(badge_label)
-                                                .size(10.0)
-                                                .color(colors.accent),
-                                        );
-                                    });
+                                let badge_galley = ui.painter().layout_no_wrap(
+                                    badge_label.to_owned(),
+                                    FontId::proportional(10.0),
+                                    colors.accent,
+                                );
+                                let badge_w = badge_galley.size().x + 12.0;
+                                let badge_h = 18.0;
+                                let badge_rect = egui::Rect::from_min_size(
+                                    egui::pos2(row_rect.left() + 10.0, cy - badge_h * 0.5),
+                                    Vec2::new(badge_w, badge_h),
+                                );
+                                ui.painter().rect_filled(badge_rect, 4, colors.accent_bg);
+                                ui.painter().galley(
+                                    egui::pos2(
+                                        badge_rect.center().x - badge_galley.size().x * 0.5,
+                                        cy - badge_galley.size().y * 0.5,
+                                    ),
+                                    badge_galley,
+                                    colors.accent,
+                                );
+
+                                // 2. Three compact 22x22 right-aligned icons centered on the exact same cy.
+                                let btn_sz = 22.0;
+                                let btn_gap = 2.0;
+                                let right_pad = 6.0;
+                                let close_rect = egui::Rect::from_center_size(
+                                    egui::pos2(row_rect.right() - right_pad - btn_sz * 0.5, cy),
+                                    Vec2::splat(btn_sz),
+                                );
+                                let edit_rect = egui::Rect::from_center_size(
+                                    egui::pos2(close_rect.left() - btn_gap - btn_sz * 0.5, cy),
+                                    Vec2::splat(btn_sz),
+                                );
+                                let send_rect = egui::Rect::from_center_size(
+                                    egui::pos2(edit_rect.left() - btn_gap - btn_sz * 0.5, cy),
+                                    Vec2::splat(btn_sz),
+                                );
+                                #[cfg(test)]
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(
+                                        egui::Id::new(("queued-send-now", index)),
+                                        send_rect,
+                                    );
+                                });
+
+                                let icon_idle = if row_hovered {
+                                    colors.muted
+                                } else {
+                                    colors.dim.linear_multiply(0.65)
+                                };
+                                let draw_q_btn = |ui: &mut egui::Ui,
+                                                  rect: egui::Rect,
+                                                  id_salt: &str,
+                                                  icon: Icon,
+                                                  tip: &str,
+                                                  enabled: bool|
+                                 -> egui::Response {
+                                    let resp = ui.interact(
+                                        rect,
+                                        ui.id().with((id_salt, index)),
+                                        if enabled {
+                                            Sense::click()
+                                        } else {
+                                            Sense::hover()
+                                        },
+                                    );
+                                    let hot = enabled && (resp.hovered() || resp.has_focus());
+                                    if hot {
+                                        ui.painter().rect_filled(rect, 5, colors.surface);
+                                    }
+                                    let fg = if !enabled {
+                                        colors.dim.linear_multiply(0.45)
+                                    } else if hot {
+                                        colors.text
+                                    } else {
+                                        icon_idle
+                                    };
+                                    icons::draw(ui, rect, icon, fg);
+                                    let resp = if enabled {
+                                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    } else {
+                                        resp
+                                    };
+                                    resp.on_hover_text(tip)
+                                };
+
+                                if draw_q_btn(
+                                    ui,
+                                    send_rect,
+                                    "q-send",
+                                    Icon::ArrowUp,
+                                    "Send now · interrupts current run (completed actions are kept)",
+                                    can_send_now,
+                                )
+                                .clicked()
+                                {
+                                    steer = Some(index);
+                                }
+                                if draw_q_btn(
+                                    ui,
+                                    edit_rect,
+                                    "q-edit",
+                                    Icon::Edit,
+                                    "Edit queued message",
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    edit = Some(index);
+                                }
+                                if draw_q_btn(
+                                    ui,
+                                    close_rect,
+                                    "q-remove",
+                                    Icon::Close,
+                                    "Remove from queue",
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    remove = Some(index);
+                                }
+
+                                // 3. Single-line message text centered on the exact same cy, cleanly clipped.
                                 let text = if message.text.is_empty() {
                                     "File message"
                                 } else {
                                     &message.text
                                 };
-                                let actions_w = 82.0;
-                                let width = (ui.available_width() - actions_w).max(0.0);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(width, 24.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(text.replace('\n', " "))
-                                                    .size(11.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate(),
-                                        );
-                                    },
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    if icons::button(ui, Icon::Close, "Remove from queue").clicked()
-                                    {
-                                        remove = Some(index);
-                                    }
-                                    if icons::button(ui, Icon::Edit, "Edit queued message")
-                                        .clicked()
-                                    {
-                                        edit = Some(index);
-                                    }
-                                    ui.add_enabled_ui(can_send_now, |ui| {
-                                        let send_resp = icons::button(
-                                            ui,
-                                            Icon::ArrowUp,
-                                            "Send now · interrupts current run (completed actions are kept)",
-                                        );
-                                        #[cfg(test)]
-                                        ui.ctx().data_mut(|d| {
-                                            d.insert_temp(
-                                                egui::Id::new(("queued-send-now", index)),
-                                                send_resp.rect,
-                                            );
-                                        });
-                                        if send_resp.clicked() {
-                                            steer = Some(index);
-                                        }
-                                    });
-                                });
+                                let text_left = badge_rect.right() + 8.0;
+                                let text_right = (send_rect.left() - 8.0).max(text_left);
+                                if text_right > text_left + 8.0 {
+                                    let clean = text.replace('\n', " ");
+                                    let galley = ui.painter().layout_no_wrap(
+                                        clean,
+                                        FontId::proportional(12.0),
+                                        colors.text,
+                                    );
+                                    let clip = egui::Rect::from_min_max(
+                                        egui::pos2(text_left, row_rect.top()),
+                                        egui::pos2(text_right, row_rect.bottom()),
+                                    );
+                                    ui.painter().with_clip_rect(clip).galley(
+                                        egui::pos2(text_left, cy - galley.size().y * 0.5),
+                                        galley,
+                                        colors.text,
+                                    );
+                                }
+
+                                // Hairline divider between rows (except after the last row).
+                                if index + 1 < total {
+                                    ui.painter().line_segment(
+                                        [row_rect.left_bottom(), row_rect.right_bottom()],
+                                        Stroke::new(1.0, colors.border.linear_multiply(0.6)),
+                                    );
+                                }
                             });
-                        });
-                    }
-                });
-        }
-        // Hairline separator dividing the queued drawer from the composer input below.
-        let sep_y = ui.cursor().top() + 3.0;
-        ui.painter().line_segment(
-            [
-                egui::pos2(ui.cursor().left(), sep_y),
-                egui::pos2(ui.cursor().left() + ui.available_width(), sep_y),
-            ],
-            Stroke::new(1.0, colors.border),
-        );
+                        }
+                    });
+            }
+        });
         ui.add_space(6.0);
 
         if let Some(index) = remove {

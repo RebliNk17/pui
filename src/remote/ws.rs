@@ -173,27 +173,27 @@ pub fn encode_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-#[cfg_attr(test, allow(dead_code))] // Used by the non-test rpc::run_cloud.
+#[allow(dead_code)] // Retained for direct plain-TCP WebSocket client helpers & tests.
 pub fn write_client_text(stream: &mut impl Write, text: &str) -> io::Result<()> {
     stream.write_all(&encode_client_frame(0x1, text.as_bytes()))?;
     stream.flush()
 }
 
-#[cfg_attr(test, allow(dead_code))] // Used by the non-test rpc::run_cloud.
+#[allow(dead_code)] // Retained for direct plain-TCP WebSocket client helpers & tests.
 pub fn write_client_pong(stream: &mut impl Write, payload: &[u8]) -> io::Result<()> {
     let bounded = &payload[..payload.len().min(125)];
     stream.write_all(&encode_client_frame(0xA, bounded))?;
     stream.flush()
 }
 
-#[cfg_attr(test, allow(dead_code))] // Used by the non-test rpc::run_cloud.
+#[allow(dead_code)] // Retained for direct plain-TCP WebSocket client helpers & tests.
 pub fn write_client_close(stream: &mut impl Write) -> io::Result<()> {
     stream.write_all(&encode_client_frame(0x8, &[]))?;
     stream.flush()
 }
 
 /// Performs an RFC 6455 client HTTP Upgrade handshake over an existing TCP stream.
-#[cfg_attr(test, allow(dead_code))] // Kept for direct plain-TCP callers.
+#[allow(dead_code)] // Kept for direct plain-TCP callers & tests.
 pub fn connect_client(
     host: &str,
     port: u16,
@@ -551,7 +551,7 @@ impl IncrementalWsDecoder {
                 }
                 0x9 => out.push(WsMessage::Ping(payload)),
                 0xA => out.push(WsMessage::Pong(payload)),
-                0x1 | 0x2 | 0x0 => {
+                0x0..=0x2 => {
                     if opcode != 0x0 {
                         self.initial_opcode = Some(opcode);
                     }
@@ -587,7 +587,7 @@ enum ClientTransport {
     },
     Tls {
         tcp: TcpStream,
-        tls: rustls::ClientConnection,
+        tls: Box<rustls::ClientConnection>,
     },
 }
 
@@ -679,7 +679,10 @@ impl ClientTransport {
                         }
                         Ok(_) => {
                             tls.process_new_packets().map_err(|e| {
-                                io::Error::new(io::ErrorKind::InvalidData, format!("TLS error: {e}"))
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("TLS error: {e}"),
+                                )
                             })?;
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -772,7 +775,13 @@ pub fn connect_cloud_client_with_ca(
             };
             validate_upgrade_response(&buf[..header_end])?;
             let leftover = buf[header_end..].to_vec();
-            (ClientTransport::Tls { tcp, tls: conn }, leftover)
+            (
+                ClientTransport::Tls {
+                    tcp,
+                    tls: Box::new(conn),
+                },
+                leftover,
+            )
         }
     } else {
         tcp.write_all(req.as_bytes())?;
