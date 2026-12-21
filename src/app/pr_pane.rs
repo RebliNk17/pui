@@ -1267,9 +1267,9 @@ impl Pui {
                 binding.auto_fix = false;
                 binding.auto_merge_requested = false;
                 detail.auto_merge_enabled = false;
-            } else if detail.auto_merge_enabled {
-                binding.auto_merge_requested = true;
             }
+            // Never adopt external GitHub native auto-merge into Pui's `auto_merge_requested`:
+            // only explicit user opt-in in Pui may arm or disarm `gh pr merge --auto`.
             let should_archive =
                 is_terminal && binding.auto_archive_on_close && binding.auto_archived_at.is_none();
             let trigger = should_archive.then_some((detail.number, detail.state));
@@ -1503,7 +1503,7 @@ impl Pui {
             binding.auto_merge_updating = true;
             let rx = spawn_pr_auto_merge(&self.ctx, number, repo, true, cwd);
             self.pr_pane.in_flight_merge.insert(agent_id.to_owned(), rx);
-        } else if detail.auto_merge_enabled && !ready {
+        } else if binding.auto_merge_requested && detail.auto_merge_enabled && !ready {
             // A check failed, is still running, or review/conflict blocked the PR while GitHub
             // native auto-merge was armed: disarm GitHub auto-merge immediately so GitHub
             // cannot merge while non-required checks fail, while keeping Pui's

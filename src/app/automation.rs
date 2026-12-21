@@ -381,9 +381,26 @@ impl Pui {
         source: &str,
         request: &Value,
     ) -> Result<Value, String> {
+        let source_path = self
+            .agents
+            .nodes
+            .get(source)
+            .and_then(|n| n.path.as_deref())
+            .or_else(|| {
+                (source == self.agents.active)
+                    .then(|| self.state.session_file.as_deref().map(std::path::Path::new))
+                    .flatten()
+            })
+            .map(sync::identity);
+        let owns_job = |j: &Job| {
+            j.creator.id == source
+                || source_path.as_ref().is_some_and(|sp| {
+                    !j.creator.path.as_os_str().is_empty() && sync::identity(&j.creator.path) == *sp
+                })
+        };
         if request["action"] == "automation_list" {
             return Ok(
-                json!({"jobs":self.automation.jobs.iter().filter(|j| j.creator.id == source).map(Job::summary).collect::<Vec<_>>()}),
+                json!({"jobs":self.automation.jobs.iter().filter(|j| owns_job(j)).map(Job::summary).collect::<Vec<_>>()}),
             );
         }
         if !self.automation.writable() {
@@ -407,7 +424,7 @@ impl Pui {
                 .automation
                 .jobs
                 .iter()
-                .any(|j| j.id == id && j.creator.id == source)
+                .any(|j| j.id == id && owns_job(j))
             {
                 return Err("Manage only jobs created by this agent.".into());
             }

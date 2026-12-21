@@ -14,6 +14,7 @@ use crate::{
     memory::{self, MemoryKind, MemoryScope, MemoryStore},
     teleport::{self, TeleportPreview},
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
@@ -62,6 +63,9 @@ pub(in crate::app) struct PowerTools {
     pub hook_rx: Vec<Receiver<HookRunRecord>>,
     pub hook_draft: HookDraft,
     pub hook_notice: Option<String>,
+    /// Tracks toolCallId -> file_path from `tool_execution_start` so `PostToolUse`
+    /// receives `$PUI_HOOK_PATH` even when `tool_execution_end` omits arguments.
+    pub tool_call_paths: HashMap<String, String>,
     // 2. Auto-Memory
     pub memory: MemoryStore,
     pub memory_path: Option<PathBuf>,
@@ -84,6 +88,9 @@ pub(in crate::app) struct PowerTools {
     pub marketplace_query: String,
     pub marketplace_notice: Option<String>,
     pub marketplace_error: Option<String>,
+    pub marketplace_installed_cache: HashMap<String, bool>,
+    pub marketplace_cache_cwd: Option<PathBuf>,
+    pub marketplace_cache_dirty: bool,
     // 6. Teleport
     pub teleport: TeleportModal,
 }
@@ -96,6 +103,7 @@ impl Default for PowerTools {
             hook_rx: Vec::new(),
             hook_draft: HookDraft::default(),
             hook_notice: None,
+            tool_call_paths: HashMap::new(),
             memory: MemoryStore::default(),
             memory_path: None,
             memory_draft: MemoryDraft::default(),
@@ -114,6 +122,9 @@ impl Default for PowerTools {
             marketplace_query: String::new(),
             marketplace_notice: None,
             marketplace_error: None,
+            marketplace_installed_cache: HashMap::new(),
+            marketplace_cache_cwd: None,
+            marketplace_cache_dirty: true,
             teleport: TeleportModal {
                 apply_patch_in_worktree: true,
                 ..Default::default()
@@ -330,8 +341,10 @@ impl Pui {
             Err(mpsc::TryRecvError::Disconnected) => false,
         });
         if !finished_hooks.is_empty() {
+            let mut should_abort = false;
             for rec in finished_hooks {
                 if rec.blocked {
+                    should_abort = true;
                     self.state.notice = Some(format!(
                         "Hook \"{}\" blocked tool call: {}",
                         rec.hook_name, rec.stderr
@@ -340,6 +353,9 @@ impl Pui {
                 self.power_tools.hooks.record_run(rec);
             }
             self.power_tools.persist_hooks();
+            if should_abort && self.state.busy {
+                self.stop();
+            }
         }
 
         // 2. Drain background `/insights` session mining job.
@@ -1456,6 +1472,19 @@ impl Pui {
             .trim()
             .to_ascii_lowercase();
         let items = marketplace::catalog();
+        if self.power_tools.marketplace_cache_dirty
+            || self.power_tools.marketplace_cache_cwd.as_deref() != Some(cwd.as_path())
+        {
+            self.power_tools.marketplace_installed_cache.clear();
+            for entry in &items {
+                let is_inst = marketplace::is_installed(entry, &cwd, &self.power_tools.hooks);
+                self.power_tools
+                    .marketplace_installed_cache
+                    .insert(entry.id.to_owned(), is_inst);
+            }
+            self.power_tools.marketplace_cache_cwd = Some(cwd.clone());
+            self.power_tools.marketplace_cache_dirty = false;
+        }
         for entry in items {
             if self.power_tools.marketplace_kind != CatalogKind::All
                 && entry.category != self.power_tools.marketplace_kind
@@ -1468,7 +1497,12 @@ impl Pui {
             {
                 continue;
             }
-            let installed = marketplace::is_installed(&entry, &cwd, &self.power_tools.hooks);
+            let installed = self
+                .power_tools
+                .marketplace_installed_cache
+                .get(entry.id)
+                .copied()
+                .unwrap_or(false);
             ui.push_id(entry.id, |ui| {
                 egui::Frame::new()
                     .fill(colors.surface)
@@ -1502,6 +1536,7 @@ impl Pui {
                                         Ok(msg) => {
                                             self.power_tools.persist_hooks();
                                             self.power_tools.refresh_profiles(&cwd);
+                                            self.power_tools.marketplace_cache_dirty = true;
                                             self.power_tools.marketplace_error = None;
                                             self.power_tools.marketplace_notice = Some(msg);
                                         }
@@ -1644,9 +1679,9 @@ impl Pui {
                     let ts = hooks::now_secs();
                     let dest = std::env::temp_dir().join(format!("pui-teleport-{ts}.json"));
                     let _ = teleport::export_bundle_file(&bundle, &dest);
-                    self.draft = handoff;
+                    ctx.copy_text(handoff);
                     self.power_tools.teleport.status = Some(format!(
-                        "Prepared cloud handoff prompt in composer & saved backup bundle to {}.",
+                        "Copied cloud handoff prompt to clipboard & saved bundle to {} (local composer draft preserved).",
                         dest.display()
                     ));
                     self.power_tools.teleport.error = None;

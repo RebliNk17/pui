@@ -279,6 +279,18 @@ impl Pui {
         if setup_pending {
             return Err("Secondary worktree is still being prepared; send once ready.".into());
         }
+        if let Some(ref path) = session_path {
+            match self.sync.claim(path) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(
+                        "Another Pui window currently owns this session; switch to that window to send messages."
+                            .into(),
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
 
         if self.agents.idle.dormant.contains(target_id) {
             self.wake_idle_agent(target_id)?;

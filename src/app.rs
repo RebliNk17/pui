@@ -1598,12 +1598,41 @@ impl Pui {
                     }
                     let user_message = matches!(kind.as_str(), "message_start" | "message_end")
                         && record["message"]["role"] == "user";
-                    let post_tool_hook = (kind == "tool_execution_end").then(|| {
+                    let pre_tool_hook = (kind == "tool_execution_start").then(|| {
                         let tool_name = protocol::string(&record, "toolName");
+                        let call_id = protocol::string(&record, "toolCallId");
                         let file_path = record["args"]["path"]
                             .as_str()
-                            .or_else(|| record["result"]["details"]["path"].as_str())
+                            .or_else(|| record["args"]["file"].as_str())
                             .map(str::to_owned);
+                        if !call_id.is_empty()
+                            && let Some(ref fp) = file_path
+                        {
+                            if self.power_tools.tool_call_paths.len() >= 256 {
+                                self.power_tools.tool_call_paths.clear();
+                            }
+                            self.power_tools
+                                .tool_call_paths
+                                .insert(call_id.to_owned(), fp.clone());
+                        }
+                        (
+                            (!tool_name.is_empty()).then(|| tool_name.to_owned()),
+                            file_path,
+                        )
+                    });
+                    let post_tool_hook = (kind == "tool_execution_end").then(|| {
+                        let tool_name = protocol::string(&record, "toolName");
+                        let call_id = protocol::string(&record, "toolCallId");
+                        let remembered = (!call_id.is_empty())
+                            .then(|| self.power_tools.tool_call_paths.remove(call_id))
+                            .flatten();
+                        let file_path = remembered.or_else(|| {
+                            record["args"]["path"]
+                                .as_str()
+                                .or_else(|| record["args"]["file"].as_str())
+                                .or_else(|| record["result"]["details"]["path"].as_str())
+                                .map(str::to_owned)
+                        });
                         (
                             (!tool_name.is_empty()).then(|| tool_name.to_owned()),
                             file_path,
@@ -1681,6 +1710,14 @@ impl Pui {
                     if kind == "response" && success && command == "prompt" {
                         self.send(protocol::command("get_commands"));
                     }
+                    if let Some((tool_name, file_path)) = pre_tool_hook {
+                        self.fire_lifecycle_hooks(
+                            crate::hooks::HookEvent::PreToolUse,
+                            tool_name,
+                            file_path,
+                            None,
+                        );
+                    }
                     if let Some((tool_name, file_path)) = post_tool_hook {
                         self.fire_lifecycle_hooks(
                             crate::hooks::HookEvent::PostToolUse,
@@ -1724,6 +1761,14 @@ impl Pui {
                         if command == "new_session" {
                             self.send(protocol::command("get_entries"));
                             self.send(protocol::command("get_session_stats"));
+                            if !self.agents.background {
+                                self.fire_lifecycle_hooks(
+                                    crate::hooks::HookEvent::SessionStart,
+                                    None,
+                                    None,
+                                    self.state.chat_title(),
+                                );
+                            }
                         }
                     }
                 }

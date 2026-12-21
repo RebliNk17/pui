@@ -228,6 +228,12 @@ impl Pui {
                 cwd: self.prefs.cwd.clone(),
             }),
         );
+        self.fire_lifecycle_hooks(
+            crate::hooks::HookEvent::Notification,
+            None,
+            None,
+            self.state.chat_title(),
+        );
     }
 }
 

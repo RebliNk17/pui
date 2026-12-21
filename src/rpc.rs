@@ -15,6 +15,9 @@ use std::{
 };
 
 static RETIRING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Process-wide monotonic RPC request ID counter so reconnects and new clients
+/// never reuse `"pui-1"` / `"pui-2"` and falsely acknowledge lost deliveries.
+static NEXT_RPC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) fn retiring() -> bool {
     RETIRING.load(Ordering::Acquire) != 0
@@ -238,8 +241,9 @@ impl Client {
     }
     pub fn enqueue(&mut self, mut record: Value) -> Result<String, String> {
         if record["type"] != "extension_ui_response" {
-            self.next_id += 1;
-            record["id"] = format!("pui-{}", self.next_id).into();
+            let seq = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+            self.next_id = seq;
+            record["id"] = format!("pui-{seq}").into();
         }
         let id = record["id"].as_str().unwrap_or_default().to_owned();
         #[cfg(test)]
@@ -836,18 +840,20 @@ else:
     fn writer_preserves_large_records_in_order_and_idle_stdin_gets_eof() {
         let (mut client, finished, pid) = fixture_client("echo");
         let payload = "one\u{2028}two\u{2029}three\\\"\n".repeat(8192);
+        let mut ids = Vec::new();
         for sequence in 0..16 {
-            client
+            let id = client
                 .enqueue(json!({"type":"prompt", "sequence":sequence, "message":payload}))
                 .unwrap();
+            ids.push(id);
         }
-        for sequence in 0..16 {
+        for (sequence, expected_id) in ids.into_iter().enumerate() {
             let Event::Record(record) = client.events.recv_timeout(Duration::from_secs(5)).unwrap()
             else {
                 panic!("fixture should echo each record");
             };
             assert_eq!(record["record"]["sequence"], sequence);
-            assert_eq!(record["record"]["id"], format!("pui-{}", sequence + 1));
+            assert_eq!(record["record"]["id"], expected_id);
             assert_eq!(record["record"]["message"], payload);
         }
         // The writer is now blocked in recv, not polling. Shutdown must wake it
@@ -871,11 +877,13 @@ else:
             let (_unused_tx, unused_events) = mpsc::channel();
             let events = std::mem::replace(&mut client.events, unused_events);
             let payload = "x".repeat(128 * 1024);
-            client
-                .enqueue(json!({"type":"prompt", "message":payload}))
-                .unwrap();
-            client.enqueue(json!({"type":"clear_queue"})).unwrap();
-            client.enqueue(json!({"type":"abort"})).unwrap();
+            let ids = [
+                client
+                    .enqueue(json!({"type":"prompt", "message":payload}))
+                    .unwrap(),
+                client.enqueue(json!({"type":"clear_queue"})).unwrap(),
+                client.enqueue(json!({"type":"abort"})).unwrap(),
+            ];
             assert!(drop_with_deadline(client, pid) < Duration::from_secs(2));
             assert!(
                 finished
@@ -890,7 +898,7 @@ else:
                 };
                 assert_eq!(record["type"], "echo");
                 assert_eq!(record["record"]["type"], kind);
-                assert_eq!(record["record"]["id"], format!("pui-{}", index + 1));
+                assert_eq!(record["record"]["id"], ids[index]);
                 if index == 0 {
                     assert_eq!(record["record"]["message"], payload);
                 }
@@ -1024,5 +1032,13 @@ else:
             .collect();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0]["text"], "one\u{2028}two\u{2029}three");
+    }
+    #[test]
+    fn enqueue_generates_unique_monotonic_ids_across_separate_clients() {
+        let mut first = Client::stub();
+        let mut second = Client::stub();
+        let id1 = first.enqueue(json!({"type":"get_state"})).unwrap();
+        let id2 = second.enqueue(json!({"type":"get_state"})).unwrap();
+        assert_ne!(id1, id2, "separate clients must never collide on pui-1");
     }
 }

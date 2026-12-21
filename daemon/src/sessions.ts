@@ -147,7 +147,11 @@ export function createEmptySessionFile(cwd: string, origin?: SessionOrigin): str
   return filePath;
 }
 
-export function forkSessionFile(sourcePath: string, origin?: SessionOrigin): string {
+export function forkSessionFile(
+  sourcePath: string,
+  origin?: SessionOrigin,
+  overrideCwd?: string,
+): string {
   const raw = fs.readFileSync(sourcePath, 'utf8');
   const dir = path.dirname(sourcePath);
   const newId = crypto.randomUUID();
@@ -161,6 +165,9 @@ export function forkSessionFile(sourcePath: string, origin?: SessionOrigin): str
         hdr.id = newId;
         hdr.timestamp = new Date().toISOString();
         hdr.parentSession = sourcePath;
+        if (overrideCwd) {
+          hdr.cwd = overrideCwd;
+        }
         lines[0] = JSON.stringify(hdr);
       }
     } catch {
