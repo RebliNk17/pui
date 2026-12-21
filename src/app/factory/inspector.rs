@@ -1,13 +1,15 @@
 //! In-Factory, read-only inspector for Factory-owned workers (capability stages and
 //! the AI intent refiner). Keeps the user inside Software Factory: it never switches
 //! chats, answers worker dialogs, approves actions or runs commands. The only actions
-//! are Back and an owner-checked cancel of the inspected work.
+//! on executable work are Back and an owner-checked cancel. Questions use a separate tool-free Pi exchange.
+use super::conversation::public_text;
 use super::*;
 use crate::app::agents::FactoryWorkerOwner;
+use crate::factory::conversations::{Address, Entry, Record};
 use crate::factory::orchestrator::RunStatus;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Long Factory prompts are previewed and expanded on request.
 const TASK_PREVIEW_CHARS: usize = 1200;
@@ -15,6 +17,8 @@ const TASK_PREVIEW_CHARS: usize = 1200;
 /// Transient (never persisted) inspector target. Tab, selected run and draft are untouched.
 pub(in crate::app) struct FactoryInspector {
     pub owner: FactoryWorkerOwner,
+    pub address: Option<Address>,
+    pub saved_only: bool,
     pub agent_id: String,
     pub task_expanded: bool,
     pub confirm_cancel: bool,
@@ -23,6 +27,8 @@ pub(in crate::app) struct FactoryInspector {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
     Unavailable,
+    Retained,
+    Disconnected,
     Queued,
     Running,
     Waiting,
@@ -38,7 +44,7 @@ pub(super) struct Snapshot {
     pub phase: Phase,
     pub task: String,
     pub output: Option<String>,
-    pub activity: Option<String>,
+    pub entries: Vec<Entry>,
     pub error: Option<String>,
     pub blocked: Option<String>,
     pub can_cancel: bool,
@@ -154,7 +160,26 @@ impl Pui {
             self.factory.error = Some("This worker is no longer available to inspect.".into());
             return;
         }
+        let address = match &owner {
+            FactoryWorkerOwner::Stage { run_id, stage_idx } => self
+                .factory
+                .store
+                .runs
+                .iter()
+                .find(|r| &r.id == run_id)
+                .and_then(|r| self.root_address(r, *stage_idx)),
+            FactoryWorkerOwner::Refiner => None,
+        };
+        if matches!(owner, FactoryWorkerOwner::Stage { .. })
+            && address.as_ref().is_none_or(|k| !self.owns_address(k))
+        {
+            self.factory.error = Some("Worker attempt identity is unavailable.".into());
+            return;
+        }
+        self.conversation_opened(false);
         self.factory.inspector = Some(FactoryInspector {
+            address,
+            saved_only: false,
             owner,
             agent_id,
             task_expanded: false,
@@ -162,6 +187,25 @@ impl Pui {
         });
     }
 
+    pub(super) fn open_address(&mut self, key: Address) {
+        let saved_only = !self.owns_address(&key);
+        if saved_only && self.retained_record(&key).is_none() {
+            self.factory.error = Some("This attempt is unavailable.".into());
+            return;
+        }
+        self.conversation_opened(false);
+        self.factory.inspector = Some(FactoryInspector {
+            owner: FactoryWorkerOwner::Stage {
+                run_id: key.run.clone(),
+                stage_idx: key.stage,
+            },
+            agent_id: key.target().into(),
+            address: Some(key),
+            saved_only,
+            task_expanded: false,
+            confirm_cancel: false,
+        });
+    }
     fn factory_inspector_owner_valid(&self, agent_id: &str, owner: &FactoryWorkerOwner) -> bool {
         if !self.owns_factory_worker(agent_id, owner) {
             return false;
@@ -201,17 +245,43 @@ impl Pui {
                     .get(idx)
                     .map(|s| s.capability.label())
                     .unwrap_or("Stage");
-                let attempt = run
-                    .stages
-                    .get(idx)
-                    .filter(|s| s.attempt > 0)
-                    .map(|s| format!(" · attempt {}", s.attempt))
+                let attempt = inspector
+                    .address
+                    .as_ref()
+                    .map(|k| format!(" · {}", k.label()))
                     .unwrap_or_default();
-                format!("{cap} stage{attempt} · {}", run.intent_title)
+                format!(
+                    "{cap} stage{attempt} · {}",
+                    public_text(&run.intent_title, 100)
+                )
             }
             _ => "Stage worker".to_owned(),
         };
-        if !self.factory_inspector_owner_valid(id, &inspector.owner) {
+        if inspector.saved_only
+            && let Some(record) = inspector
+                .address
+                .as_ref()
+                .and_then(|k| self.retained_record(k))
+        {
+            return Some(Snapshot {
+                title: record.name,
+                context: record.address.label(),
+                status: format!("Retained · last recorded: {}", record.status),
+                phase: Phase::Retained,
+                task: record.assignment,
+                output: None,
+                entries: record.entries,
+                error: None,
+                blocked: None,
+                can_cancel: false,
+                stage_worker: true,
+            });
+        }
+        let valid = inspector.address.as_ref().map_or_else(
+            || self.factory_inspector_owner_valid(id, &inspector.owner),
+            |k| !inspector.saved_only && self.owns_address(k),
+        );
+        if !valid {
             return Some(Snapshot {
                 title: "Worker unavailable".into(),
                 context,
@@ -219,7 +289,7 @@ impl Pui {
                 phase: Phase::Unavailable,
                 task: String::new(),
                 output: None,
-                activity: None,
+                entries: Vec::new(),
                 error: None,
                 blocked: None,
                 can_cancel: false,
@@ -244,6 +314,11 @@ impl Pui {
             Phase::Waiting
         } else if node.launch.is_none() && !node.settled {
             Phase::Queued
+        } else if !node.settled
+            && node.launch.is_some()
+            && !self.chat_state(id).is_some_and(|(_, _, c)| c)
+        {
+            Phase::Disconnected
         } else if node.settled && ready {
             if state_error.is_some() {
                 Phase::Failed
@@ -255,24 +330,43 @@ impl Pui {
         };
         let status = match phase {
             Phase::Finished => "Finished".to_owned(),
-            _ => self.factory_worker_live_status(id),
+            _ => self.public_worker_status(id),
         };
-        let output = state
-            .map(|s| {
-                s.messages
-                    .iter()
-                    .filter(|m| m.role == "assistant")
-                    .map(|m| m.text.trim())
-                    .filter(|t| !t.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
+        let record = inspector
+            .address
+            .as_ref()
+            .and_then(|k| self.public_record(k));
+        let refiner = matches!(inspector.owner, FactoryWorkerOwner::Refiner);
+        let output = refiner
+            .then(|| {
+                state
+                    .and_then(|s| {
+                        s.messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
+                    })
+                    .map(|m| public_text(&m.text, 1800))
+                    .or_else(|| node.result.as_deref().map(|s| public_text(s, 1800)))
             })
-            .filter(|t| !t.is_empty())
-            .or_else(|| non_empty(node.result.as_deref()));
-        let activity = state
-            .map(crate::app::background_tasks::summarize_agent_tools)
-            .filter(|s| s.total > 0)
-            .map(|s| s.line);
+            .flatten();
+        let (task, entries) = record.map_or_else(
+            || {
+                (
+                    if refiner && self.factory.draft.refining_agent.as_deref() == Some(id) {
+                        public_text(&self.factory.draft.raw_intake, 1400)
+                    } else {
+                        String::new()
+                    },
+                    vec![],
+                )
+            },
+            |Record {
+                 assignment,
+                 entries,
+                 ..
+             }| (assignment, entries),
+        );
         let active = matches!(phase, Phase::Queued | Phase::Running | Phase::Waiting);
         let can_cancel = active
             && match (&inspector.owner, stage_run) {
@@ -282,6 +376,10 @@ impl Pui {
                 (_, Some((run, idx))) => {
                     matches!(run.status, RunStatus::Running | RunStatus::NeedsHuman)
                         && run.current_stage_idx == idx
+                        && inspector
+                            .address
+                            .as_ref()
+                            .is_some_and(|k| k.path.len() == 1)
                 }
                 _ => false,
             };
@@ -297,26 +395,27 @@ impl Pui {
             };
             format!(
                 "Waiting for {}. Factory workers can't be answered from the inspector, and inspecting never approves or answers. {hint}",
-                dialog_reason(d)
+                public_text(&dialog_reason(d),160)
             )
         });
         Some(Snapshot {
-            title: node.name.clone(),
+            title: public_text(&node.name, 140),
             context,
             status,
             phase,
-            task: node.task.clone(),
+            task,
             output,
-            activity,
-            error: node_failure.or(state_error),
+            entries,
+            error: node_failure.or(state_error).map(|s| public_text(&s, 480)),
             blocked,
             can_cancel,
             stage_worker,
         })
     }
 
-    /// Full-panel Factory inspector. Called from `factory_panel` while a target is set.
-    pub(super) fn factory_inspector_panel(&mut self, ctx: &egui::Context) {
+    /// Body of the right pane (the only active panel on narrow screens).
+    pub(super) fn factory_inspector_body(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let Some(snapshot) = self.factory_inspector_snapshot() else {
             return;
         };
@@ -327,24 +426,7 @@ impl Pui {
         let confirm_cancel = inspector.confirm_cancel;
         let agent_id = inspector.agent_id.clone();
         let owner = inspector.owner.clone();
-        let colors = theme::palette(ctx);
-        let mut action = Action::None;
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(colors.bg)
-                    .inner_margin(egui::Margin::symmetric(24, 16)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt(("factory-inspector", &agent_id))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let width = ui.available_width().min(900.0);
-                        ui.set_max_width(width);
-                        action = render(ui, &snapshot, task_expanded, &agent_id);
-                    });
-            });
+        let action = render(ui, &snapshot, task_expanded, &agent_id);
 
         if confirm_cancel {
             let description = format!(
@@ -358,10 +440,11 @@ impl Pui {
                 "Keep running",
                 "Cancel run",
             )
-            .show(ctx, |_| {});
+            .show(&ctx, |_| {});
             match choice {
                 Some(confirmations::Choice::Confirm) => {
                     if let FactoryWorkerOwner::Stage { run_id, .. } = &owner
+                        && snapshot.can_cancel
                         && self.factory_inspector_owner_valid(&agent_id, &owner)
                     {
                         let run_id = run_id.clone();
@@ -382,7 +465,7 @@ impl Pui {
 
         match action {
             Action::None => {}
-            Action::Back => self.factory.inspector = None,
+            Action::Back => self.close_factory_conversation(),
             Action::ToggleTask => {
                 if let Some(i) = self.factory.inspector.as_mut() {
                     i.task_expanded = !i.task_expanded;
@@ -407,7 +490,8 @@ impl Pui {
 
 fn phase_color(phase: Phase, colors: &theme::Palette) -> Color32 {
     match phase {
-        Phase::Unavailable | Phase::Failed => colors.red,
+        Phase::Unavailable | Phase::Disconnected | Phase::Failed => colors.red,
+        Phase::Retained => colors.dim,
         Phase::Queued | Phase::Waiting => colors.amber,
         Phase::Running => colors.accent,
         Phase::Finished => colors.green,
@@ -425,6 +509,8 @@ fn empty_output(snapshot: &Snapshot) -> String {
         Phase::Finished => "The worker finished without a written response.".into(),
         Phase::Stopped => "Stopped before producing output.".into(),
         Phase::Failed => "No output. The worker failed (see the error above).".into(),
+        Phase::Disconnected => "Disconnected before a response was recorded.".into(),
+        Phase::Retained => "No response captured in this saved attempt.".into(),
         Phase::Unavailable => String::new(),
     }
 }
@@ -491,7 +577,7 @@ fn render(ui: &mut egui::Ui, snapshot: &Snapshot, task_expanded: bool, agent_id:
     ui.add(
         egui::Label::new(
             RichText::new(
-                "Read-only view inside Software Factory. Inspecting never switches chats, approves, answers or runs actions.",
+                "Inspecting never switches chats, answers approvals, or runs actions. Public messages and tool outcomes only; raw arguments and tool payloads are withheld.",
             )
             .size(11.0)
             .color(colors.dim),
@@ -561,9 +647,17 @@ fn render(ui: &mut egui::Ui, snapshot: &Snapshot, task_expanded: bool, agent_id:
 
     section(ui, "Output");
     card(ui, colors.surface, colors.border, |ui| {
+        for e in &snapshot.entries {
+            ui.label(theme::caption(ui, &e.role));
+            if e.role == "Worker" {
+                contained_markdown(ui, &e.text);
+            } else {
+                ui.label(&e.text);
+            }
+        }
         if let Some(output) = &snapshot.output {
             contained_markdown(ui, output);
-        } else {
+        } else if snapshot.entries.is_empty() {
             ui.add(
                 egui::Label::new(
                     RichText::new(empty_output(snapshot))
@@ -574,12 +668,7 @@ fn render(ui: &mut egui::Ui, snapshot: &Snapshot, task_expanded: bool, agent_id:
             );
         }
     });
-    if let Some(activity) = &snapshot.activity {
-        ui.add_space(6.0);
-        ui.add(egui::Label::new(RichText::new(activity).size(11.5).color(colors.muted)).wrap());
-    }
-
-    section(ui, "Task");
+    section(ui, "Public assignment");
     card(ui, colors.surface, colors.border, |ui| {
         if snapshot.task.trim().is_empty() {
             ui.label(

@@ -2,8 +2,11 @@
 //! operating model (Executable Intent, Shared Engineering Context, Adaptive 8-Capability
 //! Orchestration, Governed Execution, Continuous Evaluation & Assurance, Observability & Control).
 pub mod assurance;
+pub mod attachments;
 pub mod context;
+pub mod conversations;
 pub mod governance;
+pub mod handoffs;
 pub mod intent;
 pub mod orchestrator;
 pub mod telemetry;
@@ -33,6 +36,9 @@ const MAX_AUDIT_EVENTS: usize = 500;
 pub struct FactoryStore {
     #[serde(default = "default_version")]
     pub version: u32,
+    /// Markdown guidance only. Never consulted by execution or permission gates.
+    #[serde(default = "context::default_worker_brief")]
+    pub default_worker_brief: String,
     #[serde(default = "builtin_blueprints")]
     pub blueprints: Vec<Blueprint>,
     #[serde(default)]
@@ -47,6 +53,8 @@ pub struct FactoryStore {
     pub triggers: triggers::TriggerConfig,
     #[serde(default)]
     pub audit: Vec<AuditEvent>,
+    #[serde(default)]
+    pub conversations: conversations::Conversations,
 }
 
 fn default_version() -> u32 {
@@ -57,6 +65,7 @@ impl Default for FactoryStore {
     fn default() -> Self {
         Self {
             version: SCHEMA_VERSION,
+            default_worker_brief: context::default_worker_brief(),
             blueprints: builtin_blueprints(),
             intents: Vec::new(),
             runs: Vec::new(),
@@ -64,6 +73,7 @@ impl Default for FactoryStore {
             policy: GovernancePolicy::default(),
             triggers: triggers::TriggerConfig::default(),
             audit: Vec::new(),
+            conversations: Default::default(),
         }
     }
 }
@@ -80,6 +90,12 @@ pub fn default_store_dir() -> Option<PathBuf> {
 }
 
 impl FactoryStore {
+    /// All intake paths freeze the same Factory guidance at creation, never at dispatch.
+    pub fn insert_new_intent(&mut self, mut intent: Intent) {
+        intent.factory_default_brief = Some(self.default_worker_brief.clone());
+        self.intents.insert(0, intent);
+    }
+
     pub fn load_from(dir: &Path) -> Result<Self, String> {
         let path = dir.join("state.json");
         let raw = match fs::read(&path) {
@@ -99,6 +115,7 @@ impl FactoryStore {
         // Launch authority is window-local. In particular, never replay old trigger
         // queues (whose persisted state did not distinguish auto-launch from draft).
         for intent in &mut store.intents {
+            attachments::validate(&intent.attachments)?;
             if intent.status == IntentStatus::Queued {
                 intent.status = IntentStatus::Draft;
             }
@@ -113,9 +130,26 @@ impl FactoryStore {
         let tmp = dir.join(format!("state.{}.tmp", uuid::Uuid::new_v4()));
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| format!("Cannot encode factory state: {e}"))?;
-        fs::write(&tmp, bytes).map_err(|e| format!("Cannot write factory temp state: {e}"))?;
-        fs::rename(&tmp, dir.join("state.json"))
-            .map_err(|e| format!("Cannot finalize factory state: {e}"))
+        // State may contain private worker-readable excerpts. Publish only a complete, private file.
+        use std::io::Write;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = options
+            .open(&tmp)
+            .map_err(|e| format!("Cannot create Factory state: {e}"))?;
+        let result = out.write_all(&bytes).and_then(|()| out.sync_all());
+        drop(out);
+        result
+            .and_then(|()| fs::rename(&tmp, dir.join("state.json")))
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("Cannot save Factory state: {e}")
+            })
     }
 
     pub fn ensure_builtins(&mut self) {
@@ -277,6 +311,18 @@ impl FactoryStore {
         intent_id: Option<String>,
         capability: Option<Capability>,
     ) {
+        let kind = kind.into();
+        let label = attachments::audit_label(&kind);
+        let summary = if let Some(label) = label
+            && intent_id.as_ref().is_some_and(|id| {
+                self.intents
+                    .iter()
+                    .any(|i| &i.id == id && !i.attachments.is_empty())
+            }) {
+            format!("{label} · see the task record for details.")
+        } else {
+            summary.into()
+        };
         self.audit.push(AuditEvent {
             id: format!("ev-{}", &uuid::Uuid::new_v4().to_string()[..8]),
             timestamp: now_secs(),
@@ -284,8 +330,8 @@ impl FactoryStore {
             intent_id,
             capability,
             actor,
-            kind: kind.into(),
-            summary: summary.into(),
+            kind,
+            summary,
         });
         if self.audit.len() > MAX_AUDIT_EVENTS {
             let drain = self.audit.len() - MAX_AUDIT_EVENTS;
@@ -350,6 +396,8 @@ impl FactoryStore {
         r1.stages[6].status = StageStatus::WaitingHuman;
         r1.total_cost_usd = 1.68;
         r1.evidence = EvidencePack {
+            frozen_checks:Some(i1.executable_checks()),
+            git_candidate: None,
             checks: vec![
                 CheckEvidence {
                     id: "AC-1".into(),
@@ -751,7 +799,12 @@ mod tests {
             changes_requested: false,
             fingerprint: "ci:unit-tests".into(),
         };
+        store.default_worker_brief = "PR guidance".into();
         let first = triggers::handle_pr_signal(&mut store, &pr_sig, 2000).unwrap();
+        assert_eq!(
+            store.intents[0].factory_default_brief.as_deref(),
+            Some("PR guidance")
+        );
         assert!(first.auto_launch);
         assert_eq!(store.intents.len(), 1);
         assert!(store.intents[0].title.contains("PR #1067"));
@@ -786,7 +839,12 @@ mod tests {
             output_excerpt: "CVE-2026-9999 detected in openssl".into(),
             fired_at: 3000,
         };
+        store.default_worker_brief = "Job guidance".into();
         let sched = triggers::handle_scheduled_signal(&mut store, &job_sig, 3000).unwrap();
+        assert_eq!(
+            store.intents[0].factory_default_brief.as_deref(),
+            Some("Job guidance")
+        );
         assert!(!sched.auto_launch);
         assert_eq!(store.intents.len(), 2);
         assert_eq!(store.intents[0].blueprint_id, "security-remediation");
@@ -816,7 +874,9 @@ mod tests {
 
         let mut jira_in_progress = jira_todo;
         jira_in_progress.status = "In Progress".into();
+        store.default_worker_brief.clear();
         let jira_out = triggers::handle_jira_signal(&mut store, &jira_in_progress, 4010).unwrap();
+        assert_eq!(store.intents[0].factory_default_brief.as_deref(), Some(""));
         assert!(jira_out.auto_launch);
         assert_eq!(store.intents.len(), 3);
         assert_eq!(

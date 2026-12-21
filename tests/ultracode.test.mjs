@@ -40,6 +40,18 @@ async function host(readonly = false, taskRole = '') {
   await events.get('session_start')({}, ctx);
   return { tools, commands, events, statuses, messages, requests, ctx, ULTRACODE_GUIDANCE, active: () => active };
 }
+test('Factory Q&A claims a live nonce and calls only the pinned registry model, without a stage turn or tools', async()=>{
+  const h=await host(true), run=h.commands.get('pui-factory-question-v1').handler;
+  const nonce='aabbccdd-0000-4000-8000-010203040506', calls=[];
+  h.ctx.model={provider:'stub',id:'chosen'};
+  h.ctx.sessionManager={getBranch(){throw Error('must not read session transcript')}};
+  h.ctx.ui.input=async(label,key)=>{assert.equal(label,'Pui Factory question v1');assert.equal(key,nonce);return JSON.stringify({model:'stub/chosen',question:'What changed?',record:'Public result'})};
+  h.ctx.modelRegistry.complete=async(...args)=>{calls.push(args);return {stopReason:'stop',content:[{type:'thinking',thinking:'PRIVATE'},{type:'text',text:'Provider answer'},{type:'toolCall',arguments:'NEVER_EXECUTE'}]}};
+  await run(nonce,h.ctx);assert.equal(calls.length,1);assert.equal(calls[0][0],h.ctx.model);assert.deepEqual(JSON.parse(calls[0][1].messages[0].content),{question:'What changed?',record:'Public result'});assert.equal(calls[0][1].tools,undefined);assert.ok(calls[0][2].signal);assert.equal(calls[0][2].sessionId,nonce);
+  assert.deepEqual(JSON.parse(h.statuses.at(-1)[1]),{nonce,model:'stub/chosen',text:'Provider answer',truncated:false});assert.equal(h.messages.length,0);
+  h.ctx.model.id='replacement';await run(nonce,h.ctx);assert.equal(calls.length,1);assert.deepEqual(JSON.parse(h.statuses.at(-1)[1]),{nonce,failed:true});
+  h.ctx.ui.input=async()=> 'null';await run(nonce,h.ctx);assert.equal(calls.length,1);assert.equal(h.messages.length,0);
+});
 test('native Settings forwards the classifier override without changing the conversation model',async()=>{
   const h=await host();
   const candidate={id:'flash',name:'Flash',provider:'google',input:['text'],contextWindow:32000,maxTokens:1024,cost:{input:0.1,output:0.4}};

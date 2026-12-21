@@ -374,6 +374,10 @@ fn main() -> eframe::Result {
                 options.demo_automation = true;
             }
             "--demo-factory"
+            | "--demo-factory=interrupted"
+            | "--demo-factory=chat"
+            | "--demo-factory=narrow"
+            | "--demo-factory=narrow-list"
             | "--demo-factory=queue"
             | "--demo-factory=context"
             | "--demo-factory=governance"
@@ -502,6 +506,11 @@ fn main() -> eframe::Result {
         }
     };
     chromium::prepare_application();
+    // Narrow viewports are a sample-only fixture, not a change to production minimums.
+    let narrow_factory = matches!(
+        options.demo_factory.as_deref(),
+        Some("narrow" | "narrow-list")
+    );
     let native = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(if options.demo_question_designs {
@@ -510,8 +519,16 @@ fn main() -> eframe::Result {
                 "Pui"
             })
             .with_icon(app_icon())
-            .with_inner_size([1480.0, 960.0])
-            .with_min_inner_size([860.0, 620.0])
+            .with_inner_size(if narrow_factory {
+                [510.0, 840.0]
+            } else {
+                [1480.0, 960.0]
+            })
+            .with_min_inner_size(if narrow_factory {
+                [390.0, 620.0]
+            } else {
+                [860.0, 620.0]
+            })
             .with_titlebar_shown(false)
             .with_title_shown(false)
             .with_fullsize_content_view(true),

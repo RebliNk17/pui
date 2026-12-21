@@ -68,6 +68,19 @@ impl ContextPack {
         Self {
             repo_key: repo.display().to_string(),
             policies: default_policies_template(),
+            architecture: starter_architecture(),
+            capability_recipes: Capability::ALL
+                .into_iter()
+                .map(|cap| {
+                    (
+                        cap,
+                        CapabilityRecipe {
+                            instructions: starter_stage(cap).into(),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
             ..Default::default()
         }
     }
@@ -97,6 +110,14 @@ impl ContextPack {
     /// every factory capability prompt so knowledge compounds across runs.
     pub fn compile_prompt_bundle(&self, capability: Capability, max_chars: usize) -> String {
         let mut out = String::new();
+        // Reserve space for the requested stage before potentially long repository notes.
+        if let Some(recipe) = self.capability_recipes.get(&capability)
+            && !recipe.instructions.trim().is_empty()
+        {
+            out.push_str(&format!("## {} Capability Recipe\n", capability.label()));
+            out.push_str(recipe.instructions.trim());
+            out.push_str("\n\n");
+        }
         if !self.architecture.trim().is_empty() {
             out.push_str("## Shared Architecture Context\n");
             out.push_str(self.architecture.trim());
@@ -130,13 +151,6 @@ impl ContextPack {
                 ));
             }
             out.push('\n');
-        }
-        if let Some(recipe) = self.capability_recipes.get(&capability)
-            && !recipe.instructions.trim().is_empty()
-        {
-            out.push_str(&format!("## {} Capability Recipe\n", capability.label()));
-            out.push_str(recipe.instructions.trim());
-            out.push_str("\n\n");
         }
         truncate_utf8(&out, max_chars)
     }
@@ -210,6 +224,46 @@ struct RepoContextMeta {
     default_checks: Vec<String>,
     #[serde(default)]
     capability_recipes: BTreeMap<Capability, CapabilityRecipe>,
+}
+
+/// Full Markdown is kept in the task; worker input is bounded independently.
+pub const BRIEF_PROMPT_LIMIT: usize = 8000;
+
+pub fn default_worker_brief() -> String {
+    "### Work from the brief\nRead the objective, acceptance criteria and supplied design documents before planning. Ask for clarification if they disagree.\n\n### Keep changes reviewable\n- Follow existing module boundaries and coding conventions.\n- Verify each acceptance criterion with a focused check.\n- Report files changed, check results and outstanding risks.".into()
+}
+
+pub fn starter_architecture() -> String {
+    "### Repository topology\nDescribe the modules, their boundaries and public interfaces. Record where task state belongs and which components present it.".into()
+}
+
+pub fn starter_stage(cap: Capability) -> &'static str {
+    match cap {
+        Capability::Understand => {
+            "Read the brief and supplied design documents. Identify assumptions, missing inputs and acceptance criteria."
+        }
+        Capability::Plan => {
+            "Break the objective into verifiable steps. Name the files and checks for each step."
+        }
+        Capability::Design => {
+            "Follow the supplied HLD and LLD. Record trade-offs and ask before changing a public interface."
+        }
+        Capability::Build => {
+            "Keep domain logic separate from presentation. Follow existing conventions and add tests for changed behavior."
+        }
+        Capability::Evaluate => {
+            "Evaluate the frozen candidate against each acceptance criterion. Report exact results and unmet requirements."
+        }
+        Capability::Secure => {
+            "Review the changed code for exposed credentials, access-control mistakes and protected-path changes. Report specific findings."
+        }
+        Capability::Release => {
+            "Release only the verified candidate. Keep approval tied to that candidate and request separate consent for a push."
+        }
+        Capability::Operate => {
+            "Observe post-release checks and document regressions. Never repeat a host action with an unknown outcome."
+        }
+    }
 }
 
 pub fn default_policies_template() -> String {

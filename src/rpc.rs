@@ -41,7 +41,20 @@ enum Control {
     WriteFailed(String),
 }
 
+/// Process-local identity for the current RPC session. Cloning this token never
+/// keeps the client, its channels, or its subprocess alive.
+#[derive(Clone, Default)]
+pub(crate) struct LocalSession(Arc<()>);
+
+impl LocalSession {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 pub struct Client {
+    local_session: Option<LocalSession>,
+    local_pid: Arc<std::sync::atomic::AtomicU32>,
     tx: Sender<Request>,
     control: Sender<Control>,
     pub events: Receiver<Event>,
@@ -58,6 +71,16 @@ pub fn pi_binary() -> PathBuf {
 }
 
 impl Client {
+    pub(crate) fn local_session(&self) -> Option<&LocalSession> {
+        self.local_session
+            .as_ref()
+            .filter(|_| self.worker.as_ref().is_some_and(|w| !w.is_finished()))
+    }
+    /// OS child identity observed by this supervisor. A missing PID is not proof of exit.
+    pub(crate) fn local_pid(&self) -> Option<u32> {
+        let pid = self.local_pid.load(Ordering::Acquire);
+        (pid > 0).then_some(pid)
+    }
     #[cfg(test)]
     pub(crate) fn stub() -> Self {
         Self::stub_with_events().0
@@ -88,6 +111,8 @@ impl Client {
         });
         (
             Self {
+                local_session: Some(LocalSession::default()),
+                local_pid: Default::default(),
                 tx,
                 control,
                 events,
@@ -133,6 +158,8 @@ impl Client {
             ctx.request_repaint();
         });
         Self {
+            local_session: None,
+            local_pid: Default::default(),
             tx,
             control,
             events,
@@ -152,6 +179,8 @@ impl Client {
         let (events_tx, events) = mpsc::channel();
         let cwd = cwd.to_path_buf();
         let session = session.map(Path::to_path_buf);
+        let local_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let worker_pid = local_pid.clone();
         let binary = pi_binary();
         let writer_tx = tx.clone();
         let (control, control_rx) = mpsc::channel();
@@ -159,6 +188,7 @@ impl Client {
         let worker = thread::spawn(move || {
             if let Err(error) = run(
                 &binary,
+                Some(&worker_pid),
                 &launch,
                 &cwd,
                 session.as_deref(),
@@ -175,6 +205,8 @@ impl Client {
             ctx.request_repaint();
         });
         Self {
+            local_session: Some(LocalSession::default()),
+            local_pid,
             tx,
             control,
             events,
@@ -191,12 +223,15 @@ impl Client {
         let (control, control_rx) = mpsc::channel();
         let writer_tx = tx.clone();
         let worker_control = control.clone();
+        let local_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let worker_pid = local_pid.clone();
         let worker = thread::spawn(move || {
             if let Err(error) = run(
                 Path::new(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/fixtures/pi-side-chat.py"
                 )),
+                Some(&worker_pid),
                 &Launch::default(),
                 Path::new(env!("CARGO_MANIFEST_DIR")),
                 None,
@@ -212,6 +247,8 @@ impl Client {
             let _ = events_tx.send(Event::Exited);
         });
         Self {
+            local_session: Some(LocalSession::default()),
+            local_pid,
             tx,
             control,
             events,
@@ -240,6 +277,16 @@ impl Client {
         self.enqueue(record).map(|_| ())
     }
     pub fn enqueue(&mut self, mut record: Value) -> Result<String, String> {
+        // A reused transport can switch away and back between scheduler ticks.
+        // Invalidate before sending even if the requested switch is later refused.
+        if self.local_session.is_some()
+            && matches!(
+                record["type"].as_str(),
+                Some("switch_session" | "new_session" | "fork" | "set_model" | "cycle_model")
+            )
+        {
+            self.local_session = Some(LocalSession::default());
+        }
         if record["type"] != "extension_ui_response" {
             let seq = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
             self.next_id = seq;
@@ -340,6 +387,7 @@ fn adapter_path() -> Result<PathBuf, String> {
 #[allow(clippy::too_many_arguments)]
 fn run(
     binary: &Path,
+    observed_pid: Option<&std::sync::atomic::AtomicU32>,
     launch: &Launch,
     cwd: &Path,
     session: Option<&Path>,
@@ -418,6 +466,9 @@ fn run(
             binary.display()
         )
     })?;
+    if let Some(pid) = observed_pid {
+        pid.store(child.id(), Ordering::Release);
+    }
     let stdin = child.stdin.take().ok_or("Missing Pi stdin")?;
     let stdout = child.stdout.take().ok_or("Missing Pi stdout")?;
     let stderr = child.stderr.take().ok_or("Missing Pi stderr")?;
@@ -741,6 +792,7 @@ else:
         let worker = thread::spawn(move || {
             let result = run(
                 Path::new("python3"),
+                None,
                 &launch,
                 Path::new(env!("CARGO_MANIFEST_DIR")),
                 None,
@@ -754,6 +806,8 @@ else:
             let _ = finished_tx.send(result);
         });
         let client = Client {
+            local_session: Some(LocalSession::default()),
+            local_pid: Default::default(),
             tx,
             control,
             events,
@@ -943,6 +997,7 @@ else:
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/fixtures/pi-rpc.py"
                 )),
+                None,
                 &Launch::default(),
                 Path::new(env!("CARGO_MANIFEST_DIR")),
                 None,
@@ -1008,6 +1063,8 @@ else:
         let (_events, rx) = mpsc::channel();
         let (control, _control_rx) = mpsc::channel();
         let client = Client {
+            local_session: Some(LocalSession::default()),
+            local_pid: Default::default(),
             tx,
             control,
             events: rx,

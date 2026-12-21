@@ -1,6 +1,6 @@
 //! Pui supervises independent Pi RPC processes; no second agent loop.
 use super::*;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 #[cfg(test)]
 mod comms_tests;
@@ -17,8 +17,27 @@ pub(super) enum FactoryWorkerOwner {
 pub(super) struct FactoryLaunchContext {
     pub source: String,
     pub pending_host_consent: Option<(usize, String)>,
+    pub lane: Option<crate::workspace::factory_candidate::Lane>,
+    pub candidate: Option<crate::workspace::factory_candidate::Candidate>,
+    pub release_plan: Option<factory::FactoryReleasePlan>,
+    authority: FactoryAuthority,
+}
+
+#[derive(Clone)]
+struct FactoryAuthority {
+    session: rpc::LocalSession,
+    session_id: Option<String>,
+    session_file: Option<String>,
     permission: settings::PermissionMode,
-    model: Option<String>,
+    provider: String,
+    model_id: String,
+    model: String,
+}
+
+impl FactoryLaunchContext {
+    pub(super) fn recovery_model(&self) -> Option<&str> {
+        Some(&self.authority.model)
+    }
 }
 
 pub(super) struct Node {
@@ -222,6 +241,8 @@ pub(super) struct Agents {
     /// Optional image/file attachments queued for a spawned worker's initial prompt
     /// (for example 2× / 3× parallel worktree attempts with attached screenshots).
     pub(super) task_images: BTreeMap<String, Vec<crate::media::Attachment>>,
+    /// Single-use dispatch tickets. Dropped as soon as the worker leaves the queue.
+    factory_queue: BTreeMap<String, (FactoryWorkerOwner, FactoryAuthority)>,
     pub(super) parked: BTreeMap<String, Chat>,
     recent_roots: std::collections::VecDeque<String>,
     pub active: String,
@@ -1740,56 +1761,219 @@ impl Pui {
         );
         true
     }
+    /// Resolve only this node's live chat. Never turn the foreground chat, a saved
+    /// session path, or even a matching PID into a replacement launch authority.
+    fn factory_source(&self, id: &str) -> Result<(&State, &rpc::LocalSession), String> {
+        let node = self
+            .agents
+            .nodes
+            .get(id)
+            .ok_or("Originating Factory chat is unavailable.")?;
+        let (state, client, connected, changing) = if id == self.agents.active {
+            (
+                &self.state,
+                self.client.as_ref(),
+                self.connected,
+                self.loading_chat
+                    || self.pending_session.is_some()
+                    || self.history_pending.is_some()
+                    || self.resource_reload.pending(),
+            )
+        } else {
+            let chat = self
+                .agents
+                .parked
+                .get(id)
+                .ok_or("Originating Factory chat is unavailable.")?;
+            (
+                &chat.state,
+                chat.client.as_ref(),
+                chat.connected,
+                chat.loading
+                    || chat.pending.is_some()
+                    || chat.history_pending.is_some()
+                    || chat.resource_reload.pending(),
+            )
+        };
+        let session = state.session_file.as_deref().map(Path::new);
+        if self.demo
+            || self.agents.exiting
+            || node.stopped
+            || node.cloud_host.is_some()
+            || !matches!(node.access.as_str(), "workspace" | "worktree")
+            || self.agent_settings(id).permission == settings::PermissionMode::Plan
+            || self.agents.permission_changes.contains_key(id)
+            || session.is_some_and(|s| {
+                self.cloud_session_meta.contains_key(s)
+                    || self.sync.error.is_some()
+                    || self.sync.peer(s)
+                    || self.sync.enabled() && !self.sync.owns(s)
+            })
+        {
+            return Err(
+                "Factory execution requires an owned, writable local chat outside Plan mode."
+                    .into(),
+            );
+        }
+        if !connected
+            || changing
+            || self
+                .model_default_pending
+                .as_ref()
+                .is_some_and(|(owner, request)| owner == id && request["type"] == "set_model")
+        {
+            return Err(
+                "Originating Factory chat is disconnected or its session or model is changing."
+                    .into(),
+            );
+        }
+        let token = client
+            .and_then(rpc::Client::local_session)
+            .ok_or("Originating Factory chat has no live local RPC connection.")?;
+        Ok((state, token))
+    }
+
     pub(super) fn factory_launch_context(
         &self,
         source: &str,
     ) -> Result<FactoryLaunchContext, String> {
-        let state = if source == self.agents.active {
-            &self.state
-        } else {
-            &self
-                .agents
-                .parked
-                .get(source)
-                .ok_or("Originating Factory chat is unavailable.")?
-                .state
-        };
-        let context = FactoryLaunchContext {
-            permission: self.agent_settings(source).permission,
+        let (state, token) = self.factory_source(source)?;
+        let (provider, model) = (state.provider.trim(), state.model.trim());
+        if provider.is_empty() || model.is_empty() {
+            return Err(
+                "Select a provider/model in the originating chat before starting Factory work."
+                    .into(),
+            );
+        }
+        Ok(FactoryLaunchContext {
             source: source.into(),
+            authority: FactoryAuthority {
+                session: token.clone(),
+                session_id: state.session_id.clone(),
+                session_file: state.session_file.clone(),
+                permission: self.agent_settings(source).permission,
+                provider: provider.to_owned(),
+                model_id: model.to_owned(),
+                model: format!("{provider}/{model}"),
+            },
             pending_host_consent: None,
-            model: (!state.provider.trim().is_empty() && !state.model.trim().is_empty())
-                .then(|| format!("{}/{}", state.provider.trim(), state.model.trim())),
-        };
-        self.factory_permission(&context)?;
-        Ok(context)
+            lane: None,
+            candidate: None,
+            release_plan: None,
+        })
+    }
+
+    pub(super) fn factory_originates_from(&self, id: &str, session: &Path) -> bool {
+        self.agents
+            .nodes
+            .get(id)
+            .is_some_and(|node| node.parent.is_none())
+            && self.factory_source(id).is_ok_and(|(state, _)| {
+                state.session_file.as_deref().map(Path::new) == Some(session)
+            })
+    }
+
+    fn factory_source_permission(
+        &self,
+        id: &str,
+        authority: &FactoryAuthority,
+    ) -> Result<settings::PermissionMode, String> {
+        let (state, token) = self.factory_source(id)?;
+        if !token.matches(&authority.session)
+            || state.session_file != authority.session_file
+            || state.session_id != authority.session_id
+        {
+            return Err(
+                "The originating Factory RPC session changed. No replacement session was used."
+                    .into(),
+            );
+        }
+        if state.provider.trim() != authority.provider || state.model.trim() != authority.model_id {
+            return Err("The originating provider/model changed. No model was substituted.".into());
+        }
+        let current = self.agent_settings(id).permission;
+        Ok(if current.rank() < authority.permission.rank() {
+            current
+        } else {
+            authority.permission
+        })
     }
 
     pub(super) fn factory_permission(
         &self,
         context: &FactoryLaunchContext,
     ) -> Result<settings::PermissionMode, String> {
-        let parent = self
-            .agents
-            .nodes
-            .get(&context.source)
-            .ok_or("Originating Factory chat is unavailable.")?;
-        let current = self.agent_settings(&context.source).permission;
-        if parent.stopped
-            || parent.cloud_host.is_some()
-            || parent.access == "read-only"
-            || current == settings::PermissionMode::Plan
-            || context.permission == settings::PermissionMode::Plan
+        self.factory_source_permission(&context.source, &context.authority)
+    }
+
+    pub(super) fn narrow_factory_permission(
+        &self,
+        context: &mut FactoryLaunchContext,
+    ) -> Result<(), String> {
+        context.authority.permission = self.factory_permission(context)?;
+        Ok(())
+    }
+
+    fn factory_dispatch_allowed(
+        &self,
+        node: &Node,
+        authority: &FactoryAuthority,
+    ) -> Result<(), String> {
+        use crate::factory::{
+            intent::IntentStatus,
+            orchestrator::{RunStatus, StageStatus},
+        };
+        let source = node
+            .parent
+            .as_deref()
+            .ok_or("Missing Factory worker parent.")?;
+        let mode = self.factory_source_permission(source, authority)?;
+        if self.factory.storage_blocked().is_some()
+            || node.model.as_deref() != Some(&authority.model)
+            || node.permission.is_none_or(|p| p.rank() > mode.rank())
+            || self.agent_settings(&node.id).permission.rank() > mode.rank()
         {
-            return Err(
-                "Factory execution requires a writable local chat outside Plan mode.".into(),
-            );
+            return Err("Originating chat no longer permits this Factory worker.".into());
         }
-        Ok(if current.rank() < context.permission.rank() {
-            current
-        } else {
-            context.permission
-        })
+        let valid = match &node.factory_owner {
+            Some(FactoryWorkerOwner::Stage { run_id, stage_idx }) => {
+                self.agents.factory_runs.get(run_id).is_some_and(|ctx| {
+                    ctx.source == source
+                        && ctx.authority.session.matches(&authority.session)
+                        && node
+                            .permission
+                            .is_some_and(|p| p.rank() <= ctx.authority.permission.rank())
+                }) && !self.factory.pending_host_runs.contains(run_id)
+                    && self
+                        .factory
+                        .store
+                        .runs
+                        .iter()
+                        .find(|run| &run.id == run_id)
+                        .is_some_and(|run| {
+                            run.status == RunStatus::Running
+                                && run.current_stage_idx == *stage_idx
+                                && run.pending_gate.is_none()
+                                && run.stages.get(*stage_idx).is_some_and(|s| {
+                                    s.status == StageStatus::Running
+                                        && s.agent_id.as_ref() == Some(&node.id)
+                                        && self.factory.store.policy.allows_stage(s.capability)
+                                })
+                                && self.factory.store.intents.iter().any(|i| {
+                                    i.id == run.intent_id
+                                        && i.status == IntentStatus::Running
+                                        && i.active_run_id.as_ref() == Some(run_id)
+                                })
+                        })
+            }
+            Some(FactoryWorkerOwner::Refiner) => {
+                self.factory.draft.refining_agent.as_ref() == Some(&node.id)
+            }
+            None => false,
+        };
+        valid
+            .then_some(())
+            .ok_or_else(|| "This Factory worker no longer owns an active assignment.".into())
     }
 
     pub(super) fn owns_factory_worker(&self, id: &str, owner: &FactoryWorkerOwner) -> bool {
@@ -1841,9 +2025,7 @@ impl Pui {
             _ => return Err("Invalid Factory worker access.".into()),
         };
         let source = context.source;
-        let resolved_model = context.model.ok_or(
-            "Select a provider/model in the originating chat before starting a Factory worker.",
-        )?;
+        let resolved_model = context.authority.model.clone();
         if let Some(required) = model_override
             .as_deref()
             .map(str::trim)
@@ -1862,7 +2044,7 @@ impl Pui {
         self.agents.next += 1;
         let id = format!("agent-{}", self.agents.next);
         let node = Node {
-            factory_owner: Some(owner),
+            factory_owner: Some(owner.clone()),
             id: id.clone(),
             parent: Some(source.clone()),
             name: name.into(),
@@ -1900,8 +2082,10 @@ impl Pui {
             parent_node.children.push(id.clone());
         }
         self.agents.parked.insert(id.clone(), chat);
-        // Kick off immediately instead of waiting for a later poll cycle.
-        self.start_waiting_agents();
+        // The caller must bind the stage/refiner to this ID before kicking the scheduler.
+        self.agents
+            .factory_queue
+            .insert(id.clone(), (owner, context.authority));
         self.ctx.request_repaint();
         Ok(id)
     }
@@ -2925,6 +3109,12 @@ impl Pui {
         if self.restoring_code() || self.agents.exiting {
             return;
         }
+        self.agents.factory_queue.retain(|id, _| {
+            self.agents
+                .nodes
+                .get(id)
+                .is_some_and(|n| !n.stopped && !n.settled)
+        });
         let mut running = self
             .agents
             .nodes
@@ -2999,19 +3189,21 @@ impl Pui {
                 continue;
             }
             let parent = node.parent.as_ref().unwrap();
-            if node.factory_owner.is_some() {
-                let mode = self.agent_settings(parent).permission;
-                if self
+            if node.factory_owner.is_some() || self.agents.factory_queue.contains_key(&id) {
+                let allowed = self
                     .agents
-                    .nodes
-                    .get(parent)
-                    .is_none_or(|n| n.stopped || n.access == "read-only")
-                    || mode == settings::PermissionMode::Plan
-                    || node.permission.is_some_and(|p| p.rank() > mode.rank())
-                {
+                    .factory_queue
+                    .remove(&id)
+                    .ok_or_else(|| "No live Factory dispatch ticket.".to_owned())
+                    .and_then(|(owner, authority)| {
+                        if node.factory_owner.as_ref() != Some(&owner) {
+                            return Err("Factory worker ownership changed before dispatch.".into());
+                        }
+                        self.factory_dispatch_allowed(node, &authority)
+                    });
+                if let Err(reason) = allowed {
                     let node = self.agents.nodes.get_mut(&id).unwrap();
-                    node.failure =
-                        Some("Originating chat no longer permits this Factory worker.".into());
+                    node.failure = Some(reason);
                     node.stopped = true;
                     node.settled = true;
                     node.status = "Blocked".into();

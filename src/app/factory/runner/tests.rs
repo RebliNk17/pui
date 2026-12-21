@@ -1,6 +1,9 @@
 //! No external work: real scheduler + stub Pi RPC, in-memory Factory, no host jobs.
 use super::*;
 use crate::app::settings::PermissionMode;
+mod fences;
+#[cfg(unix)]
+mod release;
 
 fn fixture() -> Pui {
     let mut app = Pui::new(
@@ -66,12 +69,30 @@ fn factory_starts_pinned_worker_and_consumes_settled_artifact_without_chat_mail(
     let (client, _, commands) = rpc::Client::stub_with_commands();
     app.client = Some(client);
     let run_id = run(&mut app, Capability::Understand);
-    // Navigation/model changes after intake do not silently change the worker's model.
+    // Navigation to a higher-permission chat with another model cannot lend its
+    // model, RPC client, or authority to the original (now parked) source.
+    let source = app.agents.active.clone();
+    let chat = app.take_chat();
+    app.agents.parked.insert(source.clone(), chat);
+    app.agents.active.clear();
+    let foreground = app.ensure_agent();
+    app.agents.nodes.get_mut(&foreground).unwrap().permission = Some(PermissionMode::Bypass);
+    app.state.provider = "other".into();
     app.state.model = "another".into();
+    app.connected = true;
+    let (other_client, _, other_commands) = rpc::Client::stub_with_commands();
+    app.client = Some(other_client);
     app.advance_factory_run(&run_id, false);
     let id = worker(&app, &run_id);
     let node = &app.agents.nodes[&id];
     assert!(!node.needs_report);
+    assert_eq!(node.parent.as_ref(), Some(&source));
+    assert_eq!(
+        app.factory_permission(&app.agents.factory_runs[&run_id])
+            .unwrap()
+            .key(),
+        "manual"
+    );
     let launch = node.launch.as_ref().expect("scheduler launched the worker");
     assert!(launch.readonly);
     assert!(
@@ -110,7 +131,12 @@ fn factory_starts_pinned_worker_and_consumes_settled_artifact_without_chat_mail(
         "Initial analysis"
     );
     assert_eq!(app.agent_mail_count(), 0);
-    assert!(commands.try_iter().all(|c| c["type"] != "prompt"));
+    assert!(
+        commands
+            .try_iter()
+            .chain(other_commands.try_iter())
+            .all(|c| c["type"] != "prompt")
+    );
 }
 
 #[test]
@@ -145,6 +171,130 @@ fn factory_slot_holds_until_capacity_is_free_and_rechecks_permissions() {
             .runs
             .iter()
             .all(|r| r.status == RunStatus::Failed)
+    );
+}
+
+#[test]
+fn stale_jira_poll_keeps_board_data_but_can_only_create_a_draft() {
+    let mut app = fixture();
+    let config = &mut app.factory.store.triggers.jira;
+    config.enabled = true;
+    config.auto_launch = true;
+    config.project_key = "QA".into();
+    let origin = app.factory_launch_context(&app.agents.active).unwrap();
+    app.client = Some(rpc::Client::stub());
+    app.handle_factory_host_result(HostJobResult::JiraPollDone {
+        cwd: "/fixture/repo".into(),
+        origin: Some(Box::new(origin)),
+        result: Ok(vec![(
+            crate::jira::Ticket {
+                key: "QA-1".into(),
+                url: "https://example.invalid/QA-1".into(),
+            },
+            crate::jira::Status {
+                summary: "A stale query".into(),
+                status: "In Progress".into(),
+                ..Default::default()
+            },
+        )]),
+    });
+    assert_eq!(app.factory.jira_board_tickets.len(), 1);
+    assert_eq!(app.factory.store.intents[0].status, IntentStatus::Draft);
+    assert!(app.factory.admissions.is_empty());
+    app.poll_factory();
+    assert!(app.factory.store.runs.is_empty());
+}
+
+#[test]
+fn changed_source_model_is_not_a_new_stage_launch_authority() {
+    let mut app = fixture();
+    let id = run(&mut app, Capability::Understand);
+    app.state.model = "another".into();
+    app.advance_factory_run(&id, false);
+    assert!(app.factory.store.runs[0].stages[0].agent_id.is_none());
+    assert!(
+        app.factory.store.runs[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("No model was substituted")
+    );
+    assert_eq!(app.agents.nodes.len(), 1);
+    assert!(app.factory.host_rx.is_empty());
+}
+
+#[test]
+fn saturated_stage_dequeue_checks_pinned_transport_source_and_current_assignment() {
+    for invalid in [
+        "disconnect",
+        "replacement",
+        "session",
+        "model",
+        "run removed",
+        "cancelled",
+        "stage reassigned",
+        "permission",
+        "storage",
+    ] {
+        let mut app = fixture();
+        app.prefs.agent_concurrency = 1;
+        let first = run(&mut app, Capability::Understand);
+        app.launch_capability_agent(&first, 0);
+        let blocker = worker(&app, &first);
+        assert!(app.agents.nodes[&blocker].launch.is_some());
+        let second = run(&mut app, Capability::Build);
+        app.launch_capability_agent(&second, 0);
+        let queued = worker(&app, &second);
+        assert!(app.agents.nodes[&queued].launch.is_none());
+        match invalid {
+            "disconnect" => app.connected = false,
+            "replacement" => app.client = Some(rpc::Client::stub()),
+            "session" => app.state.session_id = Some("reused".into()),
+            "model" => app.state.model = "another".into(),
+            "run removed" => {
+                app.agents.factory_runs.remove(&second);
+            }
+            "cancelled" => app.factory.store.runs[1].status = RunStatus::Cancelled,
+            "stage reassigned" => {
+                app.factory.store.runs[1].stages[0].agent_id = Some(blocker.clone())
+            }
+            "permission" => {
+                app.agents
+                    .nodes
+                    .get_mut(&app.agents.active)
+                    .unwrap()
+                    .permission = Some(PermissionMode::DontAsk)
+            }
+            _ => app.factory.storage_error = Some("Failed to save".into()),
+        }
+        app.stop_agent_tree(&blocker);
+        app.start_waiting_agents();
+        let node = &app.agents.nodes[&queued];
+        assert!(
+            node.launch.is_none() && node.stopped && node.failure.is_some(),
+            "{invalid}"
+        );
+        assert!(app.agents.parked[&queued].client.is_none());
+    }
+}
+
+#[test]
+fn queued_refiner_cannot_borrow_a_replacement_connection_in_an_unsaved_chat() {
+    let mut app = fixture();
+    app.prefs.agent_concurrency = 1;
+    let first = run(&mut app, Capability::Understand);
+    app.launch_capability_agent(&first, 0);
+    let blocker = worker(&app, &first);
+    app.factory.draft.raw_intake = "Synthetic intake".into();
+    app.start_intent_structuring();
+    let queued = app.factory.draft.refining_agent.clone().unwrap();
+    assert!(app.agents.nodes[&queued].launch.is_none());
+    app.client = Some(rpc::Client::stub());
+    app.stop_agent_tree(&blocker);
+    app.start_waiting_agents();
+    assert!(app.agents.nodes[&queued].stopped);
+    assert!(
+        app.agents.nodes[&queued].launch.is_none() && app.agents.parked[&queued].client.is_none()
     );
 }
 
@@ -205,7 +355,7 @@ fn factory_does_not_read_stop_or_replay_stale_workers_or_late_host_results() {
         app.cancel_factory_run(&id);
         app.handle_factory_host_result(HostJobResult::WorktreeReady {
             run_id: id,
-            result: Ok(("/stale".into(), "stale".into())),
+            result: Err("stale result".into()),
         });
         assert_eq!(app.factory.store.runs[0].status, RunStatus::Cancelled);
         assert!(app.factory.store.runs[0].worktree.is_none());
@@ -267,7 +417,10 @@ fn factory_disconnect_before_settle_does_not_accept_partial_verdict() {
     app.poll_other_agents();
     app.poll_background_tasks();
     app.poll_factory();
-    assert_eq!(app.factory.store.runs[0].status, RunStatus::NeedsHuman);
+    assert_eq!(app.factory.store.runs[0].status, RunStatus::Failed);
+    assert!(app.factory.store.runs[0].review_required);
+    assert!(app.factory.store.runs[0].stages[0].artifact.is_empty());
+    assert_eq!(app.factory.store.runs[0].repairs_used, 0);
     assert!(
         app.factory.store.runs[0].stages[0]
             .error

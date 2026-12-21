@@ -673,6 +673,8 @@ impl Pui {
                 app.open_automation();
             } else if let Some(tab) = options.demo_factory.as_deref() {
                 app.open_factory();
+                // Keep the native sample exhibit independent of session titles in the global sidebar.
+                app.prefs.hide_sidebar = true;
                 app.factory.tab = match tab {
                     "queue" => factory::FactoryTab::Queue,
                     "context" => factory::FactoryTab::Context,
@@ -680,6 +682,7 @@ impl Pui {
                     "audit" => factory::FactoryTab::Observability,
                     _ => factory::FactoryTab::Floor,
                 };
+                app.open_factory_desk_sample(tab);
             } else if options.demo_kanban {
                 app.demo_kanban_agents();
                 app.open_agents_board();
@@ -1484,6 +1487,7 @@ impl Pui {
                     }
                     self.resource_reload_record(&record);
                     self.completion_event(&record);
+                    self.observe_review_meter(&record);
                     self.agent_event(&record);
                     if record["type"] == "extension_ui_request"
                         && record["method"] == "input"
@@ -1510,6 +1514,9 @@ impl Pui {
                         continue;
                     }
                     if self.open_request(&record) {
+                        continue;
+                    }
+                    if self.factory_conversation_rpc(&record) {
                         continue;
                     }
                     if self.control_request(&record) {
@@ -1775,10 +1782,14 @@ impl Pui {
                 rpc::Event::Error(error) => {
                     self.attention_failure();
                     self.uncertain_deliveries();
-                    self.agent_failed(&error);
-                    self.state.error = Some(error);
+                    // A transport error after genuine settle is not a lost or failed review.
+                    if !self.factory_clean_settled_worker() {
+                        self.agent_failed(&error);
+                        self.state.error = Some(error);
+                    }
                 }
                 rpc::Event::Exited => {
+                    self.observe_review_exit();
                     self.attention_failure();
                     self.attention_observed = Default::default();
                     self.cancel_workflows_for(&self.agents.active.clone());

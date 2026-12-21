@@ -17,6 +17,8 @@ use std::{collections::HashMap, path::Path};
 mod admission;
 #[cfg(test)]
 mod admission_tests;
+mod conversation;
+mod demo_desk;
 mod inspector;
 mod runner;
 mod ui;
@@ -28,27 +30,22 @@ pub(in crate::app) enum FactoryTab {
     Queue,
     Context,
     Governance,
+    Automation,
     Observability,
+    DemoTools,
 }
 
+#[cfg(test)]
 impl FactoryTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Floor,
         Self::Queue,
         Self::Context,
         Self::Governance,
+        Self::Automation,
         Self::Observability,
+        Self::DemoTools,
     ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Floor => "Factory floor",
-            Self::Queue => "Intent queue",
-            Self::Context => "Context & capabilities",
-            Self::Governance => "Governance & assurance",
-            Self::Observability => "Observability & audit",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,6 +89,12 @@ pub(in crate::app) struct IntentDraft {
     pub source_session: Option<PathBuf>,
     pub target_repo: Option<PathBuf>,
     pub archive_source_session: bool,
+    proposal_origin: Option<String>,
+    follow_up_source: Option<String>,
+    from_session: bool,
+    pub attachments: Vec<crate::factory::attachments::Attachment>,
+    attachment_intake: ui::attachments::IntakeState,
+    pub design_rules: String,
     pub title: String,
     pub objective: String,
     pub constraints: String,
@@ -106,7 +109,6 @@ pub(in crate::app) struct IntentDraft {
     pub budget_usd: String,
     pub max_repairs: u8,
     pub open_pr: bool,
-    pub enable_autofix: bool,
     pub operate_command: String,
     pub error: Option<String>,
 }
@@ -126,10 +128,28 @@ impl IntentDraft {
             budget_usd: format!("{default_budget:.2}"),
             max_repairs: 2,
             open_pr: true,
-            enable_autofix: false,
             checks_lines: default_checks.join("\n"),
             ..Default::default()
         };
+    }
+
+    /// Explicit ticket selection fills blank fields only; it neither refines nor starts work.
+    fn fill_from_ticket(&mut self, ticket: &crate::jira::Ticket, details: &crate::jira::Status) {
+        self.trigger_ticket.clone_from(&ticket.key);
+        if self.title.trim().is_empty() {
+            self.title = if details.summary.trim().is_empty() {
+                ticket.key.clone()
+            } else {
+                format!("{}: {}", ticket.key, details.summary.trim())
+            };
+        }
+        if self.objective.trim().is_empty() {
+            self.objective = if details.description.trim().is_empty() {
+                details.summary.trim().to_owned()
+            } else {
+                details.description.trim().to_owned()
+            };
+        }
     }
 
     pub fn apply_structured(
@@ -257,23 +277,51 @@ impl BlueprintDraft {
     }
 }
 
+type CandidateChecks = (Vec<CheckEvidence>, DiffSummary, Vec<SecurityFinding>);
+#[derive(Clone)]
+pub(in crate::app) struct FactoryReleasePlan {
+    pub oid: String,
+    pub message: String,
+    pub target: Option<crate::workspace::push::Snapshot>,
+}
 pub(in crate::app) enum HostJobResult {
+    RecheckReview {
+        run_id: String,
+        stage_idx: usize,
+        checkpoint: Box<crate::factory::orchestrator::ReviewCheckpoint>,
+        mode: runner::RecoveryMode,
+        result: Result<crate::workspace::factory_candidate::Candidate, String>,
+    },
     WorktreeReady {
         run_id: String,
-        result: Result<(PathBuf, String), String>,
+        result: Result<crate::workspace::factory_candidate::Lane, String>,
+    },
+    CandidateReady {
+        run_id: String,
+        stage_idx: usize,
+        result: Result<crate::workspace::factory_candidate::Candidate, String>,
     },
     ChecksDone {
         run_id: String,
         stage_idx: usize,
-        checks: Vec<CheckEvidence>,
-        diff: DiffSummary,
-        findings: Vec<SecurityFinding>,
+        manifest: Vec<(String, String)>,
+        result: Result<CandidateChecks, String>,
+    },
+    ReviewChecked {
+        run_id: String,
+        stage_idx: usize,
+        artifact: String,
+        result: Result<(), String>,
+    },
+    ReleasePlanReady {
+        run_id: String,
+        stage_idx: usize,
+        result: Result<FactoryReleasePlan, String>,
     },
     ReleaseDone {
         run_id: String,
         stage_idx: usize,
-        enable_autofix: bool,
-        result: Result<(String, Option<String>), String>,
+        result: Result<String, String>,
     },
     OperateDone {
         run_id: String,
@@ -281,7 +329,7 @@ pub(in crate::app) enum HostJobResult {
         evidence: CheckEvidence,
     },
     JiraPollDone {
-        source: String,
+        origin: Option<Box<agents::FactoryLaunchContext>>,
         cwd: PathBuf,
         result: Result<Vec<(crate::jira::Ticket, crate::jira::Status)>, String>,
     },
@@ -293,14 +341,16 @@ pub(in crate::app) enum ContextEditorMode {
     Visual,
     Split,
     Markdown,
+    Preview,
 }
 
 impl ContextEditorMode {
-    pub const ALL: [Self; 3] = [Self::Visual, Self::Split, Self::Markdown];
+    pub const ALL: [Self; 4] = [Self::Visual, Self::Markdown, Self::Split, Self::Preview];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Visual => "Visual",
+            Self::Visual => "Edit",
+            Self::Preview => "Preview",
             Self::Split => "Split",
             Self::Markdown => "Markdown",
         }
@@ -311,6 +361,8 @@ pub(in crate::app) struct Factory {
     pub open: bool,
     pub tab: FactoryTab,
     pub floor_kanban: bool,
+    desk: ui::desk::DeskState,
+    handbook: ui::handbook::Handbook,
     pub arch_editor_mode: ContextEditorMode,
     pub policies_editor_mode: ContextEditorMode,
     pub filter: QueueFilter,
@@ -339,12 +391,15 @@ pub(in crate::app) struct Factory {
     // the sender exits without producing a result.
     host_rx: Vec<(Option<String>, Receiver<HostJobResult>)>,
     pub pending_host_runs: std::collections::BTreeSet<String>,
+    // Only observations from the managed worker transport; never trust agent text as a usage receipt.
+    review_transport_lost: std::collections::BTreeSet<String>,
     pub jira_poll_in_flight: bool,
     pub last_jira_poll: Option<std::time::Instant>,
     pub jira_board_tickets: Vec<(crate::jira::Ticket, crate::jira::Status)>,
     pub jira_board_error: Option<String>,
     /// Transient in-Factory worker inspector target (not persisted).
     pub inspector: Option<inspector::FactoryInspector>,
+    conversation: conversation::ConversationUi,
 }
 
 impl Default for Factory {
@@ -353,6 +408,8 @@ impl Default for Factory {
             open: false,
             tab: FactoryTab::Floor,
             floor_kanban: true,
+            desk: ui::desk::DeskState::default(),
+            handbook: Default::default(),
             arch_editor_mode: ContextEditorMode::Visual,
             policies_editor_mode: ContextEditorMode::Visual,
             filter: QueueFilter::All,
@@ -378,11 +435,13 @@ impl Default for Factory {
             exported_report_path: None,
             host_rx: Vec::new(),
             pending_host_runs: std::collections::BTreeSet::new(),
+            review_transport_lost: Default::default(),
             jira_poll_in_flight: false,
             last_jira_poll: None,
             jira_board_tickets: Vec::new(),
             jira_board_error: None,
             inspector: None,
+            conversation: Default::default(),
         }
     }
 }
@@ -433,6 +492,7 @@ impl Factory {
         if self.storage_blocked().is_some() {
             return;
         }
+        self.store.latch_task_links();
         if let Some(dir) = &self.store_dir
             && let Err(err) = self.store.save_to(dir)
         {
@@ -456,7 +516,10 @@ impl Factory {
             .iter()
             // A run waiting for approval keeps its lane: resuming it must not
             // exceed the limit after another intent has been admitted.
-            .filter(|r| matches!(r.status, RunStatus::Running | RunStatus::NeedsHuman))
+            .filter(|r| {
+                r.unresolved_worker
+                    || matches!(r.status, RunStatus::Running | RunStatus::NeedsHuman)
+            })
             .count()
     }
 }
@@ -605,6 +668,7 @@ impl Pui {
         if let Some(ticket) = digest.detected_ticket {
             self.factory.draft.trigger_ticket = ticket;
         }
+        self.factory.draft.from_session = true;
         self.factory.draft.source_session = path.clone();
         self.factory.draft.target_repo = Some(target_repo);
         self.factory.draft.archive_source_session = path.is_some();
@@ -653,12 +717,16 @@ impl Pui {
             now,
         );
         intent.constraints = self.factory.draft.constraints.trim().to_owned();
+        if self.factory.draft.attachment_intake.busy() {
+            return Err("Wait for attachment intake before submitting.".into());
+        }
+        intent.attachments = self.factory.draft.attachments.clone();
+        intent.design_rules = self.factory.draft.design_rules.trim().to_owned();
         intent.non_goals = self.factory.draft.non_goals.trim().to_owned();
         intent.risk_tier = self.factory.draft.risk_tier;
         intent.autonomy = self.factory.draft.autonomy;
         intent.max_repairs = self.factory.draft.max_repairs;
         intent.open_pr_on_release = self.factory.draft.open_pr;
-        intent.enable_pr_autofix = self.factory.draft.enable_autofix;
         if !self.factory.draft.operate_command.trim().is_empty() {
             intent.operate_command = Some(self.factory.draft.operate_command.trim().to_owned());
         }
@@ -711,12 +779,80 @@ impl Pui {
             }
         }
         intent.validate()?;
+        // Record source kind, not a potentially confidential intake transcript or session path.
+        intent.from_session = self.factory.draft.from_session;
+        if let Some(source) = &self.factory.draft.follow_up_source {
+            let repo = self
+                .factory
+                .draft
+                .target_repo
+                .as_deref()
+                .ok_or("Source repository unavailable.")?;
+            if !repo.is_dir()
+                || std::fs::canonicalize(&intent.repo).ok().as_deref() != Some(repo)
+                || !self.factory.store.intents.iter().any(|i| {
+                    &i.id == source && std::fs::canonicalize(&i.repo).ok().as_deref() == Some(repo)
+                })
+            {
+                return Err("The follow-up source or repository changed. Nothing queued.".into());
+            }
+            intent.follow_up_of = Some(source.clone());
+        }
+        if let Some(origin) = &self.factory.draft.proposal_origin {
+            let turn = self
+                .factory
+                .store
+                .conversations
+                .turns
+                .iter()
+                .find(|t| &t.id == origin && t.created_task.is_none() && t.proposal.is_some())
+                .ok_or("This proposal was already submitted or is no longer available.")?;
+            if turn.tasks.len() > 1
+                || turn.repo.is_none()
+                || std::fs::canonicalize(&intent.repo).ok() != turn.repo
+                || turn.tasks.iter().any(|id| {
+                    !self
+                        .factory
+                        .store
+                        .intents
+                        .iter()
+                        .any(|i| &i.id == id && std::fs::canonicalize(&i.repo).ok() == turn.repo)
+                })
+            {
+                return Err(
+                    "The proposal’s source repository or task changed. Nothing queued.".into(),
+                );
+            }
+            intent.follow_up_of = turn.tasks.first().cloned();
+        }
         let source = self.ensure_agent();
+        if self.factory.store.intents.iter().any(|i| i.id == intent.id) {
+            return Err("Task identity collision. Submit again to generate a new task ID.".into());
+        }
         self.admit_factory_intent(&intent.id, &source)?;
+        if let Err(e) = crate::factory::attachments::save_originals(
+            self.factory.store_dir.as_deref(),
+            &mut intent,
+        ) {
+            self.factory.admissions.remove(&intent.id);
+            return Err(e);
+        }
         intent.status = IntentStatus::Queued;
         let id = intent.id.clone();
         let title = intent.title.clone();
-        self.factory.store.intents.insert(0, intent);
+        let previous_audit = self.factory.store.audit.clone();
+        self.factory.store.insert_new_intent(intent);
+        if let Some(origin) = self.factory.draft.proposal_origin.as_ref()
+            && let Some(turn) = self
+                .factory
+                .store
+                .conversations
+                .turns
+                .iter_mut()
+                .find(|t| &t.id == origin)
+        {
+            turn.created_task = Some(id.clone());
+        }
         self.factory.store.record_audit(
             AuditActor::Human,
             "intent_created",
@@ -730,6 +866,24 @@ impl Pui {
         self.factory.persist();
         if let Some(reason) = self.factory.storage_blocked().map(str::to_owned) {
             self.factory.admissions.remove(&id);
+            self.factory.store.intents.retain(|i| i.id != id);
+            self.factory.store.audit = previous_audit;
+            if let Some(t) = self
+                .factory
+                .store
+                .conversations
+                .turns
+                .iter_mut()
+                .find(|t| t.created_task.as_ref() == Some(&id))
+            {
+                t.created_task = None;
+            }
+            if !self.factory.draft.attachments.is_empty()
+                && let Some(dir) = &self.factory.store_dir
+            {
+                crate::factory::attachments::remove_originals(dir, &id)
+                    .map_err(|e| format!("{reason} {e}"))?;
+            }
             return Err(reason);
         }
         let source_to_archive = self
@@ -740,6 +894,8 @@ impl Pui {
             .flatten();
         self.factory.draft.open = false;
         self.factory.draft.error = None;
+        self.factory.draft.attachments.clear();
+        self.factory.draft.attachment_intake = Default::default();
         self.factory.draft.source_session = None;
         self.factory.draft.target_repo = None;
         self.factory.draft.archive_source_session = false;
@@ -753,6 +909,8 @@ impl Pui {
             self.start_factory_run_for_intent(&id);
         }
         self.factory.persist();
+        self.factory.desk.select_linked_task(&id);
+        self.factory.tab = FactoryTab::Floor;
         Ok(id)
     }
 }

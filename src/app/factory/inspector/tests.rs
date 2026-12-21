@@ -4,7 +4,7 @@ use crate::app::settings::PermissionMode;
 use crate::factory::intent::{Capability, Intent, IntentStatus};
 use crate::factory::orchestrator::FactoryRun;
 
-fn fixture() -> Pui {
+pub(in crate::app::factory) fn fixture() -> Pui {
     let mut app = Pui::new(
         &eframe::CreationContext::_new_kittest(egui::Context::default()),
         crate::Options {
@@ -28,7 +28,7 @@ fn fixture() -> Pui {
     app
 }
 
-fn stage_run(app: &mut Pui) -> (String, String) {
+pub(in crate::app::factory) fn stage_run(app: &mut Pui) -> (String, String) {
     let mut blueprint = crate::factory::intent::builtin_blueprints().remove(0);
     blueprint.capabilities = vec![Capability::Understand];
     let mut intent = Intent::new(
@@ -130,8 +130,12 @@ fn stage_inspect_stays_in_factory_and_renders_styled_task_and_output() {
         mode.apply(&ctx);
         let root = app.agents.active.clone();
         let (run_id, aid) = stage_run(&mut app);
-        app.agents.nodes.get_mut(&aid).unwrap().task =
-            "# Factory Brief\n\nInspect `webhooks.rs` and **report** risks.".into();
+        app.agents
+            .nodes
+            .get_mut(&aid)
+            .unwrap()
+            .task
+            .push_str("\nPRIVATE_BOOTSTRAP_DO_NOT_DISPLAY");
         app.agents
             .parked
             .get_mut(&aid)
@@ -165,15 +169,21 @@ fn stage_inspect_stays_in_factory_and_renders_styled_task_and_output() {
             "actual live status shown: {shown:?}"
         );
         assert!(
-            shown.iter().any(|(t, _)| t == "Factory Brief"),
-            "task heading styled: {shown:?}"
+            shown
+                .iter()
+                .any(|(t, r)| t == "Webhook retries" && r.left() > 900.)
+                && shown
+                    .iter()
+                    .any(|(t, r)| t == "Webhook retries" && r.left() < 600.)
+                && !has(&shown, "PRIVATE_BOOTSTRAP_DO_NOT_DISPLAY"),
+            "Public assignment is styled in the right pane alongside its source task; the full worker prompt is never rendered: {shown:?}"
         );
         assert!(
             shown.iter().any(|(t, _)| t == "Findings"),
             "output heading styled"
         );
         assert!(
-            !has(&shown, "### Findings") && !has(&shown, "# Factory Brief"),
+            !has(&shown, "### Findings") && !has(&shown, "# Webhook retries"),
             "no raw Markdown"
         );
         assert!(has(&shown, "Cancel run…"));
@@ -326,6 +336,60 @@ fn waiting_queued_and_unavailable_states_never_approve_or_route() {
         "non-owned worker is never opened"
     );
     assert!(app.factory.error.is_some());
+}
+
+#[test]
+fn chat_header_and_narrow_keyboard_back_preserve_the_task_and_factories_draft() {
+    let mut app = fixture();
+    let ctx = app.ctx.clone();
+    theme::install(&ctx);
+    let (_, aid) = stage_run(&mut app);
+    let root = app.agents.active.clone();
+    let shown = click(&ctx, &mut app, "Chat with Factory");
+    assert!(has(&shown, "Factory orchestrator") && has(&shown, "Inspect worker"));
+    let task = app.factory.desk.selected.clone();
+    app.factory.draft.title = "untouched".into();
+    let key = app.root_address(&app.factory.store.runs[0], 0).unwrap();
+    app.open_address(key);
+    let narrow = |app: &mut Pui, events| {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(390., 844.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.factory_panel(ctx),
+        );
+        let mut out = Vec::new();
+        for s in &output.shapes {
+            texts(&s.shape, &mut out)
+        }
+        out
+    };
+    let shown = narrow(&mut app, vec![]);
+    assert!(has(&shown, "Worker conversation"));
+    assert!(
+        !has(&shown, "Connect tasks…") && !shown.iter().any(|(t, _)| t == "Software Factory"),
+        "narrow view does not leave underlying task actions active"
+    );
+    let shown = narrow(
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(app.factory.inspector.is_none() && has(&shown, "Software Factory"));
+    assert_eq!(app.factory.desk.selected, task);
+    assert_eq!(app.factory.draft.title, "untouched");
+    assert_eq!(app.agents.active, root);
+    assert!(!app.agents.nodes[&aid].stopped);
 }
 
 #[test]

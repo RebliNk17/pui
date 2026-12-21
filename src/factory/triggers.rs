@@ -396,7 +396,7 @@ pub fn handle_jira_signal(
     }
 
     let intent_id = intent.id.clone();
-    store.intents.insert(0, intent);
+    store.insert_new_intent(intent);
     store.record_audit(
         AuditActor::System,
         "trigger_jira_enqueued",
@@ -497,7 +497,7 @@ pub fn handle_pr_signal(
     }
 
     let intent_id = intent.id.clone();
-    store.intents.insert(0, intent);
+    store.insert_new_intent(intent);
     store.record_audit(
         AuditActor::System,
         "trigger_pr_enqueued",
@@ -586,7 +586,7 @@ pub fn handle_scheduled_signal(
     }
 
     let intent_id = intent.id.clone();
-    store.intents.insert(0, intent);
+    store.insert_new_intent(intent);
     store.record_audit(
         AuditActor::System,
         "trigger_scheduled_enqueued",

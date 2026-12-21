@@ -1,0 +1,238 @@
+//! Interact with the real task desk; test the selected intent, not a renderer surrogate.
+use super::*;
+fn frame(ctx: &egui::Context, app: &mut Pui, w: f32, events: Vec<egui::Event>) -> egui::FullOutput {
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, 1000.),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ctx| app.factory_panel(ctx),
+    )
+}
+fn pos(out: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+    out.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.job.text == text => Some(t.pos + t.galley.size() * 0.5),
+        _ => None,
+    })
+}
+fn click(ctx: &egui::Context, app: &mut Pui, w: f32, text: &str) {
+    let out = frame(ctx, app, w, vec![]);
+    let p = pos(&out, text).unwrap_or_else(|| panic!("Missing {text:?}"));
+    for pressed in [true, false] {
+        frame(
+            ctx,
+            app,
+            w,
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+}
+#[test]
+fn native_task_selection_renders_only_the_matching_intent_and_preserves_narrow_list() {
+    for (w, mode) in [(1220., theme::Theme::Dark), (390., theme::Theme::Light)] {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut p = Pui::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            crate::Options {
+                demo: true,
+                ..Default::default()
+            },
+        );
+        p.open_factory();
+        mode.apply(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let i = Intent::new(
+            "Unique draft",
+            "Only this draft objective",
+            "/fixture".into(),
+            "feature-delivery",
+            1,
+        );
+        let id = i.id.clone();
+        p.factory.store.intents.push(i);
+        frame(&ctx, &mut p, w, vec![]);
+        click(&ctx, &mut p, w, "Unique draft");
+        let out = frame(&ctx, &mut p, w, vec![]);
+        assert_eq!(p.factory.desk.selected.as_ref(), Some(&id));
+        assert!(p.factory.selected_run.is_none());
+        assert!(pos(&out, "Only this draft objective").is_some());
+        assert!(pos(&out, "No run evidence for this task yet.").is_some());
+        if w < 720. {
+            click(&ctx, &mut p, w, "‹ Task list");
+            assert!(!p.factory.desk.detail_open);
+            assert_eq!(p.factory.desk.selected.as_deref(), Some(id.as_str()));
+        }
+        let search = ui_key(egui::Key::Slash);
+        frame(&ctx, &mut p, w, vec![search, egui::Event::Text("/".into())]);
+        frame(
+            &ctx,
+            &mut p,
+            w,
+            vec![egui::Event::Text("no match for this query".into())],
+        );
+        assert!(
+            p.factory.desk.selected.is_none(),
+            "width={w} search={:?}",
+            p.factory.desk.search
+        );
+        assert!(p.factory.selected_run.is_none());
+        let out = frame(&ctx, &mut p, w, vec![]);
+        assert!(pos(&out, "No matching tasks.").is_some());
+        frame(&ctx, &mut p, w, vec![ui_key(egui::Key::Escape)]);
+        assert!(p.factory.desk.search.is_empty());
+        // Escape keeps the field focused; Tab reaches the filter. Cancel is not Apply.
+        let key = |p: &mut Pui, k| {
+            frame(&ctx, p, w, vec![ui_key(k)]);
+        };
+        key(&mut p, egui::Key::Tab);
+        key(&mut p, egui::Key::Enter);
+        key(&mut p, egui::Key::End);
+        assert_eq!(p.factory.desk.filter_cursor, STATES.len());
+        key(&mut p, egui::Key::Escape);
+        assert_eq!(p.factory.desk.filter, None);
+        key(&mut p, egui::Key::ArrowDown);
+        frame(&ctx, &mut p, w, vec![egui::Event::Text("dra".into())]);
+        key(&mut p, egui::Key::Enter);
+        assert_eq!(p.factory.desk.filter, Some(TaskState::Draft));
+        assert_eq!(p.factory.desk.selected.as_deref(), Some(id.as_str()));
+    }
+}
+#[test]
+fn reviewed_follow_up_opens_from_original_without_queuing_or_overwriting_a_draft() {
+    let mut p = crate::app::factory::inspector::tests::fixture();
+    let ctx = p.ctx.clone();
+    theme::install(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let w = 1200.;
+    let root = std::env::temp_dir().join(format!("pui-task-followup-{}", uuid::Uuid::new_v4()));
+    let repo = root.join("repository");
+    std::fs::create_dir_all(&repo).unwrap();
+    let store = root.join("store");
+    std::fs::create_dir(&store).unwrap();
+    p.factory.store_dir = Some(store);
+    let mut task = Intent::new(
+        "Original task",
+        "Keep the original brief",
+        repo.clone(),
+        "feature-delivery",
+        1,
+    );
+    task.from_session = true;
+    task.design_rules = "Prefer native controls".into();
+    let id = task.id.clone();
+    let mut criterion =
+        crate::factory::intent::AcceptanceCriterion::new("HOLD-1", "Inspect keyboard focus", None);
+    criterion.holdout = true;
+    task.acceptance_criteria.push(criterion);
+    crate::factory::attachments::add_bytes(
+        &mut task.attachments,
+        "rules.md",
+        (&b"local copy"[..]).into(),
+    )
+    .unwrap();
+    crate::factory::attachments::save_originals(p.factory.store_dir.as_deref(), &mut task).unwrap();
+    p.factory.store.intents.push(task);
+    click(&ctx, &mut p, w, "Original request");
+    let out = frame(&ctx, &mut p, w, vec![]);
+    assert!(pos(&out, "Source: Chat · Manual · Risk: Medium").is_some());
+    p.factory.draft.open = true;
+    p.factory.draft.title = "Existing edits".into();
+    click(&ctx, &mut p, w, "Create a follow-up task");
+    assert_eq!(p.factory.draft.title, "Existing edits");
+    assert_eq!(p.factory.tab, FactoryTab::Floor);
+    p.factory.error = None;
+    p.factory.draft.open = false;
+    click(&ctx, &mut p, w, "Create a follow-up task");
+    assert_eq!(p.factory.tab, FactoryTab::Queue);
+    let d = &p.factory.draft;
+    assert!(d.open && d.objective.is_empty() && !d.open_pr);
+    assert_eq!(d.follow_up_source.as_deref(), Some(id.as_str()));
+    assert_eq!(
+        d.target_repo.as_deref(),
+        Some(repo.canonicalize().unwrap().as_path())
+    );
+    assert_eq!(d.attachments[0].preview(), Some("local copy"));
+    assert_eq!(d.holdout_lines, "Inspect keyboard focus");
+    assert_eq!(p.factory.store.intents.len(), 1);
+    assert!(p.factory.store.runs.is_empty());
+    assert!(p.factory.store.conversations.turns.is_empty());
+    p.factory.draft.objective = "Check the new focus treatment".into();
+    p.factory.store.intents[0].repo = root.clone();
+    assert!(
+        p.submit_factory_intent(false)
+            .unwrap_err()
+            .contains("source or repository changed")
+    );
+    assert!(p.factory.admissions.is_empty());
+    p.factory.store.intents[0].repo = repo;
+    let follow = p.submit_factory_intent(false).unwrap();
+    let submitted = p
+        .factory
+        .store
+        .intents
+        .iter()
+        .find(|t| t.id == follow)
+        .unwrap();
+    assert_eq!(submitted.follow_up_of.as_deref(), Some(id.as_str()));
+    assert_eq!(submitted.status, IntentStatus::Queued);
+    assert!(p.factory.store.runs.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unresolved_worker_requires_confirm_and_prior_receipts_stay_historical() {
+    let mut p = crate::app::factory::inspector::tests::fixture();
+    let ctx = p.ctx.clone();
+    theme::install(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let w = 1250.;
+    crate::app::factory::inspector::tests::stage_run(&mut p);
+    let r = &mut p.factory.store.runs[0];
+    r.status = RunStatus::Failed;
+    r.review_required = true;
+    r.unresolved_worker = true;
+    r.error = Some("Worker exit could not be confirmed".into());
+    let mut prior = r.evidence.clone();
+    prior.evaluator_summary = Some("Only a prior verdict".into());
+    r.evidence_history
+        .push(crate::factory::orchestrator::ArchivedEvidence {
+            stage: 0,
+            attempt: 1,
+            evidence: prior,
+        });
+    p.factory.store.intents[0].status = IntentStatus::Failed;
+    let out = frame(&ctx, &mut p, w, vec![]);
+    assert!(pos(&out, "Review needed").is_some());
+    assert!(pos(&out, "Run again").is_none());
+    click(&ctx, &mut p, w, "Review worker exit…");
+    assert!(board::pending_confirm(&ctx).is_some());
+    frame(&ctx, &mut p, w, vec![ui_key(egui::Key::Escape)]);
+    assert!(p.factory.store.runs[0].unresolved_worker);
+    frame(&ctx, &mut p, w, vec![]);
+    click(&ctx, &mut p, w, "View evidence");
+    let out = frame(&ctx, &mut p, w, vec![]);
+    assert!(pos(&out, "Archived evidence · step 1 · attempt 1").is_some());
+    assert!(pos(&out, "Only a prior verdict").is_none());
+}
+fn ui_key(key: egui::Key) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
