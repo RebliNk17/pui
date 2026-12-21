@@ -1544,14 +1544,15 @@ mod tests {
         let stop = stops
             .iter()
             .find(|r| r.center().x > 800.0)
-            .expect("stop on right");
-        let send = sends
+            .expect("stop occupies the right action slot while busy with empty draft");
+        let slot = sends
             .iter()
-            .find(|r| {
-                r.center().x > stop.center().x && (r.center().y - stop.center().y).abs() < 1.0
-            })
-            .expect("adjacent send button");
-        assert!((send.center().x - stop.center().x - 32.0).abs() < 1.0);
+            .find(|r| r.center().x > 800.0 && (r.center().y - stop.center().y).abs() < 1.0)
+            .expect("single 28x28 action pill");
+        assert!(
+            (slot.center() - stop.center()).length() < 1.0,
+            "stop icon must sit centered inside the single right-side action slot"
+        );
         let total = app.transcript.total;
         render(&mut app, 4.1);
         assert!(

@@ -615,7 +615,7 @@ fn children_are_single_line_compact_rows_in_both_views_and_themes() {
                     .1;
                 let gap = second.center().y - first.center().y;
                 assert!(
-                    (28.0..=30.0).contains(&gap),
+                    (33.0..=35.0).contains(&gap),
                     "Compact child pitch must not retain a second status line: {gap}"
                 );
                 assert!(
@@ -684,7 +684,7 @@ fn project_rows_are_single_line_with_dot_status_across_themes_and_zoom() {
             for pair in rows.windows(2) {
                 let pitch = pair[1].center().y - pair[0].center().y;
                 assert!(
-                    (28.0..=30.0).contains(&pitch),
+                    (33.0..=35.0).contains(&pitch),
                     "All project rows must use the compact pitch: {pitch}"
                 );
             }

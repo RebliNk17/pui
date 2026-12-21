@@ -202,14 +202,20 @@ impl Pui {
                                 },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icons::toggle_button(
+                                let settings_resp = icons::toggle_button(
                                     ui,
                                     Icon::Settings,
                                     "Settings · ⌘,",
                                     self.settings_open,
-                                )
-                                .clicked()
-                                {
+                                );
+                                #[cfg(test)]
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(
+                                        egui::Id::new("sidebar-settings-gear-rect"),
+                                        settings_resp.rect,
+                                    );
+                                });
+                                if settings_resp.clicked() {
                                     open_settings = true;
                                 }
                             });
