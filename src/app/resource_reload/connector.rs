@@ -2,6 +2,18 @@
 //! Never restart the agent, submit a model prompt, or replay an uncertain request.
 use super::*;
 
+pub(in crate::app) fn connector_needs_login(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("needs sign-in")
+        || lower.contains("sign in")
+        || lower.contains("sign-in")
+        || lower.contains("/mcp login")
+        || lower.contains("needs-auth")
+        || lower.contains("oauth")
+        || lower.contains("unauthorized")
+        || lower.contains("401")
+}
+
 impl Pui {
     pub(in crate::app) fn connector_reconnect_blocked(&self) -> Option<&'static str> {
         if self.demo || self.is_mirror() || self.agents.background {
@@ -36,6 +48,14 @@ impl Pui {
     }
 
     pub(in crate::app) fn request_connector_reconnect(&mut self, name: &str) {
+        self.request_connector_action(name, false);
+    }
+
+    pub(in crate::app) fn request_connector_login(&mut self, name: &str) {
+        self.request_connector_action(name, true);
+    }
+
+    fn request_connector_action(&mut self, name: &str, login: bool) {
         if self.connector_reconnect_blocked().is_some() || !valid_name(name) {
             return;
         }
@@ -44,14 +64,14 @@ impl Pui {
         // Busy is not a prohibition, but the user must acknowledge that risk.
         if !self.state.ready() {
             self.resource_reload.connector_confirm =
-                Some((name.into(), self.state.session_file.clone().unwrap()));
+                Some((name.into(), self.state.session_file.clone().unwrap(), login));
         } else {
-            self.begin_connector_reconnect(name);
+            self.begin_connector_action(name, login);
         }
     }
 
     pub(super) fn connector_reconnect_dialog(&mut self, ctx: &egui::Context) {
-        let Some((name, session)) = self.resource_reload.connector_confirm.clone() else {
+        let Some((name, session, login)) = self.resource_reload.connector_confirm.clone() else {
             return;
         };
         if self.state.session_file.as_deref() != Some(session.as_str()) {
@@ -59,13 +79,26 @@ impl Pui {
             return;
         }
         let blocked = self.connector_reconnect_blocked();
-        let title = format!("Reconnect {name}?");
+        let title = if login {
+            format!("Sign in to {name}?")
+        } else {
+            format!("Reconnect {name}?")
+        };
+        let confirm_label = if login {
+            "Sign in connector"
+        } else {
+            "Reconnect connector"
+        };
         let choice = confirmations::Dialog::new(
             "reconnect-mcp-connector",
             &title,
-            "This chat is active. Reconnecting closes this connector's connection; any requests already using it can fail and are not automatically retried.",
+            if login {
+                "This chat is active. Signing in opens OAuth in your browser and reconnects this connector; any requests already using it can fail and are not automatically retried."
+            } else {
+                "This chat is active. Reconnecting closes this connector's connection; any requests already using it can fail and are not automatically retried."
+            },
             "Cancel",
-            "Reconnect connector",
+            confirm_label,
         )
         .destructive(false)
         .enabled(blocked.is_none())
@@ -80,19 +113,20 @@ impl Pui {
             Some(confirmations::Choice::Cancel) => self.resource_reload.connector_confirm = None,
             Some(confirmations::Choice::Confirm) => {
                 self.resource_reload.connector_confirm = None;
-                self.begin_connector_reconnect(&name);
+                self.begin_connector_action(&name, login);
             }
             None => {}
         }
     }
 
-    fn begin_connector_reconnect(&mut self, name: &str) {
+    fn begin_connector_action(&mut self, name: &str, login: bool) {
         if self.connector_reconnect_blocked().is_some() || !valid_name(name) {
             return;
         }
         // Verify command presence above: an unsupported slash command must never
         // fall through to a real model prompt. Do not touch delivery/busy state.
-        let command = json!({"type":"prompt", "message":format!("/mcp reconnect {name}")});
+        let subcommand = if login { "login" } else { "reconnect" };
+        let command = json!({"type":"prompt", "message":format!("/mcp {subcommand} {name}")});
         self.clear_connector_error();
         match self.client.as_mut().unwrap().enqueue(command) {
             Ok(id) => {
@@ -100,9 +134,11 @@ impl Pui {
                 self.resource_reload.connector_pending = Some(ConnectorRequest {
                     id,
                     name: name.into(),
+                    login,
                     started: std::time::Instant::now(),
                     confirmed: false,
                     timed_out: false,
+                    last_error: None,
                 });
             }
             Err(error) => self.state.error = Some(error),
@@ -115,22 +151,46 @@ impl Pui {
             && record["method"] == "notify"
             && matches!(protocol::string(record, "notifyType"), "error" | "warning")
         {
-            let message = protocol::string(record, "message").to_ascii_lowercase();
+            let raw_msg = protocol::string(record, "message");
+            let message = raw_msg.to_ascii_lowercase();
             self.resource_reload
                 .reconnected
                 .retain(|name| !message.contains(&name.to_ascii_lowercase()));
+            if let Some(request) = self.resource_reload.connector_pending.as_mut()
+                && !raw_msg.trim().is_empty()
+            {
+                request.last_error = Some(raw_msg.trim().to_owned());
+            }
         }
         let Some(request) = self.resource_reload.connector_pending.as_mut() else {
             return false;
         };
         if record["type"] == "extension_ui_request" && record["method"] == "notify" {
             // Pi's command acceptance does NOT mean the connection succeeded.
-            let prefix = format!("Reconnected to MCP server \"{}\" (", request.name);
-            if record["notifyType"] == "info"
-                && protocol::string(record, "message").starts_with(&prefix)
-            {
-                request.confirmed = true;
-                return true;
+            let msg = protocol::string(record, "message");
+            let reconnect_prefix = format!("Reconnected to MCP server \"{}\" (", request.name);
+            let login_prefix = format!("Signed in to MCP server \"{}\" (", request.name);
+            if record["notifyType"] == "info" {
+                if msg.starts_with(&login_prefix) {
+                    let name = request.name.clone();
+                    request.confirmed = true;
+                    protocol::dismiss_mcp_signin_dialog_for(&mut self.state.dialogs, &name);
+                    return true;
+                }
+                if msg.starts_with(&reconnect_prefix) {
+                    let lower = msg.to_ascii_lowercase();
+                    if lower.contains("(needs sign-in)") {
+                        request.last_error = Some(format!(
+                            "MCP server \"{}\" requires OAuth sign-in. Click Sign in or run /mcp login {}.",
+                            request.name, request.name
+                        ));
+                    } else if lower.contains("(failed:") {
+                        request.last_error = Some(msg.trim().to_owned());
+                    } else {
+                        request.confirmed = true;
+                        return true;
+                    }
+                }
             }
         }
         if record["type"] != "response"
@@ -140,6 +200,9 @@ impl Pui {
             return false;
         }
         let request = self.resource_reload.connector_pending.take().unwrap();
+        if request.login {
+            protocol::dismiss_mcp_signin_dialog_for(&mut self.state.dialogs, &request.name);
+        }
         if record["success"] == true
             && record["data"]["disposition"] == "handled"
             && request.confirmed
@@ -148,15 +211,36 @@ impl Pui {
             self.resource_reload
                 .reconnected
                 .insert(request.name.clone());
-            self.state.notice = Some(format!(
-                "Reconnected {}. The chat was not restarted.",
-                request.name
-            ));
+            self.state.notice = Some(if request.login {
+                format!(
+                    "Signed in and connected {}. The chat was not restarted.",
+                    request.name
+                )
+            } else {
+                format!("Reconnected {}. The chat was not restarted.", request.name)
+            });
         } else {
-            self.set_connector_error(format!(
-                "Reconnect for {} was not confirmed. Check Diagnostics for connection or sign-in errors. The chat was not restarted; nothing is retried automatically.",
-                request.name,
-            ));
+            let verb = if request.login {
+                "Sign-in"
+            } else {
+                "Reconnect"
+            };
+            let detail = match request.last_error.as_deref() {
+                Some(err) if err.starts_with("No MCP server named ") => format!(
+                    "{verb} for {} was not confirmed: {} is not loaded in this session yet. Run /reload when idle to load changes from mcp.json.",
+                    request.name, request.name
+                ),
+                Some(err) if connector_needs_login(err) && !request.login => format!(
+                    "{verb} for {} was not confirmed: {err} Run /mcp login {} (or click Sign in).",
+                    request.name, request.name
+                ),
+                Some(err) => format!("{verb} for {} was not confirmed: {err}", request.name),
+                None => format!(
+                    "{verb} for {} was not confirmed. Check Diagnostics for connection or sign-in errors. The chat was not restarted; nothing is retried automatically.",
+                    request.name,
+                ),
+            };
+            self.set_connector_error(detail);
         }
         true
     }

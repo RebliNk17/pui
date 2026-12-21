@@ -61,6 +61,10 @@ fn custom_prompt_dialogs_do_not_keep_stock_headings_or_decision_buttons() {
         "src/app/settings/model_editor.rs",
         "src/app/settings/resources/dialogs.rs",
         "src/app/sidebar/sections/confirmation.rs",
+        "src/app/turn_ux.rs",
+        "src/app/environments.rs",
+        "src/app/worktree_cleanup.rs",
+        "src/app/quick_entry.rs",
     ] {
         let source = std::fs::read_to_string(root.join(path)).expect("read prompt source");
         assert_shared_controls(path, &source);
@@ -78,7 +82,8 @@ fn custom_prompt_dialogs_do_not_keep_stock_headings_or_decision_buttons() {
 }
 
 fn assert_shared_controls(path: &str, source: &str) {
-    let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let prod = source.split("#[cfg(test)]").next().unwrap_or(source);
+    let compact: String = prod.chars().filter(|ch| !ch.is_whitespace()).collect();
     for stock in ["ui.heading(", "ui.button(", "egui::Button::new("] {
         assert!(
             !compact.contains(stock),

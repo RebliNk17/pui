@@ -1,6 +1,7 @@
 //! Quiet Mac UI for Background Tasks: both the compact Inspector card and the
 //! dedicated right-side Background tasks pane (list + subagent detail view).
 use super::*;
+use std::path::Path;
 
 #[derive(Clone)]
 struct AgentSnapshot {
@@ -42,13 +43,110 @@ enum PanelAction {
     ToggleTools(String),
     StopAgent(String),
     StopShell(String),
+    StopDynamicWorkflow(String),
+    DismissWorkflowBudget(String),
+    ToggleWorkflowPhase(String, usize),
     OpenWorkflow(String),
+    OpenDynamicWorkflow,
     OpenAutomation,
     PauseJob(String),
     ClearFinished,
     ToggleExpand,
     Close,
     CopyText(String),
+}
+
+fn shorten_agent_tool_path(raw: &str, node: &agents::Node, workspace_cwd: &Path) -> String {
+    let trimmed = raw.trim();
+    let candidate = Path::new(trimmed);
+    for prefix in [
+        node.worktree.as_deref(),
+        Some(node.cwd.as_path()),
+        Some(workspace_cwd),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(rel) = candidate.strip_prefix(prefix) {
+            let s = rel.to_string_lossy();
+            if !s.is_empty() {
+                return s.into_owned();
+            }
+            return ".".into();
+        }
+    }
+    if let Some((_, after)) = trimmed.split_once("/Library/Application Support/pui/worktrees/") {
+        if let Some((_, rel)) = after.split_once('/') {
+            if !rel.is_empty() {
+                return rel.to_owned();
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(rel) = candidate.strip_prefix(&home) {
+            return format!("~/{}", rel.to_string_lossy());
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn format_agent_tool_label(
+    tool: &protocol::Tool,
+    node: &agents::Node,
+    workspace_cwd: &Path,
+    shorten: bool,
+) -> String {
+    if !tool.command.is_empty() {
+        let first = tool
+            .command
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or(&tool.command)
+            .trim();
+        if shorten {
+            shorten_agent_tool_path(first, node, workspace_cwd)
+        } else {
+            first.to_owned()
+        }
+    } else if !tool.path.is_empty() {
+        let path = if shorten {
+            shorten_agent_tool_path(&tool.path, node, workspace_cwd)
+        } else {
+            tool.path.clone()
+        };
+        format!("{} {}", tool.name, path)
+    } else {
+        tool.name.clone()
+    }
+}
+
+fn latest_thinking_excerpt(raw: &str) -> String {
+    let para = raw
+        .rsplit("\n\n")
+        .map(str::trim)
+        .find(|p| !p.is_empty())
+        .unwrap_or_else(|| raw.trim());
+    let compact: String = para.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= 480 {
+        compact
+    } else {
+        let tail: Vec<char> = compact.chars().collect();
+        let start = tail.len().saturating_sub(480);
+        format!("…{}", tail[start..].iter().collect::<String>().trim_start())
+    }
+}
+
+fn map_workflow_action(action: workflow_ui::WorkflowUiAction) -> PanelAction {
+    match action {
+        workflow_ui::WorkflowUiAction::None => PanelAction::None,
+        workflow_ui::WorkflowUiAction::StopWorkflow(id) => PanelAction::StopDynamicWorkflow(id),
+        workflow_ui::WorkflowUiAction::DismissBudget(id) => PanelAction::DismissWorkflowBudget(id),
+        workflow_ui::WorkflowUiAction::TogglePhase(wf, idx) => {
+            PanelAction::ToggleWorkflowPhase(wf, idx)
+        }
+        workflow_ui::WorkflowUiAction::OpenAgent(id) => PanelAction::OpenAgent(id),
+        workflow_ui::WorkflowUiAction::OpenShell(id) => PanelAction::ToggleShell(id),
+    }
 }
 
 fn stop_square_button(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
@@ -164,7 +262,12 @@ impl Pui {
             .background_tasks
             .shells
             .iter()
-            .filter(|s| !active.is_empty() && s.owner == active && s.status.is_running())
+            .filter(|s| {
+                !active.is_empty()
+                    && s.owner == active
+                    && s.workflow_id.is_none()
+                    && s.status.is_running()
+            })
             .map(Self::snapshot_shell)
             .collect();
         let running_agents: Vec<AgentSnapshot> = self
@@ -174,10 +277,22 @@ impl Pui {
             .filter(|n| {
                 !active.is_empty()
                     && n.background
+                    && n.workflow_id.is_none()
+                    && n.factory_owner.is_none()
                     && n.parent.as_deref() == Some(active.as_str())
                     && is_node_running(n)
             })
             .map(|n| self.snapshot_agent(n))
+            .collect();
+        let running_workflows: Vec<(String, String, Duration, usize, usize)> = self
+            .background_tasks
+            .workflows
+            .iter()
+            .filter(|w| !active.is_empty() && w.owner == active && w.status.is_running())
+            .map(|w| {
+                let (total, done, _, _) = w.counts();
+                (w.id.clone(), w.name.clone(), w.elapsed(), done, total)
+            })
             .collect();
         let active_jobs: Vec<(String, String)> = if active.is_empty() {
             Vec::new()
@@ -204,12 +319,62 @@ impl Pui {
 
         if running_shells.is_empty()
             && running_agents.is_empty()
+            && running_workflows.is_empty()
             && active_jobs.is_empty()
             && active_workflow.is_none()
         {
             ui.label(theme::small(ui, "No active background tasks."));
         } else {
             let row_w = (ui.available_width() - 4.0).max(40.0);
+            for (wf_id, wf_name, elapsed, done, total) in &running_workflows {
+                ui.push_id(wf_id, |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(row_w, 22.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.set_max_width(row_w);
+                            if compact_stop_dot(ui, "Stop dynamic workflow").clicked() {
+                                action = PanelAction::StopDynamicWorkflow(wf_id.clone());
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{done}/{total} · {}",
+                                    format_task_duration(*elapsed)
+                                ))
+                                .size(10.5)
+                                .color(colors.muted),
+                            );
+                            ui.add_space(6.0);
+                            let left_w = ui.available_width().max(20.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(left_w, 22.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_max_width(left_w);
+                                    icons::inline(ui, Icon::Agents, colors.accent);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(wf_name)
+                                                    .size(11.5)
+                                                    .color(colors.text),
+                                            )
+                                            .truncate()
+                                            .frame(false),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(wf_name)
+                                        .clicked()
+                                    {
+                                        action = PanelAction::OpenDynamicWorkflow;
+                                    }
+                                },
+                            );
+                        },
+                    );
+                });
+            }
             for shell in &running_shells {
                 ui.push_id(&shell.id, |ui| {
                     ui.allocate_ui_with_layout(
@@ -391,6 +556,8 @@ impl Pui {
                 self.background_tasks.stop_shell(&id);
             }
             PanelAction::StopAgent(id) => self.stop_agent_tree(&id),
+            PanelAction::StopDynamicWorkflow(id) => self.stop_dynamic_workflow(&id),
+            PanelAction::OpenDynamicWorkflow => self.open_background_tasks_panel(None, None),
             PanelAction::PauseJob(id) => {
                 let _ = self.change_job(&id, "pause");
             }
@@ -409,6 +576,8 @@ impl Pui {
         self.automation.open = false;
         self.files.close();
         self.inspector_panel = false;
+        self.pr_pane.close();
+        self.factory.open = false;
         if let Some(id) = agent {
             self.background_tasks.open_agent(id);
         } else if let Some(id) = shell {
@@ -491,9 +660,29 @@ impl Pui {
             PanelAction::StopShell(id) => {
                 self.background_tasks.stop_shell(&id);
             }
+            PanelAction::StopDynamicWorkflow(id) => self.stop_dynamic_workflow(&id),
+            PanelAction::DismissWorkflowBudget(id) => {
+                if let Some(wf) = self
+                    .background_tasks
+                    .workflows
+                    .iter_mut()
+                    .find(|w| w.id == id)
+                {
+                    wf.budget_dismissed = true;
+                }
+            }
+            PanelAction::ToggleWorkflowPhase(wf_id, phase_idx) => {
+                let key = (wf_id, phase_idx);
+                if !self.background_tasks.expanded_workflow_phases.remove(&key) {
+                    self.background_tasks.expanded_workflow_phases.insert(key);
+                }
+            }
             PanelAction::OpenWorkflow(id) => {
                 self.background_tasks.open = false;
                 self.open_task_from_board(id, None);
+            }
+            PanelAction::OpenDynamicWorkflow => {
+                self.background_tasks.open_list();
             }
             PanelAction::OpenAutomation => {
                 self.background_tasks.open = false;
@@ -534,66 +723,90 @@ impl Pui {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
 
-        // Top pane header bar matching Pui/Claude quiet styling.
-        egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    egui::Frame::new()
-                        .fill(colors.surface)
-                        .stroke(Stroke::new(1.0_f32, colors.border))
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin::symmetric(9, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                icons::inline(ui, Icon::Agents, colors.text);
-                                ui.label(
-                                    RichText::new("Background tasks")
-                                        .size(12.0)
-                                        .color(colors.text),
-                                );
-                            });
-                        });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icons::button(ui, Icon::Close, "Close Background tasks").clicked() {
-                            action = PanelAction::Close;
-                        }
-                        let (exp_icon, exp_tip) = if self.background_tasks.expanded {
-                            (Icon::Collapse, "Restore split view")
-                        } else {
-                            (Icon::Expand, "Expand Background tasks")
-                        };
-                        if icons::button(ui, exp_icon, exp_tip).clicked() {
-                            action = PanelAction::ToggleExpand;
-                        }
-                        if finished_total > 0
-                            && self.background_tasks.selected_agent.is_none()
-                            && icons::button(ui, Icon::Trash, "Clear finished background tasks")
-                                .clicked()
-                        {
-                            action = PanelAction::ClearFinished;
-                        }
+        // Top pane header bar matching Pui's Changes/Files quiet pane chrome (42px exact height).
+        egui::TopBottomPanel::top("bg-tasks-heading")
+            .exact_height(42.0)
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)))
+            .show_inside(ui, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if icons::button(ui, Icon::Close, "Close Background tasks").clicked() {
+                        action = PanelAction::Close;
+                    }
+                    let (exp_icon, exp_tip) = if self.background_tasks.expanded {
+                        (Icon::Collapse, "Restore split view")
+                    } else {
+                        (Icon::Expand, "Expand Background tasks")
+                    };
+                    if icons::button(ui, exp_icon, exp_tip).clicked() {
+                        action = PanelAction::ToggleExpand;
+                    }
+                    if finished_total > 0
+                        && self.background_tasks.selected_agent.is_none()
+                        && icons::button(ui, Icon::Trash, "Clear finished background tasks")
+                            .clicked()
+                    {
+                        action = PanelAction::ClearFinished;
+                    }
+                    ui.add_space(5.0);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        icons::inline(ui, Icon::Agents, colors.muted);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Background tasks")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(colors.text),
+                            )
+                            .truncate(),
+                        );
                     });
                 });
             });
-        ui.separator();
+
+        let body_action = egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(colors.bg))
+            .show_inside(ui, |ui| self.background_tasks_body(ui, &active))
+            .inner;
+        if matches!(action, PanelAction::None) {
+            action = body_action;
+        }
+        action
+    }
+
+    fn background_tasks_body(&mut self, ui: &mut egui::Ui, active: &str) -> PanelAction {
+        let colors = theme::palette(ui.ctx());
+        let mut action = PanelAction::None;
 
         if let Some(selected_id) = self.background_tasks.selected_agent.clone() {
-            let detail_action = self.background_agent_detail(ui, &selected_id);
-            if matches!(action, PanelAction::None) {
-                action = detail_action;
-            }
-            return action;
+            return self.background_agent_detail(ui, &selected_id);
         }
 
         // Gather top-level background tasks for `active`.
+        let mut running_workflows = Vec::new();
+        let mut finished_workflows = Vec::new();
+        for wf in &self.background_tasks.workflows {
+            if !active.is_empty() && wf.owner == active {
+                if wf.status.is_running() {
+                    running_workflows.push(wf.clone());
+                } else {
+                    finished_workflows.push(wf.clone());
+                }
+            }
+        }
+        running_workflows.sort_by_key(|w| std::cmp::Reverse(w.started));
+        finished_workflows.sort_by_key(|w| std::cmp::Reverse(w.started));
+
         let mut running_agents = Vec::new();
         let mut finished_agents = Vec::new();
         for node in self.agents.nodes.values() {
             if !active.is_empty()
                 && node.background
-                && node.parent.as_deref() == Some(active.as_str())
+                && node.workflow_id.is_none()
+                && node.factory_owner.is_none()
+                && node.parent.as_deref() == Some(active)
             {
                 let snap = self.snapshot_agent(node);
                 if snap.running {
@@ -609,7 +822,7 @@ impl Pui {
         let mut running_shells = Vec::new();
         let mut finished_shells = Vec::new();
         for shell in &self.background_tasks.shells {
-            if !active.is_empty() && shell.owner == active {
+            if !active.is_empty() && shell.owner == active && shell.workflow_id.is_none() {
                 let snap = Self::snapshot_shell(shell);
                 if snap.status.is_running() {
                     running_shells.push(snap);
@@ -624,20 +837,16 @@ impl Pui {
         let active_jobs: Vec<(String, String, String)> = if active.is_empty() {
             Vec::new()
         } else {
-            self.automation.active_chat_jobs(&active)
+            self.automation.active_chat_jobs(active)
         };
         let active_workflow = self
             .inspector_workflow()
             .filter(|t| t.phase.active())
-            .map(|t| {
-                (
-                    t.id.clone(),
-                    t.objective.clone(),
-                    t.phase.label().to_owned(),
-                )
-            });
+            .cloned();
 
-        let has_any = !running_agents.is_empty()
+        let has_any = !running_workflows.is_empty()
+            || !finished_workflows.is_empty()
+            || !running_agents.is_empty()
             || !finished_agents.is_empty()
             || !running_shells.is_empty()
             || !finished_shells.is_empty()
@@ -649,7 +858,7 @@ impl Pui {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width((ui.available_width() - 4.0).max(80.0));
                         if !has_any {
@@ -674,7 +883,8 @@ impl Pui {
                             return;
                         }
 
-                        let running_count = running_agents.len()
+                        let running_count = running_workflows.len()
+                            + running_agents.len()
                             + running_shells.len()
                             + active_jobs.len()
                             + usize::from(active_workflow.is_some());
@@ -692,6 +902,17 @@ impl Pui {
                                 );
                             });
                             ui.add_space(6.0);
+                            for wf in &running_workflows {
+                                let wa = workflow_ui::render_dynamic_workflow_card(
+                                    ui,
+                                    wf,
+                                    &self.background_tasks.expanded_workflow_phases,
+                                );
+                                if matches!(action, PanelAction::None) {
+                                    action = map_workflow_action(wa);
+                                }
+                                ui.add_space(8.0);
+                            }
                             for agent in &running_agents {
                                 let a = self.render_agent_card(ui, agent, false);
                                 if matches!(action, PanelAction::None) {
@@ -750,20 +971,21 @@ impl Pui {
                                     });
                                 ui.add_space(8.0);
                             }
-                            if let Some((wf_id, objective, phase)) = &active_workflow {
+                            if let Some(task) = &active_workflow {
+                                let cells = workflow::verified_task_cells(task);
                                 egui::Frame::new()
                                     .fill(colors.surface)
                                     .stroke(Stroke::new(1.0_f32, colors.border))
                                     .corner_radius(10.0)
-                                    .inner_margin(egui::Margin::symmetric(12, 9))
+                                    .inner_margin(egui::Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             icons::inline(ui, Icon::Agents, colors.accent);
-                                            let title = if objective.trim().is_empty() {
-                                                "Workflow".to_owned()
+                                            let title = if task.objective.trim().is_empty() {
+                                                "Verified workflow".to_owned()
                                             } else {
-                                                objective.clone()
+                                                task.objective.clone()
                                             };
                                             if ui
                                                 .add(
@@ -778,26 +1000,35 @@ impl Pui {
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .clicked()
                                             {
-                                                action = PanelAction::OpenWorkflow(wf_id.clone());
+                                                action = PanelAction::OpenWorkflow(task.id.clone());
                                             }
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
                                                     ui.label(
-                                                        RichText::new(phase)
+                                                        RichText::new(task.phase.label())
                                                             .size(11.0)
                                                             .color(colors.muted),
                                                     );
                                                 },
                                             );
                                         });
+                                        ui.add_space(6.0);
+                                        crate::inline_visual::paint_workflow_cell_grid(
+                                            ui,
+                                            &cells,
+                                            task.phase.active(),
+                                            2,
+                                        );
                                     });
                                 ui.add_space(8.0);
                             }
                             ui.add_space(4.0);
                         }
 
-                        let finished_count = finished_agents.len() + finished_shells.len();
+                        let finished_count = finished_workflows.len()
+                            + finished_agents.len()
+                            + finished_shells.len();
                         if finished_count > 0 {
                             let header = ui
                                 .horizontal(|ui| {
@@ -831,12 +1062,16 @@ impl Pui {
                             }
                             if self.background_tasks.finished_open {
                                 ui.add_space(6.0);
-                                // Merge agents & shells by start time descending like Claude Desktop.
+                                // Merge workflows, agents & shells by start time descending.
                                 enum FinItem {
+                                    Workflow(workflow::DynamicWorkflow),
                                     Agent(AgentSnapshot),
                                     Shell(ShellSnapshot),
                                 }
                                 let mut items: Vec<(SystemTime, FinItem)> = Vec::new();
+                                for w in finished_workflows {
+                                    items.push((w.started, FinItem::Workflow(w)));
+                                }
                                 for a in finished_agents {
                                     items.push((a.created, FinItem::Agent(a)));
                                 }
@@ -846,6 +1081,13 @@ impl Pui {
                                 items.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
                                 for (_, item) in &items {
                                     let a = match item {
+                                        FinItem::Workflow(wf) => map_workflow_action(
+                                            workflow_ui::render_dynamic_workflow_card(
+                                                ui,
+                                                wf,
+                                                &self.background_tasks.expanded_workflow_phases,
+                                            ),
+                                        ),
                                         FinItem::Agent(agent) => {
                                             self.render_agent_card(ui, agent, false)
                                         }
@@ -917,6 +1159,8 @@ impl Pui {
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.set_max_width(left_w);
+                                    ui.spacing_mut().interact_size.y = 22.0;
+                                    ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
                                     if ui
                                         .add(
                                             egui::Button::new(
@@ -995,7 +1239,9 @@ impl Pui {
             .agents
             .nodes
             .values()
-            .filter(|n| n.background && n.parent.as_deref() == Some(parent_id))
+            .filter(|n| {
+                n.background && n.factory_owner.is_none() && n.parent.as_deref() == Some(parent_id)
+            })
             .map(|n| self.snapshot_agent(n))
             .collect();
         child_agents.sort_by_key(|a| std::cmp::Reverse(a.created));
@@ -1084,22 +1330,28 @@ impl Pui {
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.set_max_width(left_w);
-                                    let (chev, _) =
-                                        ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                                    ui.spacing_mut().interact_size.y = 22.0;
+                                    ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (chev, chev_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(12.0), Sense::click());
                                     icons::chevron(ui, chev, expanded, colors.dim);
-                                    if ui
+                                    let title_resp = ui
                                         .add(
                                             egui::Button::new(
                                                 RichText::new(&shell.title)
-                                                    .size(12.0)
+                                                    .size(12.5)
                                                     .color(colors.text),
                                             )
                                             .truncate()
                                             .frame(false),
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(&shell.command)
+                                        .on_hover_text(&shell.command);
+                                    if chev_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .clicked()
+                                        || title_resp.clicked()
                                     {
                                         action = PanelAction::ToggleShell(shell.id.clone());
                                     }
@@ -1195,17 +1447,22 @@ impl Pui {
         let agent = self.snapshot_agent(node);
         let mut action = PanelAction::None;
 
+        let outer_width = ui.available_width().max(120.0);
         egui::ScrollArea::vertical()
             .id_salt(("bg-agent-detail", id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.set_max_width(outer_width);
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(16, 12))
                     .show(ui, |ui| {
-                        ui.set_width((ui.available_width() - 4.0).max(80.0));
+                        let inner_width = (outer_width - 36.0).max(80.0);
+                        ui.set_width(inner_width);
+                        ui.set_max_width(inner_width);
 
-                        // Back navigation header (`<  Groups: left order column + groups popup`).
+                        // Back navigation header (`<  Title` + right-aligned elapsed / Stop).
                         ui.horizontal(|ui| {
+                            ui.set_max_width(inner_width);
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -1219,12 +1476,16 @@ impl Pui {
                             {
                                 action = PanelAction::BackToList;
                             }
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&agent.name).size(13.0).color(colors.text),
-                                )
-                                .truncate(),
-                            );
+                            let title_max = (ui.available_width() - 84.0).max(40.0);
+                            ui.scope(|ui| {
+                                ui.set_max_width(title_max);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&agent.name).size(13.0).color(colors.text),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if agent.running {
                                     if stop_square_button(ui, "Stop background subagent").clicked()
@@ -1313,8 +1574,16 @@ impl Pui {
                         }
 
                         // Expandable tool-call activity summary (`Ran 24 commands, read 11 files… >`).
+                        let mut tool_total = 0usize;
+                        let mut failed_tools = 0usize;
+                        let mut latest_text: Option<String> = None;
+                        let mut latest_thinking: Option<String> = None;
+                        let mut active_tool_desc: Option<String> = None;
+                        let mut state_error: Option<String> = None;
                         if let Some(chat) = self.agents.parked.get(id) {
                             let summary = summarize_agent_tools(&chat.state);
+                            tool_total = summary.total;
+                            failed_tools = summary.failed;
                             let tools_expanded =
                                 self.background_tasks.expanded_tools.contains(&agent.id);
                             let suffix = if summary.total > 0 {
@@ -1346,24 +1615,27 @@ impl Pui {
                                     .fill(colors.surface)
                                     .stroke(Stroke::new(1.0_f32, colors.border))
                                     .corner_radius(8.0)
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
+                                        let row_w = (inner_width - 22.0).max(60.0);
+                                        ui.set_width(row_w);
+                                        ui.set_max_width(row_w);
+                                        ui.spacing_mut().item_spacing.y = 2.0;
                                         for tool in
                                             chat.state.messages.iter().flat_map(|m| &m.tools)
                                         {
-                                            let label = if !tool.command.is_empty() {
-                                                tool.command
-                                                    .lines()
-                                                    .find(|l| !l.trim().is_empty())
-                                                    .unwrap_or(&tool.command)
-                                                    .trim()
-                                                    .to_owned()
-                                            } else if !tool.path.is_empty() {
-                                                format!("{} {}", tool.name, tool.path)
-                                            } else {
-                                                tool.name.clone()
-                                            };
+                                            let full_label = format_agent_tool_label(
+                                                tool,
+                                                node,
+                                                &self.prefs.cwd,
+                                                false,
+                                            );
+                                            let short_label = format_agent_tool_label(
+                                                tool,
+                                                node,
+                                                &self.prefs.cwd,
+                                                true,
+                                            );
                                             let text_color = if tool.failed {
                                                 colors.red
                                             } else if !tool.finished {
@@ -1371,90 +1643,278 @@ impl Pui {
                                             } else {
                                                 colors.muted
                                             };
-                                            ui.horizontal(|ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&label)
-                                                            .monospace()
-                                                            .size(10.5)
-                                                            .color(text_color),
-                                                    )
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(&label);
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if let Some(ms) = tool.duration_ms {
-                                                            ui.label(
-                                                                RichText::new(
-                                                                    format_task_duration(
-                                                                        Duration::from_millis(ms),
-                                                                    ),
-                                                                )
-                                                                .size(10.0)
-                                                                .color(colors.dim),
-                                                            );
-                                                        } else if !tool.finished {
-                                                            ui.label(
-                                                                RichText::new("running")
-                                                                    .size(10.0)
-                                                                    .color(colors.accent),
-                                                            );
-                                                        }
-                                                    },
+                                            let right_status = if let Some(ms) = tool.duration_ms {
+                                                Some((
+                                                    format_task_duration(Duration::from_millis(ms)),
+                                                    colors.dim,
+                                                ))
+                                            } else if !tool.finished {
+                                                Some(("running".to_owned(), colors.accent))
+                                            } else {
+                                                None
+                                            };
+                                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                                egui::vec2(row_w, 18.0),
+                                                Sense::hover(),
+                                            );
+                                            if !ui.is_rect_visible(row_rect) {
+                                                continue;
+                                            }
+                                            let mut right_reserved = 0.0_f32;
+                                            if let Some((status_str, status_color)) = right_status {
+                                                let galley = ui.painter().layout_no_wrap(
+                                                    status_str,
+                                                    FontId::proportional(10.0),
+                                                    status_color,
                                                 );
-                                            });
+                                                right_reserved = galley.size().x + 8.0;
+                                                let pos = egui::pos2(
+                                                    row_rect.right() - galley.size().x,
+                                                    row_rect.center().y - galley.size().y * 0.5,
+                                                );
+                                                ui.painter().galley(pos, galley, status_color);
+                                            }
+                                            let label_max_w = (row_w - right_reserved).max(24.0);
+                                            let mut job = egui::text::LayoutJob::single_section(
+                                                short_label,
+                                                egui::TextFormat {
+                                                    font_id: FontId::monospace(10.5),
+                                                    color: text_color,
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            job.wrap = egui::text::TextWrapping {
+                                                max_width: label_max_w,
+                                                max_rows: 1,
+                                                break_anywhere: true,
+                                                overflow_character: Some('…'),
+                                            };
+                                            let galley = ui.fonts(|f| f.layout_job(job));
+                                            let pos = egui::pos2(
+                                                row_rect.left(),
+                                                row_rect.center().y - galley.size().y * 0.5,
+                                            );
+                                            ui.painter().galley(pos, galley, text_color);
+                                            row_resp.on_hover_text(full_label);
                                         }
                                     });
                             }
                             ui.add_space(10.0);
 
-                            // Latest assistant text / live status / error.
-                            let latest_text = chat
+                            let prose_parts: Vec<&str> = chat
+                                .state
+                                .messages
+                                .iter()
+                                .filter(|m| m.role == "assistant")
+                                .map(|m| m.text.trim())
+                                .filter(|t| !t.is_empty())
+                                .collect();
+                            if !prose_parts.is_empty() {
+                                latest_text = Some(prose_parts.join("\n\n"));
+                            }
+                            latest_thinking = chat
                                 .state
                                 .messages
                                 .iter()
                                 .rev()
-                                .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
-                                .map(|m| m.text.trim().to_owned());
-                            if let Some(text) = latest_text {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(text).size(12.5).color(colors.text),
-                                    )
-                                    .selectable(true)
-                                    .wrap(),
-                                );
-                            } else if let Some(err) = chat.state.error.as_deref() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(err).size(12.0).color(colors.red),
-                                    )
-                                    .selectable(true)
-                                    .wrap(),
-                                );
-                            } else if agent.running {
-                                ui.label(
-                                    RichText::new(&agent.status).size(12.0).color(colors.muted),
-                                );
+                                .filter(|m| m.role == "assistant")
+                                .map(|m| m.thinking.trim())
+                                .find(|t| !t.is_empty())
+                                .map(latest_thinking_excerpt);
+                            active_tool_desc = chat
+                                .state
+                                .messages
+                                .iter()
+                                .flat_map(|m| &m.tools)
+                                .rev()
+                                .find(|t| !t.finished)
+                                .map(|t| format_agent_tool_label(t, node, &self.prefs.cwd, true));
+                            state_error = chat
+                                .state
+                                .error
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                        }
+
+                        let reply_text = latest_text.or_else(|| {
+                            node.result
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        });
+                        let error_notice = node
+                            .failure
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or(state_error);
+
+                        // Subtle tinted warning/error callout above the result when tool calls
+                        // failed or the agent reported an error notice.
+                        if failed_tools > 0 || error_notice.is_some() {
+                            let is_error = error_notice.is_some();
+                            let tint = if is_error { colors.red } else { colors.amber };
+                            egui::Frame::new()
+                                .fill(tint.gamma_multiply(0.10))
+                                .stroke(Stroke::new(1.0_f32, tint.gamma_multiply(0.35)))
+                                .corner_radius(7.0)
+                                .inner_margin(egui::Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    let banner_w = (inner_width - 22.0).max(60.0);
+                                    ui.set_width(banner_w);
+                                    ui.set_max_width(banner_w);
+                                    if let Some(err) = error_notice.as_deref() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(err).size(11.5).color(colors.red),
+                                            )
+                                            .selectable(true)
+                                            .wrap(),
+                                        );
+                                    }
+                                    if failed_tools > 0 {
+                                        if error_notice.is_some() {
+                                            ui.add_space(3.0);
+                                        }
+                                        let notice = if failed_tools == 1 {
+                                            "1 tool call failed during this run.".to_owned()
+                                        } else {
+                                            format!(
+                                                "{failed_tools} tool calls failed during this run."
+                                            )
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(notice).size(11.0).color(
+                                                    if is_error {
+                                                        colors.muted
+                                                    } else {
+                                                        colors.amber
+                                                    },
+                                                ),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            ui.add_space(10.0);
+                        }
+
+                        // Live reasoning / active-step card while running so the user always sees
+                        // what the subagent is investigating even before its final prose turn.
+                        if agent.running
+                            && (latest_thinking.is_some() || active_tool_desc.is_some())
+                        {
+                            egui::Frame::new()
+                                .fill(colors.surface)
+                                .stroke(Stroke::new(1.0_f32, colors.border))
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::symmetric(12, 9))
+                                .show(ui, |ui| {
+                                    let card_w = (inner_width - 26.0).max(60.0);
+                                    ui.set_width(card_w);
+                                    ui.set_max_width(card_w);
+                                    let header = if let Some(active) = active_tool_desc.as_deref() {
+                                        format!("Running · {active}")
+                                    } else {
+                                        "Thinking…".to_owned()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(header).size(11.0).color(colors.accent),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if let Some(thinking) = latest_thinking.as_deref() {
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(thinking)
+                                                    .size(11.5)
+                                                    .color(colors.muted),
+                                            )
+                                            .selectable(true)
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            if reply_text.is_some() {
+                                ui.add_space(10.0);
                             }
-                        } else if let Some(result) = node.result.as_deref() {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(result).size(12.5).color(colors.text),
-                                )
-                                .selectable(true)
-                                .wrap(),
+                        }
+
+                        // Assistant response rendered with Pui's Markdown renderer, or clean
+                        // Claude-style empty/terminal fallback.
+                        if let Some(text) = reply_text.as_deref() {
+                            crate::markdown::show_reply_with_media(
+                                ui,
+                                text,
+                                ("bg-agent-detail-reply", &agent.id),
+                                None,
+                            );
+                        } else if agent.failed {
+                            ui.label(
+                                RichText::new("No result. The agent failed.")
+                                    .size(12.0)
+                                    .color(colors.muted),
+                            );
+                        } else if agent.stopped {
+                            ui.label(
+                                RichText::new("No result. The agent was stopped.")
+                                    .size(12.0)
+                                    .color(colors.muted),
+                            );
+                        } else if agent.running {
+                            if latest_thinking.is_none() && active_tool_desc.is_none() {
+                                if tool_total > 0 && !agent.status.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new(&agent.status).size(12.0).color(colors.muted),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("No activity yet")
+                                            .size(12.0)
+                                            .color(colors.dim),
+                                    );
+                                }
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("No activity yet")
+                                    .size(12.0)
+                                    .color(colors.dim),
                             );
                         }
 
-                        if let Some(err) = node.failure.as_deref() {
-                            ui.add_space(8.0);
-                            ui.add(
-                                egui::Label::new(RichText::new(err).size(12.0).color(colors.red))
-                                    .selectable(true)
-                                    .wrap(),
+                        // Claude-style stats footer when finished/settled.
+                        if !agent.running {
+                            let tokens = self.agent_tokens_for(&agent.id);
+                            let mut stats = Vec::new();
+                            if tool_total > 0 {
+                                stats.push(if tool_total == 1 {
+                                    "1 tool use".to_owned()
+                                } else {
+                                    format!("{tool_total} tool uses")
+                                });
+                            }
+                            if tokens > 0 {
+                                stats.push(format!(
+                                    "{} tokens",
+                                    crate::inline_visual::format_token_count(tokens)
+                                ));
+                            }
+                            stats.push(format_task_duration(agent.elapsed));
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(stats.join(" · "))
+                                    .size(11.0)
+                                    .color(colors.dim),
                             );
                         }
 

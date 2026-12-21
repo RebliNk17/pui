@@ -491,3 +491,32 @@ fn file_mentions_find_names_without_reading_and_insert_quoted_absolute_paths() {
     );
     assert!(app.deliveries.is_empty());
 }
+
+#[test]
+fn ultrareview_completes_in_popup_and_dispatches_with_optional_focus_args() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    focus(&ctx, &mut app, "/ultra");
+    assert_eq!(app.completions.choices.len(), 1);
+    assert_eq!(app.completions.choices[0].label, "/ultrareview");
+    assert_eq!(
+        app.completions.choices[0].description,
+        "Launch parallel multi-agent deep code review of current branch/changes"
+    );
+    frame(&ctx, &mut app, vec![key(egui::Key::Tab)]);
+    assert_eq!(app.draft, "/ultrareview ");
+    assert!(app.deliveries.is_empty());
+
+    // Submit with optional focus arguments.
+    app.draft = "/ultrareview rewind safety".into();
+    frame(&ctx, &mut app, vec![key(egui::Key::Enter)]);
+    assert!(app.draft.is_empty());
+    assert_eq!(app.deliveries.len(), 1);
+    assert!(app.deliveries[0].message.text.contains("rewind safety"));
+    assert!(
+        app.deliveries[0]
+            .message
+            .text
+            .contains("pui_background_agent")
+    );
+}

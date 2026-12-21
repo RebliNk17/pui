@@ -655,6 +655,21 @@ impl WindowSync {
             mirror == &path && !self.owned.contains_key(&path)
         })
     }
+    /// Authoritative OS lock check: another Pui process may still hold the
+    /// session lock while loading or before its first `Work::Publish` lands.
+    pub(super) fn lock_held(&self, path: &Path) -> bool {
+        let Some(directory) = &self.directory else {
+            return false;
+        };
+        let path = identity(path);
+        if self.owned.contains_key(&path) {
+            return true;
+        }
+        let Ok(file) = File::open(directory.join(format!("{}.lock", key(&path)))) else {
+            return false;
+        };
+        matches!(file.try_lock_exclusive(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    }
     pub(super) fn attention_identity(&self, path: &Path) -> PathBuf {
         self.attention_aliases
             .iter()
@@ -1138,7 +1153,10 @@ impl Pui {
                             if changed {
                                 self.sync.fetch(&path);
                             }
-                            if self.sync.peer(&path) && !self.sync.endpoints.contains_key(&path) {
+                            if self.sync.peer(&path)
+                                && !self.sync.endpoints.contains_key(&path)
+                                && !self.sync.lock_held(&path)
+                            {
                                 self.connected = false;
                                 self.loading_chat = false;
                                 self.state.busy = false;
@@ -1180,7 +1198,21 @@ impl Pui {
                         if let Some(title) = snapshot.manual_title {
                             self.prefs.chats.entry(path.clone()).or_default().title = Some(title);
                         }
+                        // Preserve this window's local session_file path spelling when it
+                        // refers to the same canonical session file so sidebar keys never
+                        // split into duplicate rows across case-aliased roots.
+                        let local_session_file = self.state.session_file.clone();
                         self.state = snapshot.state;
+                        if let Some(local) = local_session_file
+                            && identity(Path::new(&local)) == path
+                        {
+                            self.state.session_file = Some(local);
+                        }
+                        if let Some(node) = self.agents.nodes.get_mut(&self.agents.active)
+                            && let Some(file) = self.state.session_file.as_ref()
+                        {
+                            node.path = Some(PathBuf::from(file));
+                        }
                         self.update_session_title();
                         self.state.notice = Some(format!(
                             "Shared chat · {} in another Pui window",
@@ -2769,6 +2801,46 @@ mod tests {
         drop(sync); // Must complete while the descriptor table is still full.
         drop(files);
     }
+    #[test]
+    fn held_lock_prevents_false_owner_closed_error_before_first_publish() {
+        let (directory, path) = location();
+        std::fs::write(&path, "").unwrap();
+        let canonical = identity(&path);
+        let reg_dir = directory.join("registry");
+        let mut owner = app(&reg_dir, &path);
+        let mut mirror = app(&reg_dir, &path);
+        // Owner acquires the lock while still loading (before Work::Publish writes JSON).
+        assert!(owner.sync.claim(&path).unwrap());
+        assert!(!mirror.sync.claim(&path).unwrap());
+        assert!(mirror.sync.lock_held(&path));
+
+        // Inject an empty Registry scan on the mirror while the owner holds the lock.
+        let (tx, rx) = mpsc::channel();
+        mirror.sync.rx = rx;
+        mirror.state.session_file = Some(path.display().to_string());
+        tx.send(ResultEvent::Registry(Vec::new(), false, 1))
+            .unwrap();
+        mirror.poll_window_sync();
+        assert!(
+            mirror.state.error.is_none(),
+            "held lock must not falsely report owning window closed: {:?}",
+            mirror.state.error
+        );
+
+        // Once the owner actually releases the lock, an empty Registry disconnects cleanly.
+        owner.sync.release(&canonical);
+        assert!(!mirror.sync.lock_held(&path));
+        tx.send(ResultEvent::Registry(Vec::new(), true, 2)).unwrap();
+        mirror.poll_window_sync();
+        assert!(
+            mirror
+                .state
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("owning Pui window closed"))
+        );
+    }
+
     #[test]
     fn second_process_lock_probe() {
         let Some(dir) = std::env::var_os("PUI_TEST_SYNC_DIR") else {

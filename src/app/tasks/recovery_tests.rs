@@ -51,6 +51,7 @@ fn app(root: &Path) -> (Pui, Receiver<StoreCommand>) {
         context_window: 600000,
         input_cost: 0.1,
         output_cost: 0.5,
+        ..Default::default()
     }];
     let owner = app.ensure_agent();
     let mut task = Task::new(

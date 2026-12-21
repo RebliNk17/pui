@@ -249,6 +249,7 @@ impl Pui {
         match client.enqueue(record) {
             Ok(id) => {
                 self.new_chat = false;
+                self.undo_rewind = None;
                 self.agent_user_turn();
                 self.pending_receipt(id.clone(), &message, protocol::DeliveryStatus::Sending);
                 self.deliveries.push(Delivery {
@@ -393,13 +394,15 @@ impl Pui {
             return;
         };
         let message = WaitingMessage {
-            text: self.outgoing_text(),
+            text: self.outgoing_text().trim().to_owned(),
             images: self.draft_images.images(),
             mode,
         };
         if !self.remote_action(sync::Action::Queue(message.clone())) {
             self.waiting.entry(path).or_default().push(message);
         }
+        self.undo_rewind = None;
+        self.turn_ux.on_user_submit();
         self.draft.clear();
         self.context_chips.clear();
         self.context_chips.clear_quotes();

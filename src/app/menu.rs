@@ -116,11 +116,13 @@ impl Pui {
             delivery: self.prefs.settings.delivery,
             sidebar: !self.prefs.hide_sidebar,
             agents_board: !self.settings_open && self.kanban.open,
+            factory: !self.settings_open && self.factory.open,
             automation: !self.settings_open && self.automation.open,
             inspector: !self.prefs.hide_inspector
                 && !self.files.is_open()
                 && !self.inspector_panel
-                && !self.background_tasks.open,
+                && !self.background_tasks.open
+                && !self.pr_pane.open,
             inspector_available: ctx.screen_rect().width() > 1110.0,
             files: self.files.files_open(),
             browser: self.files.browser_open(),
@@ -157,10 +159,16 @@ impl Pui {
         match command {
             AgentsBoard => {
                 self.settings_open = false;
+                self.factory.open = false;
                 self.open_agents_board();
+            }
+            Factory => {
+                self.settings_open = false;
+                self.open_factory();
             }
             Automation => {
                 self.settings_open = false;
+                self.factory.open = false;
                 self.open_automation();
             }
             About => self.menu.about = true,
@@ -255,6 +263,7 @@ impl Pui {
             }
             Find => self.open_chat_find(),
             Search => self.open_search(),
+            QuickEntry => self.open_quick_entry(ctx),
             QuickOpen => self.open_quick_files(),
             DarkTheme | LightTheme => {
                 self.prefs.theme = if command == DarkTheme {
@@ -299,15 +308,18 @@ impl Pui {
             Sidebar => self.prefs.hide_sidebar = !self.prefs.hide_sidebar,
             Inspector => {
                 self.kanban.open = false;
+                self.factory.open = false;
                 self.automation.open = false;
                 let shown = self.menu_state(ctx).inspector;
                 self.files.close();
                 self.inspector_panel = false;
                 self.background_tasks.open = false;
+                self.pr_pane.close();
                 self.prefs.hide_inspector = shown;
             }
             Terminal => {
                 self.kanban.open = false;
+                self.factory.open = false;
                 self.automation.open = false;
                 self.settings_open = false;
                 self.terminals.toggle(ctx, &self.prefs.cwd, self.demo);
@@ -316,27 +328,33 @@ impl Pui {
             Files => {
                 self.diff_rx = None;
                 self.kanban.open = false;
+                self.factory.open = false;
                 self.automation.open = false;
                 self.settings_open = false;
                 self.files.toggle(ctx, &self.prefs.cwd);
                 self.inspector_panel = false;
                 self.background_tasks.open = false;
+                self.pr_pane.close();
             }
             Browser => {
                 self.diff_rx = None;
                 self.kanban.open = false;
+                self.factory.open = false;
                 self.automation.open = false;
                 self.settings_open = false;
                 self.files.toggle_browser(ctx, &self.prefs.cwd);
                 self.inspector_panel = false;
                 self.background_tasks.open = false;
+                self.pr_pane.close();
             }
             Changes => {
                 self.kanban.open = false;
+                self.factory.open = false;
                 self.automation.open = false;
                 self.settings_open = false;
                 self.files.close();
                 self.background_tasks.open = false;
+                self.pr_pane.close();
                 self.inspector_panel = !self.inspector_panel;
                 self.prefs.hide_inspector = false;
                 if self.inspector_panel {
@@ -360,6 +378,8 @@ impl Pui {
         let colors = theme::palette(ui.ctx());
         let state = self.menu_state(ui.ctx());
         let active_tasks = self.automation.active_count();
+        let factory_gates = self.factory.needs_human_count();
+        let factory_active = self.factory.active_lanes_count();
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for (label, icon, command, selected) in [
@@ -368,6 +388,12 @@ impl Pui {
                     Icon::Board,
                     Command::AgentsBoard,
                     state.agents_board,
+                ),
+                (
+                    "Software Factory",
+                    Icon::Spark,
+                    Command::Factory,
+                    state.factory,
                 ),
                 (
                     "Scheduled tasks",
@@ -407,20 +433,43 @@ impl Pui {
                     icon,
                     color,
                 );
-                let badge = (command == Command::Automation && active_tasks > 0).then(|| {
-                    ui.painter().layout_no_wrap(
-                        format!("{active_tasks} active"),
-                        FontId::proportional(11.0),
+                let badge = if command == Command::Automation && active_tasks > 0 {
+                    Some((
+                        ui.painter().layout_no_wrap(
+                            format!("{active_tasks} active"),
+                            FontId::proportional(11.0),
+                            colors.green,
+                        ),
                         colors.green,
-                    )
-                });
-                let label_right = if let Some(badge) = badge {
+                    ))
+                } else if command == Command::Factory && factory_gates > 0 {
+                    Some((
+                        ui.painter().layout_no_wrap(
+                            format!("{factory_gates} gate"),
+                            FontId::proportional(11.0),
+                            colors.amber,
+                        ),
+                        colors.amber,
+                    ))
+                } else if command == Command::Factory && factory_active > 0 {
+                    Some((
+                        ui.painter().layout_no_wrap(
+                            format!("{factory_active} running"),
+                            FontId::proportional(11.0),
+                            colors.accent,
+                        ),
+                        colors.accent,
+                    ))
+                } else {
+                    None
+                };
+                let label_right = if let Some((badge, badge_color)) = badge {
                     let pos = egui::pos2(
                         rect.right() - badge.size().x - 10.0,
                         rect.center().y - badge.size().y / 2.0,
                     );
                     let left = pos.x - 8.0;
-                    ui.painter().galley(pos, badge, colors.green);
+                    ui.painter().galley(pos, badge, badge_color);
                     left
                 } else {
                     rect.right() - 10.0
@@ -590,6 +639,7 @@ mod tests {
         );
         for command in [
             Command::NewChat,
+            Command::QuickEntry,
             Command::OpenProject,
             Command::LightTheme,
             Command::DarkTheme,

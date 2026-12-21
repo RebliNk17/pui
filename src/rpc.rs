@@ -38,7 +38,20 @@ enum Control {
     WriteFailed(String),
 }
 
+/// Process-local identity for the current RPC session. Cloning this token never
+/// keeps the client, its channels, or its subprocess alive.
+#[derive(Clone, Default)]
+pub(crate) struct LocalSession(Arc<()>);
+
+impl LocalSession {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 pub struct Client {
+    local_session: Option<LocalSession>,
+    local_pid: Arc<std::sync::atomic::AtomicU32>,
     tx: Sender<Request>,
     control: Sender<Control>,
     pub events: Receiver<Event>,
@@ -55,6 +68,16 @@ pub fn pi_binary() -> PathBuf {
 }
 
 impl Client {
+    pub(crate) fn local_session(&self) -> Option<&LocalSession> {
+        self.local_session
+            .as_ref()
+            .filter(|_| self.worker.as_ref().is_some_and(|w| !w.is_finished()))
+    }
+    /// OS child identity observed by this supervisor. A missing PID is not proof of exit.
+    pub(crate) fn local_pid(&self) -> Option<u32> {
+        let pid = self.local_pid.load(Ordering::Acquire);
+        (pid > 0).then_some(pid)
+    }
     #[cfg(test)]
     pub(crate) fn stub() -> Self {
         Self::stub_with_events().0
@@ -85,6 +108,8 @@ impl Client {
         });
         (
             Self {
+                local_session: Some(LocalSession::default()),
+                local_pid: Default::default(),
                 tx,
                 control,
                 events,
@@ -130,6 +155,8 @@ impl Client {
             ctx.request_repaint();
         });
         Self {
+            local_session: None,
+            local_pid: Default::default(),
             tx,
             control,
             events,
@@ -149,6 +176,8 @@ impl Client {
         let (events_tx, events) = mpsc::channel();
         let cwd = cwd.to_path_buf();
         let session = session.map(Path::to_path_buf);
+        let local_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let worker_pid = local_pid.clone();
         let binary = pi_binary();
         let writer_tx = tx.clone();
         let (control, control_rx) = mpsc::channel();
@@ -156,6 +185,7 @@ impl Client {
         let worker = thread::spawn(move || {
             if let Err(error) = run(
                 &binary,
+                Some(&worker_pid),
                 &launch,
                 &cwd,
                 session.as_deref(),
@@ -172,6 +202,8 @@ impl Client {
             ctx.request_repaint();
         });
         Self {
+            local_session: Some(LocalSession::default()),
+            local_pid,
             tx,
             control,
             events,
@@ -188,12 +220,15 @@ impl Client {
         let (control, control_rx) = mpsc::channel();
         let writer_tx = tx.clone();
         let worker_control = control.clone();
+        let local_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let worker_pid = local_pid.clone();
         let worker = thread::spawn(move || {
             if let Err(error) = run(
                 Path::new(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/fixtures/pi-side-chat.py"
                 )),
+                Some(&worker_pid),
                 &Launch::default(),
                 Path::new(env!("CARGO_MANIFEST_DIR")),
                 None,
@@ -209,6 +244,8 @@ impl Client {
             let _ = events_tx.send(Event::Exited);
         });
         Self {
+            local_session: Some(LocalSession::default()),
+            local_pid,
             tx,
             control,
             events,
@@ -237,6 +274,16 @@ impl Client {
         self.enqueue(record).map(|_| ())
     }
     pub fn enqueue(&mut self, mut record: Value) -> Result<String, String> {
+        // A reused transport can switch away and back between scheduler ticks.
+        // Invalidate before sending even if the requested switch is later refused.
+        if self.local_session.is_some()
+            && matches!(
+                record["type"].as_str(),
+                Some("switch_session" | "new_session" | "fork" | "set_model" | "cycle_model")
+            )
+        {
+            self.local_session = Some(LocalSession::default());
+        }
         if record["type"] != "extension_ui_response" {
             self.next_id += 1;
             record["id"] = format!("pui-{}", self.next_id).into();
@@ -271,6 +318,14 @@ pub(crate) fn child_path() -> Option<std::ffi::OsString> {
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let mut paths =
         crate::runtime::prepend_bundle_path(&inherited, crate::runtime::active_bundle().as_deref());
+    // Expose this exact app bundle's `pui` CLI (dev dist vs /Applications/Pui.app)
+    // to child processes so `pui mcp ...` works inside Pui without ambiguity.
+    if let Some(macos_dir) = crate::runtime::bundle_macos_dir() {
+        let insert_at = usize::from(crate::runtime::active_bundle().is_some());
+        if !paths.iter().any(|p| p == &macos_dir) {
+            paths.insert(insert_at.min(paths.len()), macos_dir);
+        }
+    }
     // Finder doesn't inherit shell startup files (nvm/Homebrew are often absent).
     if let Some(home) = dirs::home_dir() {
         paths.push(home.join(".local/share/pi-node/current/bin"));
@@ -301,6 +356,7 @@ pub struct Launch {
     pub worker: bool,
     pub task_role: Option<String>,
     pub settings: Value,
+    pub family_notes_dir: Option<PathBuf>,
 }
 
 #[cfg(not(test))]
@@ -327,6 +383,7 @@ fn adapter_path() -> Result<PathBuf, String> {
 #[allow(clippy::too_many_arguments)]
 fn run(
     binary: &Path,
+    observed_pid: Option<&std::sync::atomic::AtomicU32>,
     launch: &Launch,
     cwd: &Path,
     session: Option<&Path>,
@@ -343,12 +400,26 @@ fn run(
     command.arg("--extension").arg(adapter_path()?);
     command.env("PUI_AGENT_CHILD", if launch.worker { "1" } else { "0" });
     command.env("PUI_TASK_ROLE", launch.task_role.as_deref().unwrap_or(""));
+    if let Some(notes_dir) = &launch.family_notes_dir {
+        command.env("PUI_FAMILY_NOTES_DIR", notes_dir);
+    } else {
+        command.env_remove("PUI_FAMILY_NOTES_DIR");
+    }
     if let Some(data) = dirs::data_local_dir() {
         command.env("PUI_CHECKPOINT_DIR", data.join("pui/checkpoints-v1"));
     }
-    if let Some(vars) = crate::runtime::shell_provider_env() {
+    let mut shell_vars: serde_json::Map<String, Value> = crate::runtime::shell_provider_env()
+        .and_then(|raw| serde_json::from_str::<serde_json::Map<String, Value>>(&raw).ok())
+        .unwrap_or_default();
+    for (k, v) in crate::git_env::env_for_path_blocking(cwd) {
+        shell_vars.insert(k, Value::String(v));
+    }
+    if !shell_vars.is_empty() {
         // Withheld from Pi's provider discovery; restored for agent shell commands.
-        command.env("PUI_SHELL_PROVIDER_ENV", vars);
+        command.env(
+            "PUI_SHELL_PROVIDER_ENV",
+            Value::Object(shell_vars).to_string(),
+        );
     } else {
         command.env_remove("PUI_SHELL_PROVIDER_ENV");
     }
@@ -391,6 +462,9 @@ fn run(
             binary.display()
         )
     })?;
+    if let Some(pid) = observed_pid {
+        pid.store(child.id(), Ordering::Release);
+    }
     let stdin = child.stdin.take().ok_or("Missing Pi stdin")?;
     let stdout = child.stdout.take().ok_or("Missing Pi stdout")?;
     let stderr = child.stderr.take().ok_or("Missing Pi stderr")?;
@@ -711,6 +785,7 @@ else:
         let worker = thread::spawn(move || {
             let result = run(
                 Path::new("python3"),
+                None,
                 &launch,
                 Path::new(env!("CARGO_MANIFEST_DIR")),
                 None,
@@ -724,6 +799,8 @@ else:
             let _ = finished_tx.send(result);
         });
         let client = Client {
+            local_session: Some(LocalSession::default()),
+            local_pid: Default::default(),
             tx,
             control,
             events,
@@ -909,6 +986,7 @@ else:
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/fixtures/pi-rpc.py"
                 )),
+                None,
                 &Launch::default(),
                 Path::new(env!("CARGO_MANIFEST_DIR")),
                 None,
@@ -974,6 +1052,8 @@ else:
         let (_events, rx) = mpsc::channel();
         let (control, _control_rx) = mpsc::channel();
         let client = Client {
+            local_session: Some(LocalSession::default()),
+            local_pid: Default::default(),
             tx,
             control,
             events: rx,

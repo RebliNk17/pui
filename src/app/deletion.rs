@@ -705,11 +705,13 @@ impl Pui {
             self.interrupt = None;
             self.deliveries.clear();
             self.history_pending = None;
+            self.undo_rewind = None;
             self.history_view = Default::default();
             self.history_drafts.clear();
             self.completion_run = Default::default();
             self.attention_observed = Default::default();
             self.questions = Default::default();
+            self.turn_ux = Default::default();
             self.current_dialog.clear();
             self.pending_dialog = None;
             self.recall = Default::default();

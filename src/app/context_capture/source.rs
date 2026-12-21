@@ -11,6 +11,7 @@ struct SourceMenu {
     kind: Kind,
     seen: u64,
     position: egui::Pos2,
+    context_menu: bool,
 }
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
@@ -233,16 +234,23 @@ pub(super) fn menu(
             input.consume_key(egui::Modifiers::COMMAND, egui::Key::Backspace);
             input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
         });
+        let context_menu = response.secondary_clicked();
         let range = egui::text_selection::LabelSelectionState::load(ctx)
             .range_for_response(response)
             .map(|range| range.as_sorted_char_range());
         let (selected, excerpt) = snapshot(range);
         let seen = ctx.cumulative_pass_nr();
-        let position = if auto {
-            // Float just above the release point so the selection stays visible.
+        let position = if auto && !context_menu {
+            // Float cleanly above the selected line so the popup never covers the text.
+            let min_y = ctx.screen_rect().top() + 8.0;
             ctx.input(|i| i.pointer.interact_pos())
-                .map(|p| p - egui::vec2(12.0, 46.0))
-                .unwrap_or(response.rect.left_top())
+                .map(|p| egui::pos2(p.x - 12.0, (p.y - 60.0).max(min_y)))
+                .unwrap_or_else(|| {
+                    egui::pos2(
+                        response.rect.left(),
+                        (response.rect.top() - 52.0).max(min_y),
+                    )
+                })
         } else {
             response
                 .interact_pointer_pos()
@@ -259,6 +267,7 @@ pub(super) fn menu(
                     kind,
                     seen,
                     position,
+                    context_menu,
                 },
             )
         });
@@ -298,6 +307,17 @@ pub(super) fn menu(
         else {
             return;
         };
+        if ui
+            .add_enabled(
+                menu.selected.is_some(),
+                egui::Button::new("Copy").shortcut_text("⌘C").wrap(),
+            )
+            .clicked()
+            && let Some(selected) = &menu.selected
+        {
+            ui.ctx().copy_text(selected.text.clone());
+            ui.close();
+        }
         let selection = ui.add_enabled(
             menu.selected.is_some(),
             egui::Button::new(menu.kind.action()).wrap(),
@@ -319,16 +339,27 @@ pub(super) fn menu(
             enqueue(ctx, selected);
             ui.close();
         }
-        if let Some(excerpt) = &menu.excerpt
-            && ui
+        if let Some(excerpt) = &menu.excerpt {
+            if ui
+                .add_enabled(
+                    !excerpt.text.is_empty(),
+                    egui::Button::new("Copy all").wrap(),
+                )
+                .clicked()
+            {
+                ui.ctx().copy_text(excerpt.text.clone());
+                ui.close();
+            }
+            if ui
                 .add_enabled(
                     !excerpt.text.is_empty(),
                     egui::Button::new("Add file excerpt to chat").wrap(),
                 )
                 .clicked()
-        {
-            enqueue(ctx, excerpt);
-            ui.close();
+            {
+                enqueue(ctx, excerpt);
+                ui.close();
+            }
         }
         ui.add(egui::Label::new(theme::small(ui, menu.kind.hint())).wrap());
         #[cfg(test)]
@@ -403,7 +434,70 @@ fn rendered_popover(ctx: &egui::Context, response: &egui::Response, owner: egui:
         else {
             return;
         };
-        let width = 300.0_f32.min((ctx.screen_rect().width() - 40.0).max(160.0));
+        let enabled = menu.selected.is_some();
+        if menu.context_menu {
+            theme::menu_controls(ui);
+            let width = 280.0_f32.min((ctx.screen_rect().width() - 40.0).max(160.0));
+            ui.set_width(width);
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new("Copy").shortcut_text("⌘C").wrap(),
+                )
+                .clicked()
+                && let Some(selected) = &menu.selected
+            {
+                ui.ctx().copy_text(selected.text.clone());
+                egui::Popup::close_id(ctx, owner);
+                return;
+            }
+            if let Some(excerpt) = &menu.excerpt
+                && ui
+                    .add_enabled(
+                        !excerpt.text.is_empty(),
+                        egui::Button::new("Copy block").wrap(),
+                    )
+                    .clicked()
+            {
+                ui.ctx().copy_text(excerpt.text.clone());
+                egui::Popup::close_id(ctx, owner);
+                return;
+            }
+            let quote_item = ui.add_enabled(
+                enabled,
+                egui::Button::new("Quote in chat")
+                    .shortcut_text("⌘⇧Q")
+                    .wrap(),
+            );
+            if secondary && enabled {
+                ui.memory_mut(|memory| {
+                    memory.request_focus_with_filter(
+                        quote_item.id,
+                        egui::EventFilter {
+                            escape: true,
+                            ..Default::default()
+                        },
+                    )
+                });
+            }
+            #[cfg(test)]
+            ctx.data_mut(|data| {
+                data.insert_temp(egui::Id::new("source-context-selection"), quote_item.rect)
+            });
+            if quote_item.clicked()
+                && let Some(selected) = &menu.selected
+            {
+                enqueue(ctx, selected);
+                egui::Popup::close_id(ctx, owner);
+                return;
+            }
+            ui.separator();
+        }
+        let width = if menu.context_menu {
+            280.0_f32.min((ctx.screen_rect().width() - 40.0).max(160.0))
+        } else {
+            300.0_f32.min((ctx.screen_rect().width() - 40.0).max(160.0))
+        };
         ui.set_width(width);
         let mut question = ui
             .ctx()
@@ -412,7 +506,6 @@ fn rendered_popover(ctx: &egui::Context, response: &egui::Response, owner: egui:
         let mut submit: Option<(bool, bool)> = None; // (with question, send)
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let enabled = menu.selected.is_some();
             let (rect, quote) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::click());
             let quote = if enabled {
                 quote
@@ -450,8 +543,12 @@ fn rendered_popover(ctx: &egui::Context, response: &egui::Response, owner: egui:
                 ui.label(theme::small(ui, Kind::Rendered.hint()));
             });
             #[cfg(test)]
-            ctx.data_mut(|data| data.insert_temp(egui::Id::new("source-context-selection"), rect));
-                    if enabled && quote.clicked() {
+            if !menu.context_menu {
+                ctx.data_mut(|data| {
+                    data.insert_temp(egui::Id::new("source-context-selection"), rect)
+                });
+            }
+            if enabled && quote.clicked() {
                 submit = Some((false, false));
             }
             let send_w = 28.0;
@@ -506,8 +603,9 @@ fn rendered_popover(ctx: &egui::Context, response: &egui::Response, owner: egui:
             {
                 submit = Some((true, true));
             }
-            // Focus the field when the popover opens so the user can type right away.
+            // Focus the field when the selection popover opens so the user can type right away.
             if enabled
+                && !menu.context_menu
                 && !ui.ctx().memory(|m| m.had_focus_last_frame(field_id))
                 && submit.is_none()
                 && ui

@@ -12,6 +12,7 @@ mod chat_find;
 mod completions;
 mod composer_hints;
 mod composer_history;
+mod composer_rail;
 pub(crate) mod composer_text;
 mod composer_toolbar;
 mod confirmations;
@@ -20,6 +21,8 @@ mod deletion;
 mod diagnostics;
 mod dictation;
 mod diff_viewer;
+mod environments;
+mod factory;
 mod files;
 mod kanban;
 mod menu;
@@ -31,16 +34,21 @@ mod navigation;
 mod new_chat;
 mod notifications;
 mod panel_resize;
+mod parallel_attempts;
 mod permission_picker;
 mod permission_worker;
 #[cfg(test)]
 mod persistence_tests;
 mod pi_folder;
+mod power_tools;
+mod pr_pane;
+mod prewarm;
 mod prompt_ui;
 #[cfg(test)]
 mod prompt_ui_tests;
 mod prompts;
 mod questions;
+mod quick_entry;
 mod remote_host;
 mod resource_reload;
 mod restart;
@@ -55,13 +63,17 @@ mod sidebar;
 mod sidebar_order;
 mod sidebar_tree;
 mod sidebar_view;
+mod split_view;
 mod sync;
 mod tasks;
 mod terminal;
+mod text_autocomplete;
+mod turn_ux;
 mod updates;
 pub(crate) use updates::install_staged_update;
 mod views;
 mod webview;
+mod worktree_cleanup;
 
 use crate::{
     Options,
@@ -95,6 +107,7 @@ struct Preferences {
     color_styles: theme::Styles,
     agent_concurrency: usize,
     agent_tree: Vec<agents::AgentRecord>,
+    saved_background_tasks: background_tasks::SavedBackgroundTasks,
     hide_sidebar: bool,
     hide_inspector: bool,
     /// Set by "Don't ask again" on the Bypass confirmation; reset in Settings → Permissions.
@@ -130,6 +143,11 @@ struct Preferences {
     pi_migration_dismissed: bool,
     /// Give Pi provider API keys from environment variables (off by default).
     use_environment_keys: bool,
+    /// Disable phased parallel dynamic workflows (enabled by default).
+    dynamic_workflows_disabled: bool,
+    environments: Vec<environments::Environment>,
+    git_accounts: Vec<crate::git_env::GitAccount>,
+    active_environment_id: Option<String>,
 }
 
 impl Preferences {
@@ -188,6 +206,8 @@ pub struct Pui {
     restart_pending: Vec<restart::Checkpoint>,
     tasks: tasks::Tasks,
     kanban: kanban::Board,
+    factory: factory::Factory,
+    power_tools: power_tools::PowerTools,
     automation: automation::Automation,
     deletion: deletion::View,
     ultracode: bool,
@@ -207,7 +227,11 @@ pub struct Pui {
     worker_upgrade_pending: Option<(String, settings::PermissionMode)>,
     history_view: rewind::View,
     history_pending: Option<rewind::Pending>,
+    undo_rewind: Option<rewind::UndoRewind>,
     history_drafts: Vec<run_status::WaitingMessage>,
+    composer_rail: composer_rail::ComposerRail,
+    prewarm: prewarm::Prewarm,
+    quick_entry: quick_entry::QuickEntry,
     waiting: std::collections::BTreeMap<PathBuf, Vec<run_status::WaitingMessage>>,
     deliveries: Vec<run_status::Delivery>,
     interrupt: Option<run_status::Interrupt>,
@@ -216,6 +240,7 @@ pub struct Pui {
     context_chips: context_capture::Draft,
     recall: composer_history::Recall,
     composer_hints: composer_hints::Hints,
+    text_autocomplete: text_autocomplete::TextAutocomplete,
     demo_composer_hints: bool,
     recall_width: f32,
     completions: completions::View,
@@ -225,6 +250,7 @@ pub struct Pui {
     chat_folder_rx: Option<Receiver<Option<PathBuf>>>,
     chat_folder_target: Option<String>,
     project_picker: new_chat::project_picker::Picker,
+    env_view: environments::EnvironmentView,
     paste_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "macos")]
     _paste_monitor: Option<attachments::PasteMonitor>,
@@ -269,9 +295,14 @@ pub struct Pui {
     transcript: Transcript,
     outputs: Vec<RecordedFile>,
     pulls: crate::pulls::Pulls,
+    jira: crate::jira::Jira,
     output_revision: u64,
     inspector_panel: bool,
     background_tasks: background_tasks::BackgroundTasks,
+    pr_pane: pr_pane::PrPane,
+    parallel_attempts: parallel_attempts::ParallelAttempts,
+    split_view: split_view::SplitView,
+    worktree_cleanup: worktree_cleanup::WorktreeCleanup,
     files: files::Browser,
     preview_opens: Vec<String>,
     session_layouts: session_layout::SessionLayouts,
@@ -280,6 +311,7 @@ pub struct Pui {
     diff_rx: Option<workspace::read_only::Request<changes::git_files::Loaded>>,
     dialog_text: String,
     questions: questions::View,
+    turn_ux: turn_ux::TurnUx,
     question_designs: Option<questions::designs::Preview>,
     current_dialog: String,
     pending_dialog: Option<String>,
@@ -315,6 +347,9 @@ impl Pui {
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
         prefs.settings.normalize_update_preferences();
+        prefs.settings.normalize_sandbox_preferences();
+        prefs.settings.normalize_auto_rules();
+        prefs.settings.normalize_status_line_command();
         // Before any Pi process or session discovery: adopt or offer Pui's Pi folder.
         let pi_folder = if options.demo || cfg!(test) {
             pi_folder::PiFolder::default()
@@ -383,6 +418,8 @@ impl Pui {
             attention_observed: Default::default(),
             attention_dock: attention::DockWindow::new(options.demo && options.demo_attention_dock),
             restart_pending: prefs.restart_checkpoints.clone(),
+            factory: factory::Factory::load(options.demo, &prefs.cwd),
+            power_tools: power_tools::PowerTools::load(options.demo, &prefs.cwd),
             prefs,
             demo: options.demo,
             agents: Default::default(),
@@ -408,7 +445,11 @@ impl Pui {
             worker_upgrade_pending: None,
             history_view: Default::default(),
             history_pending: None,
+            undo_rewind: None,
             history_drafts: Vec::new(),
+            composer_rail: Default::default(),
+            prewarm: Default::default(),
+            quick_entry: Default::default(),
             waiting: Default::default(),
             deliveries: Vec::new(),
             interrupt: None,
@@ -417,6 +458,7 @@ impl Pui {
             context_chips: Default::default(),
             recall: Default::default(),
             composer_hints: Default::default(),
+            text_autocomplete: Default::default(),
             demo_composer_hints: options.demo_composer_hints,
             recall_width: 700.0,
             completions: Default::default(),
@@ -426,6 +468,7 @@ impl Pui {
             chat_folder_rx: None,
             chat_folder_target: None,
             project_picker: Default::default(),
+            env_view: Default::default(),
             paste_requested,
             #[cfg(target_os = "macos")]
             _paste_monitor: paste_monitor,
@@ -479,9 +522,14 @@ impl Pui {
             transcript: Transcript::default(),
             outputs: Vec::new(),
             pulls: Default::default(),
+            jira: Default::default(),
             output_revision: u64::MAX,
             inspector_panel: false,
             background_tasks: Default::default(),
+            pr_pane: Default::default(),
+            parallel_attempts: Default::default(),
+            split_view: Default::default(),
+            worktree_cleanup: Default::default(),
             files: Default::default(),
             preview_opens: Vec::new(),
             session_layouts: Default::default(),
@@ -490,6 +538,7 @@ impl Pui {
             diff_rx: None,
             dialog_text: String::new(),
             questions: Default::default(),
+            turn_ux: Default::default(),
             question_designs: options.demo_question_designs.then(Default::default),
             current_dialog: String::new(),
             pending_dialog: None,
@@ -614,6 +663,18 @@ impl Pui {
             if options.demo_automation {
                 app.demo_automation();
                 app.open_automation();
+            } else if let Some(tab) = options.demo_factory.as_deref() {
+                app.open_factory();
+                // Keep the native sample exhibit independent of session titles in the global sidebar.
+                app.prefs.hide_sidebar = true;
+                app.factory.tab = match tab {
+                    "queue" => factory::FactoryTab::Queue,
+                    "context" => factory::FactoryTab::Context,
+                    "governance" => factory::FactoryTab::Governance,
+                    "audit" => factory::FactoryTab::Observability,
+                    _ => factory::FactoryTab::Floor,
+                };
+                app.open_factory_desk_sample(tab);
             } else if options.demo_kanban {
                 app.demo_kanban_agents();
                 app.open_agents_board();
@@ -628,6 +689,18 @@ impl Pui {
                 if options.demo_task_proposal {
                     app.tasks.demo_proposal();
                 }
+            }
+            if options.demo_workflow {
+                app.demo_workflow();
+                if options.demo_agent_detail {
+                    app.demo_agent_detail();
+                }
+            }
+            if options.demo_turn_ux {
+                app.demo_turn_ux();
+            }
+            if options.demo_shell_run {
+                app.demo_shell_run();
             }
             if options.demo_working {
                 app.state.busy = true;
@@ -699,6 +772,9 @@ impl Pui {
             }
             if options.demo_changes {
                 app.inspector_panel = true;
+            }
+            if options.demo_pr {
+                app.demo_pr();
             }
             if options.demo_inline_review {
                 let source=(0..4).map(|n|format!("@@ -{} +{} @@ synthetic hunk {}\n-old value\n+new literal value 世界\n",n*20+1,n*20+1,n+1)).collect::<String>();
@@ -1015,19 +1091,21 @@ impl Pui {
         self.preview_rx = None;
         self.preview_partial = false;
         self.uncertain_deliveries();
-        let restart_notice = if session.is_some()
-            && self.state.session_file.as_deref().map(std::path::Path::new) == session.as_deref()
-        {
+        let same_session = session.is_some()
+            && self.state.session_file.as_deref().map(std::path::Path::new) == session.as_deref();
+        if !same_session {
+            self.turn_ux = Default::default();
+        }
+        let restart_notice = if same_session {
             std::mem::take(&mut self.state.restart_notice)
         } else {
             String::new()
         };
-        let pending_messages =
-            if self.state.session_file.as_deref().map(std::path::Path::new) == session.as_deref() {
-                std::mem::take(&mut self.state.pending_messages)
-            } else {
-                Vec::new()
-            };
+        let pending_messages = if same_session {
+            std::mem::take(&mut self.state.pending_messages)
+        } else {
+            Vec::new()
+        };
         self.state = State {
             pending_messages,
             restart_notice,
@@ -1078,12 +1156,16 @@ impl Pui {
                     ctx.clone(),
                 ));
             } else {
+                let family_notes_dir = (!self.agents.active.is_empty())
+                    .then(|| self.family_notes_dir(&self.agents.active))
+                    .flatten();
                 self.client = Some(rpc::Client::start_with(
                     &self.prefs.cwd,
                     session.as_deref(),
                     ctx.clone(),
                     rpc::Launch {
                         settings: self.agent_settings(&self.agents.active).payload(),
+                        family_notes_dir,
                         ..Default::default()
                     },
                 ));
@@ -1119,6 +1201,8 @@ impl Pui {
             || self.resource_reload.connector_pending()
             || !self.draft.is_empty()
             || !self.draft_images.is_empty()
+            || self.undo_rewind.is_some()
+            || self.pr_pane.has_active_autofix(&self.agents.active)
             || self.sync_live_owner()
             || (!self.is_mirror()
                 && self.client.is_some()
@@ -1130,6 +1214,7 @@ impl Pui {
             return;
         }
         self.kanban.open = false;
+        self.factory.open = false;
         self.automation.open = false;
         self.tasks.open = false;
         let path = session.path.clone();
@@ -1157,10 +1242,13 @@ impl Pui {
             if self.agents.nodes[&id].stopped && self.agents.nodes[&id].status != "Saved" {
                 return;
             }
-            if self.has_tree() {
-                if self.client.is_none() && !self.resume_agent() {
+            if self.client.is_none() {
+                if !self.resume_agent() {
                     self.connect(&self.ctx.clone(), Some(path));
                 }
+                return;
+            }
+            if self.has_tree() {
                 return;
             }
         }
@@ -1208,6 +1296,7 @@ impl Pui {
             self.prefs.cwd = session.cwd;
         }
         self.workspace_rx = None;
+        self.undo_rewind = None;
         self.draft.clear();
         self.context_chips.clear();
         self.context_chips.clear_quotes();
@@ -1319,8 +1408,17 @@ impl Pui {
         self.poll_history();
         self.poll_other_agents();
         self.poll_background_tasks();
+        self.poll_pr_pane();
+        self.poll_parallel_attempts();
+        self.poll_split_view();
+        self.poll_worktree_cleanup();
+        self.poll_composer_rail();
+        self.poll_quick_entry();
+        self.poll_factory();
+        self.poll_power_tools();
         self.poll_automation();
         self.poll_views();
+        self.poll_browser_auto_verify();
         self.publish_live();
         self.poll_window_sync();
         self.poll_remote();
@@ -1381,6 +1479,7 @@ impl Pui {
                     }
                     self.resource_reload_record(&record);
                     self.completion_event(&record);
+                    self.observe_review_meter(&record);
                     self.agent_event(&record);
                     if record["type"] == "extension_ui_request"
                         && record["method"] == "input"
@@ -1407,6 +1506,9 @@ impl Pui {
                         continue;
                     }
                     if self.open_request(&record) {
+                        continue;
+                    }
+                    if self.factory_conversation_rpc(&record) {
                         continue;
                     }
                     if self.control_request(&record) {
@@ -1487,8 +1589,25 @@ impl Pui {
                         && record["result"].is_object()
                         && record["aborted"] != true
                         && !record["errorMessage"].is_string();
+                    let settled_clean = kind == "agent_settled"
+                        && record["aborted"] != true
+                        && !record["errorMessage"].is_string();
+                    if matches!(kind.as_str(), "agent_start" | "turn_start") {
+                        self.files.on_agent_turn_start(&self.state.messages);
+                    }
                     let user_message = matches!(kind.as_str(), "message_start" | "message_end")
                         && record["message"]["role"] == "user";
+                    let post_tool_hook = (kind == "tool_execution_end").then(|| {
+                        let tool_name = protocol::string(&record, "toolName");
+                        let file_path = record["args"]["path"]
+                            .as_str()
+                            .or_else(|| record["result"]["details"]["path"].as_str())
+                            .map(str::to_owned);
+                        (
+                            (!tool_name.is_empty()).then(|| tool_name.to_owned()),
+                            file_path,
+                        )
+                    });
                     let was_compacting = self.state.compacting;
                     self.state.apply(record);
                     if kind == "response"
@@ -1518,7 +1637,10 @@ impl Pui {
                         }
                         self.remember_model_catalog(&command);
                     }
-                    if user_message || (kind == "response" && command == "get_entries") {
+                    if user_message
+                        || (kind == "response"
+                            && matches!(command.as_str(), "get_entries" | "get_messages"))
+                    {
                         self.state.reconcile_pending_messages();
                     }
                     self.interrupt_response(&record_for_interrupt);
@@ -1558,6 +1680,14 @@ impl Pui {
                     if kind == "response" && success && command == "prompt" {
                         self.send(protocol::command("get_commands"));
                     }
+                    if let Some((tool_name, file_path)) = post_tool_hook {
+                        self.fire_lifecycle_hooks(
+                            crate::hooks::HookEvent::PostToolUse,
+                            tool_name,
+                            file_path,
+                            None,
+                        );
+                    }
                     if kind == "agent_settled" {
                         if !self.demo {
                             self.usage.refresh(&self.ctx, false);
@@ -1565,8 +1695,20 @@ impl Pui {
                         self.send(protocol::command("get_session_stats"));
                         self.send(protocol::command("get_state"));
                         if !self.agents.background {
+                            self.mark_status_line_dirty();
                             self.refresh_workspace();
                             self.refresh_sessions();
+                            if settled_clean {
+                                self.fire_lifecycle_hooks(
+                                    crate::hooks::HookEvent::Stop,
+                                    None,
+                                    None,
+                                    self.state.chat_title(),
+                                );
+                            }
+                            if settled_clean && !self.demo && !self.is_mirror() {
+                                self.files.on_agent_turn_settled(&self.state.messages);
+                            }
                         }
                     }
                     if success
@@ -1586,10 +1728,14 @@ impl Pui {
                 rpc::Event::Error(error) => {
                     self.attention_failure();
                     self.uncertain_deliveries();
-                    self.agent_failed(&error);
-                    self.state.error = Some(error);
+                    // A transport error after genuine settle is not a lost or failed review.
+                    if !self.factory_clean_settled_worker() {
+                        self.agent_failed(&error);
+                        self.state.error = Some(error);
+                    }
                 }
                 rpc::Event::Exited => {
+                    self.observe_review_exit();
                     self.attention_failure();
                     self.attention_observed = Default::default();
                     self.cancel_workflows_for(&self.agents.active.clone());
@@ -1790,6 +1936,7 @@ impl Pui {
             } else {
                 self.workspace_retry = false;
                 self.workspace = result;
+                self.mark_status_line_dirty();
                 self.diff_rx = None; // a refreshed repository snapshot invalidates an in-flight open
                 self.changes.invalidate();
             }
@@ -1805,6 +1952,7 @@ impl Pui {
         self.cancel_git_open_for_file_navigation();
         let git_review_overlay = self.settings_open
             || self.search_open
+            || self.quick_entry.is_open()
             || self.kanban.open
             || self.automation.open
             || self.tasks.open
@@ -1850,6 +1998,35 @@ impl Pui {
         if self.output_revision != self.state.outputs_revision {
             self.outputs = activity::recorded_files(&self.state.messages);
             self.output_revision = self.state.outputs_revision;
+        }
+    }
+
+    pub(super) fn poll_browser_auto_verify(&mut self) {
+        if !self.files.auto_verify_pending() {
+            return;
+        }
+        if self.demo
+            || self.agents.background
+            || self.is_mirror()
+            || !self.connected
+            || self.client.is_none()
+            || !self.state.ready()
+            || !self.state.dialogs.is_empty()
+        {
+            self.ctx
+                .request_repaint_after(std::time::Duration::from_millis(120));
+            return;
+        }
+        if let Some(prompt) = self.files.take_ready_auto_verify() {
+            let message = run_status::WaitingMessage {
+                text: prompt,
+                images: Vec::new(),
+                mode: self.prefs.settings.delivery,
+            };
+            let _ = self.deliver_message(message, "prompt");
+        } else {
+            self.ctx
+                .request_repaint_after(std::time::Duration::from_millis(120));
         }
     }
 
@@ -1909,16 +2086,41 @@ impl Pui {
                 Some("Connecting to Pi. Your draft is preserved; send when connected.".into());
             return;
         }
+        if self.try_submit_parallel_attempts() {
+            return;
+        }
+        let mut outgoing = self.outgoing_text().trim().to_owned();
+        if self.composer_rail.auto_worktree && self.workspace.is_git {
+            self.composer_rail.auto_worktree = false;
+            let base = if self.workspace.branch.is_empty() {
+                "HEAD"
+            } else {
+                self.workspace.branch.as_str()
+            };
+            outgoing = format!(
+                "[Worktree mode enabled: Before modifying files or running mutating commands, call `enter_worktree` to create and switch into an isolated Git worktree branched from `{base}`.]\n\n{outgoing}"
+            );
+        }
         let message = run_status::WaitingMessage {
-            text: self.outgoing_text().trim().to_owned(),
+            text: outgoing,
             images: self.draft_images.images(),
             mode,
         };
+        let submitted_raw = self.draft.clone();
         self.prepare_initial_title(&message);
         if !self.deliver_message(message, "prompt") {
             return;
         }
+        self.maybe_auto_capture_memory(&submitted_raw);
+        self.fire_lifecycle_hooks(
+            crate::hooks::HookEvent::UserPromptSubmit,
+            None,
+            None,
+            Some(submitted_raw.chars().take(160).collect()),
+        );
         self.state.restart_notice.clear();
+        self.turn_ux.on_user_submit();
+        self.files.on_user_turn_submitted(&self.state.messages);
         self.draft_images.clear();
         self.draft.clear();
         self.context_chips.clear();
@@ -2075,6 +2277,7 @@ impl Pui {
         self.propagate_settings(&settings_before);
         self.auth_error_banner(ui, ctx);
         self.usage_limit_banner(ui);
+        self.composer_rail(ui, ctx);
         let mut submit = false;
         let mut alternate = false;
         let mut completion_anchor = None;
@@ -2095,6 +2298,11 @@ impl Pui {
                 self.recall_width = ui.available_width();
                 let completing = self.completion_active(ctx);
                 self.completion_keys(ctx);
+                let ghost_completing = if !completing {
+                    self.handle_text_autocomplete_keys(ctx)
+                } else {
+                    false
+                };
                 self.recall_before_edit(ctx);
                 if self.composer_formatting_available(ctx) {
                     let events_before = ctx.input(|input| input.events.len());
@@ -2143,7 +2351,7 @@ impl Pui {
                             .font(FontId::proportional(14.0))
                             .layouter(&mut layouter)
                             .frame(false)
-                            .lock_focus(completing || list_focus)
+                            .lock_focus(completing || list_focus || ghost_completing)
                             .desired_width(f32::INFINITY)
                             .desired_rows(1)
                             .return_key(egui::KeyboardShortcut::new(
@@ -2199,6 +2407,7 @@ impl Pui {
                 let response = &output.response;
                 if response.changed() {
                     self.context_chips.clear();
+                    self.maybe_prewarm_composer(ctx);
                 }
                 // The full editor rect may extend well beyond its viewport.
                 completion_anchor = Some((editor_rect, ui.layer_id()));
@@ -2207,6 +2416,7 @@ impl Pui {
                     self.focus_composer = false;
                 }
                 self.composer_hints(ui, &output);
+                self.paint_text_autocomplete(ui, &output);
                 if response.has_focus()
                     && !self.attention.open
                     && !self.model_picker_open
@@ -2218,12 +2428,33 @@ impl Pui {
                 }
                 ui.add_space(4.0);
                 let toolbar = self.composer_toolbar_layout(ui, 4.0);
+                let show_attempts = self.parallel_attempts_eligible();
+                let attempts_own_row = show_attempts
+                    && (toolbar.wrap
+                        || (ui.available_width()
+                            - theme::COMPACT_HEIGHT
+                            - toolbar.model
+                            - if toolbar.effort_compact {
+                                composer_toolbar::EFFORT_COMPACT
+                            } else {
+                                self.effort_chip_width(ui)
+                            }
+                            - self.permission_chip_width(ui)
+                            - 120.0)
+                            < 96.0);
                 if toolbar.wrap {
                     ui.horizontal(|ui| {
                         ui.set_height(theme::COMPACT_HEIGHT);
                         theme::compact_controls(ui);
                         ui.spacing_mut().item_spacing.x = 4.0;
                         self.composer_pickers(ui, &toolbar);
+                    });
+                }
+                if attempts_own_row {
+                    ui.horizontal(|ui| {
+                        ui.set_height(24.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        self.parallel_attempts_selector(ui);
                     });
                 }
                 ui.horizontal(|ui| {
@@ -2248,6 +2479,9 @@ impl Pui {
 
                     if !toolbar.wrap {
                         self.composer_pickers(ui, &toolbar);
+                        if show_attempts && !attempts_own_row {
+                            self.parallel_attempts_selector(ui);
+                        }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let busy = !self.state.ready();
@@ -2624,6 +2858,7 @@ impl Pui {
             self.changes.bind_git_files(&self.workspace);
         }
         self.inspector_panel = true;
+        self.pr_pane.close();
         self.files.close();
         self.settings_open = false;
         self.kanban.open = false;
@@ -2646,6 +2881,7 @@ impl Pui {
                 context_window: 600000,
                 input_cost: 2.0,
                 output_cost: 10.0,
+                ..Default::default()
             },
             crate::protocol::Model {
                 id: "claude-opus-5-5".into(),
@@ -2654,6 +2890,7 @@ impl Pui {
                 context_window: 200000,
                 input_cost: 5.0,
                 output_cost: 25.0,
+                ..Default::default()
             },
         ];
         self.state.levels = ["low", "medium", "high", "xhigh"]
@@ -2867,14 +3104,14 @@ impl eframe::App for Pui {
             !self.search_blocked(),
         );
         if let Some(command) = crate::markdown::take_terminal_command(ctx) {
-            self.terminals
-                .run_command(ctx, &self.prefs.cwd, self.demo, &command);
+            self.run_in_terminal(ctx, &command);
         }
         self.terminals.context_inputs(
             ctx,
             !self.settings_open && !self.search_open && !self.kanban.open && !self.automation.open,
         );
         self.sidebar_view_inputs(ctx);
+        self.quick_entry_inputs(ctx);
         self.search_inputs(ctx);
         self.navigation_inputs(ctx);
         if !self.attention.open {
@@ -2883,7 +3120,8 @@ impl eframe::App for Pui {
         if self.screenshot.is_none() || self.agents.close_prompt {
             self.agent_close_guard(ctx);
         }
-        let confirming = self.changes.review_comments.confirming()
+        let confirming = ctx.memory(|m| m.top_modal_layer().is_some())
+            || self.changes.review_comments.confirming()
             || self.section_view.confirming()
             || self.tasks.attachment_confirming()
             || self.task_operations_confirming()
@@ -2894,10 +3132,16 @@ impl eframe::App for Pui {
             || self.menu.about
             || self.resource_reload.confirming()
             || self.updates.open
+            || self.pr_pane.confirming()
+            || self.parallel_attempts.confirming()
+            || self.worktree_cleanup.any_dialog_open()
             || self.settings_view.providers.any_modal_open()
+            || self.env_view.dialog_open()
             || self.search_open
+            || self.quick_entry.is_open()
             || self.attention.open;
         let terminal_input = !self.settings_open
+            && !self.factory.open
             && !self.kanban.open
             && !self.automation.open
             && self.terminals.focused(ctx);
@@ -2907,6 +3151,7 @@ impl eframe::App for Pui {
             && !self.tasks.open
             && !self.automation.open
             && !terminal_input
+            && !self.factory.open
             && !self.side_chat_image_inputs(ctx)
         {
             self.image_inputs(ctx);
@@ -2930,14 +3175,26 @@ impl eframe::App for Pui {
             self.state.prose_revision,
             self.demo,
         );
+        self.jira.update(
+            ctx,
+            &self.prefs.cwd,
+            &self.workspace.branch,
+            &self.state.messages,
+            self.state
+                .prose_revision
+                .wrapping_add(self.state.outputs_revision),
+            self.demo,
+        );
+        self.sync_bound_prs_from_pulls();
         if !self.attention.open
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
         {
             self.settings_open = !self.settings_open;
             self.close_model_popovers();
         }
-        let composer_formatting =
-            self.composer_formatting_available(ctx) || self.side_chat_owns_keyboard(ctx);
+        let composer_formatting = self.composer_formatting_available(ctx)
+            || self.side_chat_owns_keyboard(ctx)
+            || self.split_view_owns_keyboard(ctx);
         if !self.attention.open
             && !self.settings_open
             && !composer_formatting
@@ -2956,6 +3213,9 @@ impl eframe::App for Pui {
             self.automation.open = false;
             self.files.close();
             self.inspector_panel = false;
+            self.background_tasks.open = false;
+            self.background_tasks.expanded = false;
+            self.pr_pane.close();
             self.prefs.hide_inspector = !self.prefs.hide_inspector;
         }
         if !self.settings_open
@@ -2969,10 +3229,17 @@ impl eframe::App for Pui {
         let leaving_board = !searching
             && !confirming
             && !self.settings_open
-            && (self.kanban.open || self.automation.open)
+            && !ctx.wants_keyboard_input()
+            && (self.kanban.open || self.factory.open || self.automation.open)
+            && !self
+                .factory
+                .inspector
+                .as_ref()
+                .is_some_and(|i| self.factory.open && i.confirm_cancel)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if leaving_board {
+        if leaving_board && !(self.factory.open && self.factory.inspector.take().is_some()) {
             self.kanban.open = false;
+            self.factory.open = false;
             self.automation.open = false;
             self.focus_composer = true;
         }
@@ -2982,16 +3249,19 @@ impl eframe::App for Pui {
             && !searching
             && !self.settings_open
             && !self.automation.open
+            && !self.factory.open
             && !self.kanban.open
             && !confirming
             && !terminal_input
             && !self.side_chat_owns_keyboard(ctx)
+            && !self.split_view_owns_keyboard(ctx)
             && !self.files.focused(ctx)
             && !self.diagnostics_open
             && self.rename_chat.is_none()
             && !self.section_view.editing()
             && self.state.dialogs.is_empty()
             && !self.completion_active(ctx)
+            && self.active_ghost_suggestion(ctx).is_none()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && !self.transcript.gallery.is_open()
             && !self.draft_images.gallery.is_open()
@@ -3013,7 +3283,9 @@ impl eframe::App for Pui {
                 self.sidebar(ctx);
             }
             self.top_bar(ctx);
-            self.side_chat_bar(ctx);
+            if !self.factory.open {
+                self.side_chat_bar(ctx);
+            }
             if !attention_was_open
                 || self.attention.popup_rect.is_none()
                 || attention_layout_deferred
@@ -3021,6 +3293,7 @@ impl eframe::App for Pui {
                 self.attention_panel(ctx);
             }
             let terminal_expanded = !self.kanban.open
+                && !self.factory.open
                 && !self.automation.open
                 && self.terminals.is_open()
                 && self.terminals.show(ctx, &self.prefs.cwd, self.demo);
@@ -3041,6 +3314,9 @@ impl eframe::App for Pui {
             } else if self.automation.open {
                 self.automation_panel(ctx);
                 true
+            } else if self.factory.open {
+                self.factory_panel(ctx);
+                true
             } else if self.kanban.open {
                 self.agents_board(ctx);
                 true
@@ -3051,6 +3327,8 @@ impl eframe::App for Pui {
                     .show(ctx, &self.prefs.cwd, &mut self.prefs.table_headers)
             } else if self.background_tasks.open {
                 self.background_tasks_panel(ctx)
+            } else if self.pr_pane.open {
+                self.pr_pane_panel(ctx)
             } else if self.inspector_panel {
                 let review_owner = self.review_comment_owner();
                 self.changes.show(
@@ -3062,7 +3340,9 @@ impl eframe::App for Pui {
                     self.workspace_rx.is_some(),
                 )
             } else {
-                if !self.prefs.hide_inspector && ctx.screen_rect().width() > 1110.0 {
+                let split_shown = self.split_view_panel(ctx);
+                if !split_shown && !self.prefs.hide_inspector && ctx.screen_rect().width() > 1110.0
+                {
                     self.inspector(ctx);
                 }
                 false
@@ -3097,8 +3377,13 @@ impl eframe::App for Pui {
             self.history_confirmation(ctx);
         }
         self.pi_folder_prompt(ctx);
+        self.sync_git_env_bindings();
+        self.show_environment_dialogs(ctx);
         if !self.settings_open {
             self.settings_view.providers.show_modals(ctx);
+            self.show_worktree_cleanup_dialog(ctx);
+            self.pr_pane_confirmation(ctx);
+            self.parallel_attempts_confirmation(ctx);
         }
         if !theater {
             self.transcript.gallery.viewer(ctx);
@@ -3116,6 +3401,8 @@ impl eframe::App for Pui {
         self.task_attachment_confirmation(ctx);
         self.task_operation_confirmation(ctx);
         self.spotlight(ctx);
+        self.show_quick_entry(ctx);
+        self.teleport_dialog(ctx);
         self.task_watch_source();
         self.menu_windows(ctx);
         self.cancel_git_open_for_file_navigation();
@@ -3162,6 +3449,7 @@ impl eframe::App for Pui {
                 &attention::Stored(self.attention.persisted()),
             );
             self.prefs.agent_tree = self.agent_records();
+            self.prefs.saved_background_tasks = self.snapshot_saved_background_tasks();
             self.prefs.chats.retain(|_, meta| !meta.is_empty());
             self.prefs.projects_view = self.projects;
             self.prefs.last_session = self.pending_session.clone().or_else(|| {
@@ -3197,6 +3485,7 @@ impl eframe::App for Pui {
         self.changes.cancel_git_read();
         self.changes.cancel_inline_reads();
         self.changes.close_branches(&self.ctx);
+        self.files.shutdown();
         self.agents.exiting = true;
         self.terminals.shutdown();
         self.tasks.shutdown();

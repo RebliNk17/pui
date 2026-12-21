@@ -184,14 +184,6 @@ fn menu_row(
     if selected || response.hovered() || response.has_focus() {
         ui.painter().rect_filled(response.rect, 5, colors.hover);
     }
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            response.rect.shrink(0.5),
-            5,
-            Stroke::new(1.0, colors.accent),
-            egui::StrokeKind::Inside,
-        );
-    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -327,17 +319,25 @@ pub(super) fn model_list(
     });
     notes(ui);
     let query = state.query.to_lowercase();
-    let filtered = list
+    let mut filtered = list
         .models
         .iter()
         .copied()
         .filter(|m| {
             (state.provider.is_empty() || m.provider == state.provider)
-                && format!("{} {} {}", m.id, m.name, m.provider)
-                    .to_lowercase()
-                    .contains(&query)
+                && format!(
+                    "{} {} {} {}",
+                    m.id,
+                    m.name,
+                    m.provider,
+                    m.label.as_deref().unwrap_or_default()
+                )
+                .to_lowercase()
+                .contains(&query)
         })
         .collect::<Vec<_>>();
+    // Pi 1.9.0+ ranked models: lower `rank` sorts first (unset = 0); stable sort preserves provider order on ties.
+    filtered.sort_by_key(|m| m.rank.unwrap_or(0));
     // The Automatic row is a real entry: searchable only when the query is empty.
     let automatic = list
         .automatic
@@ -441,11 +441,18 @@ pub(super) fn model_list(
                 &model.name
             };
             let prices = format!("{} / {}", price(model.input_cost), price(model.output_cost));
-            let metadata = format!(
-                "{} context · {}",
-                crate::context::number(model.context_window as f64),
-                crate::accounts::display_provider(&model.provider)
-            );
+            let metadata = match model.label.as_deref().filter(|l| !l.is_empty()) {
+                Some(label) => format!(
+                    "{} context · {} · {label}",
+                    crate::context::number(model.context_window as f64),
+                    crate::accounts::display_provider(&model.provider)
+                ),
+                None => format!(
+                    "{} context · {}",
+                    crate::context::number(model.context_window as f64),
+                    crate::accounts::display_provider(&model.provider)
+                ),
+            };
             let response = menu_row(
                 ui,
                 ids[index],
@@ -753,12 +760,7 @@ impl Pui {
             colors.dim,
         );
         if response.has_focus() {
-            ui.painter().rect_stroke(
-                rect,
-                5,
-                Stroke::new(1.0, colors.accent),
-                egui::StrokeKind::Inside,
-            );
+            ui.painter().rect_filled(rect, 5, colors.hover);
         }
         response.widget_info(|| {
             egui::WidgetInfo::labeled(

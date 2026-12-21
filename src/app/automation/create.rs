@@ -122,6 +122,7 @@ impl Pui {
             deliveries: 0,
             pending: None,
             dispatching: false,
+            factory_origin: None,
             error: None,
         };
         job.validate()?;

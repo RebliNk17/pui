@@ -24,6 +24,8 @@ try {
       cacheWrite: number(model.cost?.cacheWrite),
     },
     thinkingFormat: typeof model.compat?.thinkingFormat === "string" ? text(model.compat.thinkingFormat) : null,
+    ...(typeof model.label === "string" && model.label ? { label: text(model.label) } : {}),
+    ...(typeof model.rank === "number" && Number.isFinite(model.rank) ? { rank: Math.trunc(model.rank) } : {}),
   }));
   process.stdout.write(JSON.stringify({ models }));
 } catch {

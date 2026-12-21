@@ -12,7 +12,7 @@ use std::{
 
 const MAX_QUEUE: usize = 16;
 const SETTLE_DELAY: Duration = Duration::from_millis(140);
-const CAPTURE_TIMEOUT: Duration = Duration::from_secs(4);
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 const MIN_HEIGHT: i32 = 100;
 const MAX_HEIGHT: i32 = 820;
 
@@ -46,6 +46,7 @@ struct CaptureState {
     measure_msg_id: i32,
     settled_at: Option<Instant>,
     frame: Option<ColorImage>,
+    fallback_frame: Option<ColorImage>,
     error: Option<String>,
     /// Live visuals keep their viewport and only record the content height.
     live: bool,
@@ -119,6 +120,7 @@ wrap_render_handler! {
             }
             let image = ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
             if let Ok(mut state) = self.state.lock() {
+                state.fallback_frame = Some(image.clone());
                 state.frame = Some(image);
             }
             self.ctx.request_repaint();
@@ -340,9 +342,15 @@ impl OsrPool {
         if let Some(error) = &self.unavailable {
             return Err(error.clone());
         }
-        if self.active.as_ref().is_some_and(|a| a.key == request.key)
-            || self.queue.iter().any(|q| q.key == request.key)
-        {
+        if self.active.as_ref().is_some_and(|a| a.key == request.key) {
+            return Ok(());
+        }
+        // Supersede any queued (unstarted) capture for the same visual content + theme
+        // so resizing a chat pane never queues a backlog of intermediate widths.
+        if let Some(existing) = self.queue.iter_mut().find(|q| {
+            q.key.content_hash == request.key.content_hash && q.key.dark == request.key.dark
+        }) {
+            *existing = request;
             return Ok(());
         }
         if self.queue.len() >= MAX_QUEUE {
@@ -379,6 +387,7 @@ impl OsrPool {
                         state
                             .frame
                             .take()
+                            .or_else(|| state.fallback_frame.take())
                             .ok_or_else(|| "Inline visual render timed out.".to_owned()),
                     );
                 }
@@ -500,7 +509,7 @@ impl Drop for OsrPool {
 
 fn new_state(width: i32, height: i32, scale: f32, live: bool) -> Arc<Mutex<CaptureState>> {
     Arc::new(Mutex::new(CaptureState {
-        width: width.clamp(160, 1200),
+        width: width.clamp(160, 1440),
         height: height.clamp(MIN_HEIGHT, MAX_HEIGHT),
         scale: scale.clamp(1.0, 3.0),
         loaded: false,
@@ -509,6 +518,7 @@ fn new_state(width: i32, height: i32, scale: f32, live: bool) -> Arc<Mutex<Captu
         measure_msg_id: 0,
         settled_at: None,
         frame: None,
+        fallback_frame: None,
         error: None,
         live,
         content_height: 0,
@@ -684,7 +694,7 @@ impl LiveVisual {
     }
     pub fn resize(&self, width: i32, height: i32) {
         let changed = self.state.lock().is_ok_and(|mut s| {
-            let (w, h) = (width.clamp(160, 1200), height.clamp(MIN_HEIGHT, MAX_HEIGHT));
+            let (w, h) = (width.clamp(160, 1440), height.clamp(MIN_HEIGHT, MAX_HEIGHT));
             let changed = s.width != w || s.height != h;
             if changed {
                 s.width = w;

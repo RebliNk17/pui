@@ -9,7 +9,7 @@ async function host(readonly = false, taskRole = '') {
   const { stripTypeScriptTypes } = await import('node:module');
   let raw = await readFile(new URL('../scripts/ultracode.ts', import.meta.url), 'utf8');
   const urls = {};
-  for (const name of ['permissions', 'compaction', 'context', 'titles', 'rewind', 'questions', 'open', 'visual', 'workflows', 'antigravity', 'accounts', 'model-fallback', 'shellenv']) {
+  for (const name of ['permissions', 'compaction', 'context', 'titles', 'rewind', 'questions', 'open', 'browser', 'visual', 'turn_ux', 'pr_tools', 'workflows', 'antigravity', 'accounts', 'model-fallback', 'shellenv']) {
     let text = await readFile(new URL(`../scripts/${name}.ts`, import.meta.url), 'utf8');
     // Dependencies may import earlier adapter modules (accounts.ts → antigravity.ts).
     for (const [known, url] of Object.entries(urls)) text = text.replace(`"./${known}.ts"`, JSON.stringify(url));
@@ -40,6 +40,18 @@ async function host(readonly = false, taskRole = '') {
   await events.get('session_start')({}, ctx);
   return { tools, commands, events, statuses, messages, requests, ctx, ULTRACODE_GUIDANCE, active: () => active };
 }
+test('Factory Q&A claims a live nonce and calls only the pinned registry model, without a stage turn or tools', async()=>{
+  const h=await host(true), run=h.commands.get('pui-factory-question-v1').handler;
+  const nonce='aabbccdd-0000-4000-8000-010203040506', calls=[];
+  h.ctx.model={provider:'stub',id:'chosen'};
+  h.ctx.sessionManager={getBranch(){throw Error('must not read session transcript')}};
+  h.ctx.ui.input=async(label,key)=>{assert.equal(label,'Pui Factory question v1');assert.equal(key,nonce);return JSON.stringify({model:'stub/chosen',question:'What changed?',record:'Public result'})};
+  h.ctx.modelRegistry.complete=async(...args)=>{calls.push(args);return {stopReason:'stop',content:[{type:'thinking',thinking:'PRIVATE'},{type:'text',text:'Provider answer'},{type:'toolCall',arguments:'NEVER_EXECUTE'}]}};
+  await run(nonce,h.ctx);assert.equal(calls.length,1);assert.equal(calls[0][0],h.ctx.model);assert.deepEqual(JSON.parse(calls[0][1].messages[0].content),{question:'What changed?',record:'Public result'});assert.equal(calls[0][1].tools,undefined);assert.ok(calls[0][2].signal);assert.equal(calls[0][2].sessionId,nonce);
+  assert.deepEqual(JSON.parse(h.statuses.at(-1)[1]),{nonce,model:'stub/chosen',text:'Provider answer',truncated:false});assert.equal(h.messages.length,0);
+  h.ctx.model.id='replacement';await run(nonce,h.ctx);assert.equal(calls.length,1);assert.deepEqual(JSON.parse(h.statuses.at(-1)[1]),{nonce,failed:true});
+  h.ctx.ui.input=async()=> 'null';await run(nonce,h.ctx);assert.equal(calls.length,1);assert.equal(h.messages.length,0);
+});
 test('native Settings forwards the classifier override without changing the conversation model',async()=>{
   const h=await host();
   const candidate={id:'flash',name:'Flash',provider:'google',input:['text'],contextWindow:32000,maxTokens:1024,cost:{input:0.1,output:0.4}};
@@ -65,6 +77,7 @@ test('Ultracode does not silently change model thinking or spawn a team', async 
   h.commands.get('pui-ultracode').handler('on', h.ctx);
   assert.match((await h.events.get('before_agent_start')({systemPrompt:'base'})).systemPrompt, /LOWEST useful number/);
   assert.match(h.ULTRACODE_GUIDANCE, /including zero/);
+  assert.match(h.ULTRACODE_GUIDANCE, /without calling pui_wait_agents/);
   assert.equal(h.requests.length, 0);
   assert.equal(h.messages.length, 0);
 });
@@ -228,4 +241,41 @@ test('background subagent and background shell tools route to host and enforce p
   const ro = await host(true);
   await assert.rejects(() => ro.tools.get('pui_background_agent').execute('call', { name: 'a', task: 'b' }, undefined, null, ro.ctx), /cannot create subagents/);
   await assert.rejects(() => ro.tools.get('pui_background_bash').execute('call', { command: 'echo hi' }, undefined, null, ro.ctx), /cannot run background shell/);
+});
+test('pui_spawn_agent supports context fork and pui_handoff_session routes handoff with proper guards', async () => {
+  const h = await host();
+  Object.assign(h.ctx, { cwd: tmpdir(), hasUI: true });
+  assert.ok(h.active().includes('pui_handoff_session'));
+
+  // System prompt documents context fork, handoff, family_notes_dir, and #agent links.
+  const { systemPrompt } = await h.events.get('before_agent_start')({ systemPrompt: 'base' });
+  assert.match(systemPrompt, /context: "fork"/);
+  assert.match(systemPrompt, /pui_handoff_session/);
+  assert.match(systemPrompt, /family_notes_dir/);
+  assert.match(systemPrompt, /#agent\/<agent_id>/);
+
+  // pui_spawn_agent forwards context: 'fork'.
+  await h.tools.get('pui_spawn_agent').execute('call', { name: 'Forked child', task: 'Continue work', access: 'read-only', context: 'fork' }, undefined, null, h.ctx);
+  const spawnReq = JSON.parse(h.requests.at(-1)[1]);
+  assert.equal(spawnReq.action, 'spawn');
+  assert.equal(spawnReq.context, 'fork');
+
+  // pui_handoff_session routes action: 'handoff'.
+  await h.tools.get('pui_handoff_session').execute('call', { name: 'Handoff task', task: 'Finish feature while main pivots', access: 'worktree', context: 'fork' }, undefined, null, h.ctx);
+  const handoffReq = JSON.parse(h.requests.at(-1)[1]);
+  assert.equal(handoffReq.action, 'handoff');
+  assert.equal(handoffReq.access, 'worktree');
+  assert.equal(handoffReq.context, 'fork');
+
+  // Plan mode blocks pui_handoff_session just like pui_spawn_agent.
+  h.commands.get('pui-settings').handler(JSON.stringify({ permission: 'plan', compactPercent: 85, keepRecentTokens: 20000 }), h.ctx);
+  assert.equal((await h.events.get('tool_call')({ toolName: 'pui_handoff_session', input: { name: 'a', task: 'b' } }, h.ctx)).block, true);
+
+  // Read-only and task workers cannot activate or call pui_handoff_session.
+  for (const [readonly, role] of [[true, ''], [false, 'builder'], [true, 'router'], [false, 'checks']]) {
+    const worker = await host(readonly, role);
+    assert.ok(!worker.active().includes('pui_handoff_session'));
+    await assert.rejects(() => worker.tools.get('pui_handoff_session').execute('call', { name: 'a', task: 'b' }, undefined, null, worker.ctx), /cannot hand off/);
+    assert.equal((await worker.events.get('tool_call')({ toolName: 'pui_handoff_session', input: { name: 'a', task: 'b' } }, worker.ctx)).block, true);
+  }
 });

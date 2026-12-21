@@ -12,17 +12,19 @@ pub enum Card {
     Connectors,
     Outputs,
     Pulls,
+    Jira,
     Changes,
     BackgroundTasks,
 }
 impl Card {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Environment,
         Self::Context,
         Self::Outputs,
         Self::Workflow,
         Self::Connectors,
         Self::Pulls,
+        Self::Jira,
         Self::Changes,
         Self::BackgroundTasks,
     ];
@@ -34,6 +36,7 @@ impl Card {
             Self::Connectors => "Connectors",
             Self::Outputs => "Outputs",
             Self::Pulls => "Pull requests",
+            Self::Jira => "Jira tickets",
             Self::Changes => "Changes",
             Self::BackgroundTasks => "Background tasks",
         }
@@ -106,11 +109,30 @@ impl CardLayout {
     }
 }
 
+#[cfg(test)]
 pub fn stack(
     ui: &mut egui::Ui,
     layout: &mut CardLayout,
     summary: impl Fn(Card) -> String,
     header_action: Option<(Card, &str)>,
+    context_fraction: Option<f32>,
+    contents: impl FnMut(&mut egui::Ui, Card),
+) -> Option<Card> {
+    stack_actions(
+        ui,
+        layout,
+        summary,
+        |card| header_action.and_then(|(target, label)| (target == card).then_some(label)),
+        context_fraction,
+        contents,
+    )
+}
+
+pub fn stack_actions<'a>(
+    ui: &mut egui::Ui,
+    layout: &mut CardLayout,
+    summary: impl Fn(Card) -> String,
+    header_action: impl Fn(Card) -> Option<&'a str>,
     context_fraction: Option<f32>,
     mut contents: impl FnMut(&mut egui::Ui, Card),
 ) -> Option<Card> {
@@ -144,7 +166,7 @@ pub fn stack(
                 ui.spacing_mut().interact_size.y = 20.0;
                 ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
                 ui.horizontal(|ui| {
-                    let button = header_action.filter(|(target, _)| *target == card);
+                    let button = header_action(card);
                     let gear = button.is_none() && !collapsed && card == Card::Connectors;
                     let button_width = 46.0;
                     let gear_width = 22.0;
@@ -201,10 +223,11 @@ pub fn stack(
                     );
                     if collapsed && button.is_none() {
                         let text = summary(card);
+                        // Keep all collapsed right-hand summaries (and the Context ring)
+                        // aligned to one exact right edge (`rect.right()`), strictly to the
+                        // left of `grip_rect` so the 6-dot move handle never overlaps `64%`.
                         if let Some(fraction) = context_fraction.filter(|_| card == Card::Context) {
-                            let mut summary_rect = rect;
-                            summary_rect.max.x = ui.max_rect().right();
-                            context_ring(ui, summary_rect, fraction, &text);
+                            context_ring(ui, rect, fraction, &text);
                         } else {
                             let right = rect.right();
                             let mut job = egui::text::LayoutJob::simple_singleline(
@@ -219,8 +242,12 @@ pub fn stack(
                             if galley.elided {
                                 response.clone().on_hover_text(text);
                             }
+                            let ink_right = galley
+                                .rows
+                                .first()
+                                .map_or(galley.size().x, |row| row.rect().right());
                             let pos = egui::pos2(
-                                right - galley.size().x,
+                                right - ink_right,
                                 rect.center().y - galley.size().y / 2.0,
                             );
                             ui.painter().galley(pos, galley, colors.muted);
@@ -240,7 +267,7 @@ pub fn stack(
                         }
                     }
                     response.context_menu(|ui| layout.menu(ui));
-                    if let Some((_, label)) = button {
+                    if let Some(label) = button {
                         let response = ui.add_sized(
                             [button_width, crate::theme::COMPACT_HEIGHT],
                             egui::Button::new(egui::RichText::new(label).size(11.0)),
@@ -321,27 +348,15 @@ pub fn stack(
                         layout.menu(ui);
                     });
                 });
-                if collapsed && header_action.is_some_and(|(target, _)| target == card) {
+                if collapsed && header_action(card).is_some() {
                     ui.add(egui::Label::new(crate::theme::small(ui, summary(card))).truncate());
                 }
                 if !collapsed {
                     ui.add_space(4.0);
-                    let max_height = (ui.ctx().screen_rect().height() * 0.55).clamp(160.0, 420.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("card-body", card))
-                        .max_height(max_height)
-                        // Reserve the body budget even below the outer viewport, then
-                        // shrink to content. A zero minimum squeezes later cards shut.
-                        .min_scrolled_height(max_height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            // Nested auto-hiding scrollbars must not change the
-                            // body/action right edge relative to section dividers.
-                            let inner_width = width.max(40.0);
-                            ui.set_width(inner_width);
-                            ui.set_max_width(inner_width);
-                            contents(ui, card);
-                        });
+                    let inner_width = width.max(40.0);
+                    ui.set_width(inner_width);
+                    ui.set_max_width(inner_width);
+                    contents(ui, card);
                 }
             });
         });
@@ -406,7 +421,8 @@ fn context_ring(ui: &egui::Ui, row: egui::Rect, fraction: f32, text: &str) {
     let colors = crate::theme::palette(ui.ctx());
     let radius = CONTEXT_RING_RADIUS;
     let stroke = 2.0;
-    let center = row.right_center() - egui::vec2(radius + stroke, 0.0);
+    // Outer right edge of the stroked circle lands at exact `row.right()` (`center.x + radius + stroke * 0.5`).
+    let center = row.right_center() - egui::vec2(radius + stroke * 0.5, 0.0);
     let painter = ui.painter();
     painter.circle_stroke(center, radius, egui::Stroke::new(stroke, colors.hover));
     let fraction = fraction.clamp(0.0, 1.0);
@@ -518,7 +534,7 @@ mod tests {
         }
     }
     #[test]
-    fn cards_fit_short_content_cap_long_content_and_fully_collapse() {
+    fn cards_fit_short_and_long_content_without_nested_scrollbars_and_fully_collapse() {
         for theme in [crate::theme::Theme::Dark, crate::theme::Theme::Light] {
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);
@@ -567,8 +583,8 @@ mod tests {
             let long = render(&mut layout, true);
             assert!(short < 110.0, "Short card must shrink to content: {short}");
             assert!(
-                long > 400.0 && long <= short + 420.0,
-                "Long body must cap at 420pt plus header: {long}"
+                long > 800.0,
+                "Long body must fit full content naturally without an inner 420pt scrollbar cap: {long}"
             );
             layout.collapsed.insert(Card::Environment);
             let collapsed = render(&mut layout, true);
@@ -859,7 +875,7 @@ mod tests {
                                 .all(|(_, r)| r.left() >= environment.right() + 7.0),
                             "Long status must not collide with its title: {labels:?}"
                         );
-                        assert_eq!(lines, 5, "one rule between each visible section");
+                        assert_eq!(lines, 6, "one rule between each visible section");
                         assert!(
                             !rects
                                 .iter()

@@ -21,7 +21,7 @@ Runs bulk tests with four threads, then the contention-sensitive groups (task wa
 
 After the bulk pass, `scripts/test-rust.sh` runs the contention-sensitive groups in three phases. Each group is still its own `cargo test --bin pui GROUP -- --test-threads=1` process and runs exactly once; the bulk `--skip` list is generated from the same group arrays, so a group cannot be scheduled without being excluded from bulk.
 
-1. **Exclusive, first:** the four real OS watcher groups, with no other test process running.
+1. **Exclusive, first:** the four real OS watcher groups and the cross-window `app::sync::` group, with no other suite test process running. During Factory integration, the context-only mirror-update test timed out in a concurrent lane. Its owner and mirror depend on registry notifications and loopback requests. Moving the group is a scheduling mitigation, not a proven root-cause fix; its five-second deadline, assertions and coverage are unchanged.
 2. **Four concurrent lanes** for the remaining groups. The recorded failures were in-process: Git fixture deadlines and Python helper startup under four-thread bulk load, the process-global projection permit, and fork/exec inheriting ownership-lock descriptors from sibling test threads. One test per process at a time preserves all of these; descriptor inheritance and permits are per process. `tasks::apply::tests::` is split into its `additional::` submodule and the rest (two processes, same tests). Lanes are balanced by duration measured with 3 free cores; `PUI_SERIAL_LANES=1` runs them sequentially.
 3. **Exclusive, last:** the exact automation restart/OS-lock and owner-exit lock takeover tests.
 

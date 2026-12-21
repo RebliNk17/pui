@@ -94,6 +94,11 @@ impl Session {
         // The PTY's actual size, not inherited dimensions, is authoritative.
         command.env_remove("LINES");
         command.env_remove("COLUMNS");
+        for (k, v) in crate::git_env::env_for_path_blocking(root) {
+            if k != "PUI_GIT_SSH_KEY_PATH" {
+                command.env(k, v);
+            }
+        }
         Self::spawn(ctx, command, size)
     }
 

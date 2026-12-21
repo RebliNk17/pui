@@ -239,7 +239,7 @@ export function installRewind(pi: any, options: any = {}) {
           if (!process.env.PUI_PI_SDK) throw Error("Pi SDK unavailable for session branching");
           const { SessionManager } = await import(pathToFileURL(process.env.PUI_PI_SDK).href);
           const source = ctx.sessionManager.getSessionFile();
-          const manager = SessionManager.open(source);
+          const manager = SessionManager.open(source, dirname(source));
           const path = manager.createBranchedSession(target.id);
           // Ensure a new session file exists for its separate RPC owner.
           // Keep Pi's canonical entries; never invent or replay conversation.

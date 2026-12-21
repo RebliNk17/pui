@@ -1,9 +1,21 @@
 //! Explicit, idle-only navigation. Never auto-send the restored prompt.
 use super::*;
 use crate::transcript::MessageAction;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    io::Write,
+    path::{Component, Path},
+};
 #[cfg(test)]
 #[path = "rewind_tests.rs"]
 mod tests;
+
+const MAX_SESSION_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FILE_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_FILE_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SNAPSHOT_FILES: usize = 128;
+
 #[derive(Clone)]
 struct Request {
     path: String,
@@ -12,8 +24,8 @@ struct Request {
     operation: MessageAction,
     mode: Mode,
 }
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
     Messages,
     Both,
     Code,
@@ -26,13 +38,275 @@ impl Mode {
             Self::Code => "code",
         }
     }
+    fn rewound_banner_label(self) -> &'static str {
+        match self {
+            Self::Messages => "Rewound conversation",
+            Self::Both => "Rewound conversation/files",
+            Self::Code => "Rewound files",
+        }
+    }
 }
+
+#[derive(Clone)]
+struct PreFileSnapshot {
+    rel_path: String,
+    existed: bool,
+    bytes: Vec<u8>,
+    mode: u32,
+    pre_sha256: [u8; 32],
+}
+
+#[derive(Clone)]
+pub(super) struct UndoFile {
+    pub(super) rel_path: String,
+    pub(super) existed: bool,
+    pub(super) bytes: Vec<u8>,
+    pub(super) mode: u32,
+    pub(super) pre_sha256: [u8; 32],
+    pub(super) post_existed: bool,
+    pub(super) post_mode: u32,
+    pub(super) post_sha256: [u8; 32],
+}
+
+#[derive(Clone)]
+enum SessionSnapshot {
+    File {
+        bytes: Vec<u8>,
+        pre_sha256: [u8; 32],
+        post_sha256: Option<[u8; 32]>,
+        messages: Vec<Message>,
+        history_points: Vec<protocol::HistoryPoint>,
+    },
+    InMemory {
+        messages: Vec<Message>,
+        history_points: Vec<protocol::HistoryPoint>,
+    },
+}
+
+#[derive(Clone)]
+struct PendingUndo {
+    session_path: PathBuf,
+    cwd: PathBuf,
+    mode: Mode,
+    session: Option<SessionSnapshot>,
+    session_valid: bool,
+    files_valid: bool,
+    pre_files: Vec<PreFileSnapshot>,
+    draft: String,
+    images: Vec<crate::media::Attachment>,
+    quotes: Vec<context_capture::SavedCard>,
+    history_drafts_len: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct UndoRewind {
+    pub(super) session_path: PathBuf,
+    pub(super) cwd: PathBuf,
+    pub(super) mode: Mode,
+    session: Option<SessionSnapshot>,
+    pub(super) files: Vec<UndoFile>,
+    pub(super) draft: String,
+    pub(super) images: Vec<crate::media::Attachment>,
+    quotes: Vec<context_capture::SavedCard>,
+    history_drafts_len: usize,
+    saved_draft_pushed: bool,
+}
+
 pub(super) struct Pending {
     id: String,
     rpc_id: String,
     started: std::time::Instant,
     timed_out: bool,
     request: Request,
+    undo: PendingUndo,
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn file_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.permissions().readonly() {
+            0o444
+        } else {
+            0o644
+        }
+    }
+}
+
+fn safe_workspace_rel_path(canonical_root: &Path, input: &str) -> Option<(String, PathBuf)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty()
+        || trimmed != input
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('@')
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    let rel = if candidate.is_absolute() {
+        candidate.strip_prefix(canonical_root).ok()?
+    } else {
+        candidate
+    };
+    let mut normalized = PathBuf::new();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return None;
+        };
+        let s = seg.to_str()?;
+        if s.is_empty()
+            || matches!(s, ".git" | ".pi" | ".ssh" | ".aws" | "node_modules")
+            || s == ".env"
+            || s.starts_with(".env.")
+        {
+            return None;
+        }
+        normalized.push(seg);
+    }
+    if normalized.as_os_str().is_empty() {
+        return None;
+    }
+    let mut probe = canonical_root.to_path_buf();
+    for comp in normalized.components() {
+        probe.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&probe)
+            && meta.file_type().is_symlink()
+        {
+            return None;
+        }
+    }
+    let rel_str = normalized.to_str()?.replace('\\', "/");
+    Some((rel_str, probe))
+}
+
+type DiskFileState = Option<(Vec<u8>, u32, [u8; 32])>;
+type SessionBytes = Option<(Vec<u8>, [u8; 32])>;
+type FileRestoreTarget = (PathBuf, Option<(Vec<u8>, u32)>);
+
+fn read_disk_file_state(path: &Path) -> Result<DiskFileState, ()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_file()
+                || meta.len() > MAX_FILE_SNAPSHOT_BYTES as u64
+            {
+                return Err(());
+            }
+            let bytes = std::fs::read(path).map_err(|_| ())?;
+            if bytes.len() > MAX_FILE_SNAPSHOT_BYTES {
+                return Err(());
+            }
+            let digest = sha256_bytes(&bytes);
+            Ok(Some((bytes, file_mode(&meta), digest)))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn read_session_bytes_bounded(path: &Path) -> Result<SessionBytes, ()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_file()
+                || meta.len() > MAX_SESSION_SNAPSHOT_BYTES as u64
+            {
+                return Err(());
+            }
+            let bytes = std::fs::read(path).map_err(|_| ())?;
+            if bytes.len() > MAX_SESSION_SNAPSHOT_BYTES {
+                return Err(());
+            }
+            let digest = sha256_bytes(&bytes);
+            Ok(Some((bytes, digest)))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn atomic_write_bytes(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "Invalid destination path".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("Could not prepare directory: {e}"))?;
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let temp = parent.join(format!(".{name}.pui-undo-{}", uuid::Uuid::new_v4()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, dest)
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "Could not atomically restore {}: {err}",
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
+fn checkpoint_paths_from_session(session_bytes: &[u8], entry_id: &str) -> Vec<String> {
+    let Ok(text) = std::str::from_utf8(session_bytes) else {
+        return Vec::new();
+    };
+    let dir = std::env::var_os("PUI_CHECKPOINT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("pui/checkpoints-v1")));
+    let Some(dir) = dir else {
+        return Vec::new();
+    };
+    let mut seen_entry = false;
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if val["id"].as_str() == Some(entry_id) {
+            seen_entry = true;
+        }
+        if seen_entry
+            && val["type"].as_str() == Some("custom")
+            && val["customType"].as_str() == Some("pui-checkpoint")
+            && let Some(key) = val["data"]["key"].as_str()
+            && key.len() == 64
+            && key.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(raw) = std::fs::read_to_string(dir.join(format!("{key}.json")))
+            && let Ok(cp) = serde_json::from_str::<Value>(&raw)
+            && let Some(changes) = cp["changes"].as_array()
+        {
+            for ch in changes {
+                if let Some(p) = ch["path"].as_str() {
+                    paths.push(p.to_owned());
+                }
+            }
+        }
+    }
+    paths
 }
 #[derive(Default)]
 pub(super) struct View {
@@ -238,6 +512,7 @@ impl Pui {
         {
             return;
         }
+        let undo = self.capture_pending_undo(&request);
         let id = uuid::Uuid::new_v4().to_string();
         let payload = json!({"id":id,"entryId":request.point.entry_id,"operation":match request.operation {MessageAction::Edit=>"edit",MessageAction::Fork=>"fork",MessageAction::Rewind=>"rewind"},"mode":request.mode.key()});
         let record = json!({"type":"prompt","message":format!("/pui-history {payload}")});
@@ -250,6 +525,7 @@ impl Pui {
                         started: std::time::Instant::now(),
                         timed_out: false,
                         request,
+                        undo,
                     });
                     self.history_view = Default::default();
                 }
@@ -259,6 +535,248 @@ impl Pui {
                 }
             }
         }
+    }
+    fn capture_pending_undo(&self, request: &Request) -> PendingUndo {
+        let session_path = PathBuf::from(&request.path);
+        let canonical_cwd =
+            std::fs::canonicalize(&self.prefs.cwd).unwrap_or_else(|_| self.prefs.cwd.clone());
+        let mut raw_session_bytes: Option<Vec<u8>> = None;
+        let (session, session_valid) = if request.operation == MessageAction::Fork {
+            (None, false)
+        } else if request.mode == Mode::Code {
+            (None, true)
+        } else {
+            match read_session_bytes_bounded(&session_path) {
+                Ok(Some((bytes, pre_sha256))) => {
+                    raw_session_bytes = Some(bytes.clone());
+                    (
+                        Some(SessionSnapshot::File {
+                            bytes,
+                            pre_sha256,
+                            post_sha256: None,
+                            messages: self.state.messages.clone(),
+                            history_points: self.state.history_points.clone(),
+                        }),
+                        true,
+                    )
+                }
+                Ok(None) => {
+                    let approx_bytes: usize =
+                        self.state.messages.iter().map(|m| m.text.len() + 128).sum();
+                    if approx_bytes <= MAX_SESSION_SNAPSHOT_BYTES {
+                        (
+                            Some(SessionSnapshot::InMemory {
+                                messages: self.state.messages.clone(),
+                                history_points: self.state.history_points.clone(),
+                            }),
+                            true,
+                        )
+                    } else {
+                        (None, false)
+                    }
+                }
+                Err(()) => (None, false),
+            }
+        };
+
+        let mut pre_files = Vec::new();
+        let mut files_valid = request.operation != MessageAction::Fork;
+        if files_valid && request.mode != Mode::Messages {
+            if !canonical_cwd.is_dir() {
+                files_valid = false;
+            } else {
+                let mut candidates = BTreeSet::new();
+                if let Some(ref bytes) = raw_session_bytes {
+                    for p in checkpoint_paths_from_session(bytes, &request.point.entry_id) {
+                        candidates.insert(p);
+                    }
+                }
+                let start_idx = self
+                    .state
+                    .messages
+                    .iter()
+                    .position(|m| {
+                        m.timestamp == request.message.timestamp
+                            && m.role == request.message.role
+                            && m.text == request.message.text
+                    })
+                    .unwrap_or(0);
+                for msg in &self.state.messages[start_idx..] {
+                    for tool in &msg.tools {
+                        if !tool.path.is_empty() {
+                            candidates.insert(tool.path.clone());
+                        }
+                    }
+                }
+                for rec in activity::recorded_files(&self.state.messages[start_idx..]) {
+                    if !rec.path.is_empty() {
+                        candidates.insert(rec.path);
+                    }
+                }
+                for wf in &self.workspace.files {
+                    if !wf.path.is_empty() {
+                        candidates.insert(wf.path.clone());
+                    }
+                }
+
+                let mut total_bytes = 0_usize;
+                for raw in candidates {
+                    let Some((rel_path, abs_path)) = safe_workspace_rel_path(&canonical_cwd, &raw)
+                    else {
+                        continue;
+                    };
+                    if pre_files
+                        .iter()
+                        .any(|f: &PreFileSnapshot| f.rel_path == rel_path)
+                    {
+                        continue;
+                    }
+                    if pre_files.len() >= MAX_SNAPSHOT_FILES {
+                        files_valid = false;
+                        break;
+                    }
+                    match read_disk_file_state(&abs_path) {
+                        Ok(Some((bytes, mode, pre_sha256))) => {
+                            total_bytes = total_bytes.saturating_add(bytes.len());
+                            if total_bytes > MAX_TOTAL_FILE_SNAPSHOT_BYTES {
+                                files_valid = false;
+                                break;
+                            }
+                            pre_files.push(PreFileSnapshot {
+                                rel_path,
+                                existed: true,
+                                bytes,
+                                mode,
+                                pre_sha256,
+                            });
+                        }
+                        Ok(None) => {
+                            pre_files.push(PreFileSnapshot {
+                                rel_path,
+                                existed: false,
+                                bytes: Vec::new(),
+                                mode: 0o644,
+                                pre_sha256: sha256_bytes(b""),
+                            });
+                        }
+                        Err(()) => {
+                            files_valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        PendingUndo {
+            session_path,
+            cwd: canonical_cwd,
+            mode: request.mode,
+            session,
+            session_valid,
+            files_valid,
+            pre_files,
+            draft: self.draft.clone(),
+            images: self.draft_images.images(),
+            quotes: self.context_chips.saved_cards(),
+            history_drafts_len: self.history_drafts.len(),
+        }
+    }
+    fn finalize_undo_rewind(
+        &mut self,
+        mut pending_undo: PendingUndo,
+        result_value: &Value,
+        saved_draft_pushed: bool,
+    ) {
+        if !pending_undo.session_valid || !pending_undo.files_valid {
+            self.undo_rewind = None;
+            return;
+        }
+        if let Some(SessionSnapshot::File {
+            ref mut post_sha256,
+            ..
+        }) = pending_undo.session
+        {
+            match read_session_bytes_bounded(&pending_undo.session_path) {
+                Ok(Some((_, digest))) => *post_sha256 = Some(digest),
+                Ok(None) => *post_sha256 = None,
+                Err(()) => {
+                    self.undo_rewind = None;
+                    return;
+                }
+            }
+        }
+        let mut undo_files = Vec::new();
+        if pending_undo.mode != Mode::Messages {
+            if let Some(recovery_path) = result_value["recovery"].as_str()
+                && let Ok(raw) = std::fs::read_to_string(recovery_path)
+                && let Ok(manifest) = serde_json::from_str::<Value>(&raw)
+                && let Some(items) = manifest["files"].as_array()
+            {
+                for item in items {
+                    let Some(p) = item["path"].as_str() else {
+                        continue;
+                    };
+                    let Some((rel, _)) = safe_workspace_rel_path(&pending_undo.cwd, p) else {
+                        self.undo_rewind = None;
+                        return;
+                    };
+                    if !pending_undo.pre_files.iter().any(|f| f.rel_path == rel) {
+                        self.undo_rewind = None;
+                        return;
+                    }
+                }
+            }
+            for pre in pending_undo.pre_files {
+                let Some((_, abs_path)) = safe_workspace_rel_path(&pending_undo.cwd, &pre.rel_path)
+                else {
+                    self.undo_rewind = None;
+                    return;
+                };
+                match read_disk_file_state(&abs_path) {
+                    Ok(Some((_, post_mode, post_sha256))) => {
+                        undo_files.push(UndoFile {
+                            rel_path: pre.rel_path,
+                            existed: pre.existed,
+                            bytes: pre.bytes,
+                            mode: pre.mode,
+                            pre_sha256: pre.pre_sha256,
+                            post_existed: true,
+                            post_mode,
+                            post_sha256,
+                        });
+                    }
+                    Ok(None) => {
+                        undo_files.push(UndoFile {
+                            rel_path: pre.rel_path,
+                            existed: pre.existed,
+                            bytes: pre.bytes,
+                            mode: pre.mode,
+                            pre_sha256: pre.pre_sha256,
+                            post_existed: false,
+                            post_mode: 0o644,
+                            post_sha256: sha256_bytes(b""),
+                        });
+                    }
+                    Err(()) => {
+                        self.undo_rewind = None;
+                        return;
+                    }
+                }
+            }
+        }
+        self.undo_rewind = Some(UndoRewind {
+            session_path: pending_undo.session_path,
+            cwd: pending_undo.cwd,
+            mode: pending_undo.mode,
+            session: pending_undo.session,
+            files: undo_files,
+            draft: pending_undo.draft,
+            images: pending_undo.images,
+            quotes: pending_undo.quotes,
+            history_drafts_len: pending_undo.history_drafts_len,
+            saved_draft_pushed,
+        });
     }
     pub(super) fn history_event(&mut self, record: &Value) -> bool {
         if record["type"] == "response"
@@ -300,6 +818,7 @@ impl Pui {
             );
             return true;
         }
+        let pending_undo = pending.undo;
         let request = pending.request;
         let saved_draft = if request.operation != MessageAction::Fork
             && request.mode != Mode::Code
@@ -315,6 +834,7 @@ impl Pui {
         } else {
             None
         };
+        let saved_draft_pushed = saved_draft.is_some();
         if request.operation == MessageAction::Fork {
             let Some(path) = value["path"].as_str() else {
                 self.state.error =
@@ -365,6 +885,9 @@ impl Pui {
             self.recall = Default::default();
             self.focus_composer = true;
         }
+        if request.operation != MessageAction::Fork {
+            self.finalize_undo_rewind(pending_undo, &value, saved_draft_pushed);
+        }
         self.state.error = None;
         self.state.notice = Some(match (request.operation, request.mode) {
             (MessageAction::Fork, _) => "Fork created including the selected response. The original chat is unchanged. Send a new message when ready.",
@@ -391,6 +914,241 @@ impl Pui {
                 .request_repaint_after(deadline.saturating_sub(pending.started.elapsed()));
         }
     }
+    pub(super) fn apply_undo_rewind(&mut self) -> bool {
+        let Some(undo) = self.undo_rewind.clone() else {
+            return false;
+        };
+        if self.demo
+            || self.is_mirror()
+            || !self.state.ready()
+            || self.loading_chat
+            || self.history_pending.is_some()
+            || self.restoring_code()
+            || !self.deliveries.is_empty()
+            || !self.state.pending_messages.is_empty()
+        {
+            self.state.error =
+                Some("Wait for the current operation to finish before undoing rewind.".into());
+            return false;
+        }
+        if self.state.session_file.as_deref().map(Path::new) != Some(undo.session_path.as_path()) {
+            self.undo_rewind = None;
+            return false;
+        }
+        if undo.mode != Mode::Messages && !self.workspace_restore_idle() {
+            self.state.error = Some(
+                "Finish or stop other agents in this workspace before undoing file rewind.".into(),
+            );
+            return false;
+        }
+
+        // Preflight 1: verify workspace files have not been modified externally since rewind!
+        let mut file_targets: Vec<FileRestoreTarget> = Vec::with_capacity(undo.files.len());
+        for file in &undo.files {
+            if sha256_bytes(&file.bytes) != file.pre_sha256 {
+                self.state.error = Some("Undo rewind snapshot failed SHA-256 verification.".into());
+                return false;
+            }
+            let Some((_, abs_path)) = safe_workspace_rel_path(&undo.cwd, &file.rel_path) else {
+                self.state.error = Some(format!(
+                    "Cannot undo rewind: {} is no longer a safe workspace path.",
+                    file.rel_path
+                ));
+                return false;
+            };
+            let current = match read_disk_file_state(&abs_path) {
+                Ok(state) => state,
+                Err(()) => {
+                    self.state.error = Some(format!(
+                        "Cannot undo rewind: {} was modified externally since the rewind.",
+                        file.rel_path
+                    ));
+                    return false;
+                }
+            };
+            match (&current, file.post_existed) {
+                (Some((bytes, mode, digest)), true)
+                    if *mode == file.post_mode && *digest == file.post_sha256 =>
+                {
+                    file_targets.push((abs_path, Some((bytes.clone(), *mode))));
+                }
+                (None, false) => {
+                    file_targets.push((abs_path, None));
+                }
+                _ => {
+                    self.state.error = Some(format!(
+                        "Cannot undo rewind: {} was modified externally since the rewind.",
+                        file.rel_path
+                    ));
+                    return false;
+                }
+            }
+        }
+
+        // Preflight 2: verify session JSONL snapshot integrity & unchanged disk state.
+        if undo.mode != Mode::Code
+            && let Some(SessionSnapshot::File {
+                ref bytes,
+                pre_sha256,
+                post_sha256,
+                ..
+            }) = undo.session
+        {
+            if sha256_bytes(bytes) != pre_sha256 {
+                self.state.error =
+                    Some("Undo rewind session snapshot failed SHA-256 verification.".into());
+                return false;
+            }
+            match read_session_bytes_bounded(&undo.session_path) {
+                Ok(Some((_, current_digest))) => {
+                    if let Some(expected_post) = post_sha256
+                        && current_digest != expected_post
+                    {
+                        self.state.error = Some(
+                            "Cannot undo rewind: session file was modified after the rewind."
+                                .into(),
+                        );
+                        return false;
+                    }
+                }
+                Ok(None) if post_sha256.is_none() => {}
+                _ => {
+                    self.state.error =
+                        Some("Cannot undo rewind: session file is unavailable or modified.".into());
+                    return false;
+                }
+            }
+        }
+
+        // Apply 1: atomically restore pre-rewind workspace files, rolling back on any I/O failure.
+        if undo.mode != Mode::Messages {
+            let mut applied_count = 0_usize;
+            let mut io_error = None;
+            for (idx, file) in undo.files.iter().enumerate() {
+                let (ref abs_path, _) = file_targets[idx];
+                let res = if file.existed {
+                    atomic_write_bytes(abs_path, &file.bytes, file.mode)
+                } else {
+                    match std::fs::remove_file(abs_path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(format!("Could not remove {}: {e}", abs_path.display())),
+                    }
+                };
+                match res {
+                    Ok(()) => applied_count += 1,
+                    Err(err) => {
+                        io_error = Some(err);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = io_error {
+                for idx in (0..applied_count).rev() {
+                    let (ref abs_path, ref prev) = file_targets[idx];
+                    match prev {
+                        Some((prev_bytes, prev_mode)) => {
+                            let _ = atomic_write_bytes(abs_path, prev_bytes, *prev_mode);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(abs_path);
+                        }
+                    }
+                }
+                self.state.error = Some(err);
+                return false;
+            }
+        }
+
+        // Apply 2: atomically restore pre-rewind session transcript & JSONL.
+        if undo.mode != Mode::Code
+            && let Some(session_snap) = undo.session
+        {
+            match session_snap {
+                SessionSnapshot::File {
+                    bytes,
+                    messages,
+                    history_points,
+                    ..
+                } => {
+                    if let Err(err) = atomic_write_bytes(&undo.session_path, &bytes, 0o600) {
+                        if undo.mode != Mode::Messages {
+                            for (abs_path, prev) in &file_targets {
+                                match prev {
+                                    Some((prev_bytes, prev_mode)) => {
+                                        let _ =
+                                            atomic_write_bytes(abs_path, prev_bytes, *prev_mode);
+                                    }
+                                    None => {
+                                        let _ = std::fs::remove_file(abs_path);
+                                    }
+                                }
+                            }
+                        }
+                        self.state.error = Some(err);
+                        return false;
+                    }
+                    self.transcript
+                        .replace_history(&self.state.messages, &messages);
+                    self.state.messages = messages;
+                    self.state.history_points = history_points;
+                    self.state.transcript_revision = self.state.transcript_revision.wrapping_add(1);
+                    self.state.prose_revision = self.state.prose_revision.wrapping_add(1);
+                    self.state.outputs_revision = self.state.outputs_revision.wrapping_add(1);
+                    #[cfg(not(test))]
+                    {
+                        self.send(json!({
+                            "type": "switch_session",
+                            "sessionPath": undo.session_path
+                        }));
+                    }
+                    #[cfg(test)]
+                    {
+                        self.send(protocol::command("get_state"));
+                        self.send(protocol::command("get_entries"));
+                    }
+                }
+                SessionSnapshot::InMemory {
+                    messages,
+                    history_points,
+                } => {
+                    self.transcript
+                        .replace_history(&self.state.messages, &messages);
+                    self.state.messages = messages;
+                    self.state.history_points = history_points;
+                    self.state.transcript_revision = self.state.transcript_revision.wrapping_add(1);
+                    self.state.prose_revision = self.state.prose_revision.wrapping_add(1);
+                    self.state.outputs_revision = self.state.outputs_revision.wrapping_add(1);
+                }
+            }
+        }
+
+        // Apply 3: restore previous composer draft, attachments, and context chips.
+        if undo.mode != Mode::Code {
+            if undo.saved_draft_pushed && self.history_drafts.len() > undo.history_drafts_len {
+                self.history_drafts.pop();
+            }
+            self.restore_draft_text(&undo.draft);
+            self.context_chips.restore_cards(&undo.quotes);
+            self.draft_images.set_images(undo.images);
+            self.recall = Default::default();
+            self.focus_composer = true;
+        }
+
+        self.undo_rewind = None;
+        self.state.error = None;
+        self.state.notice = Some(
+            match undo.mode {
+                Mode::Messages => "Rewind undone. Previous conversation and draft restored.",
+                Mode::Both => "Rewind undone. Previous conversation, files and draft restored.",
+                Mode::Code => "Rewind undone. Previous workspace files restored.",
+            }
+            .into(),
+        );
+        self.refresh_workspace();
+        self.refresh_sessions();
+        true
+    }
     pub(super) fn history_draft_recovery(&mut self, ui: &mut egui::Ui) {
         if self.history_pending.is_some() {
             ui.horizontal(|ui| {
@@ -408,6 +1166,38 @@ impl Pui {
                     );
                 }
             });
+        }
+        if let Some(ref undo) = self.undo_rewind
+            && self.state.session_file.as_deref().map(Path::new)
+                == Some(undo.session_path.as_path())
+        {
+            let banner_label = undo.mode.rewound_banner_label();
+            let can_undo = !self.loading_chat
+                && self.history_pending.is_none()
+                && !self.restoring_code()
+                && self.state.ready();
+            let mut apply_undo = false;
+            let mut dismiss_undo = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::small(ui, banner_label));
+                ui.label(theme::small(ui, "·"));
+                if ui
+                    .add_enabled_ui(can_undo, |ui| ui.small_button("Undo rewind"))
+                    .inner
+                    .clicked()
+                {
+                    apply_undo = true;
+                }
+                ui.label(theme::small(ui, "·"));
+                if ui.small_button("Dismiss").clicked() {
+                    dismiss_undo = true;
+                }
+            });
+            if dismiss_undo {
+                self.undo_rewind = None;
+            } else if apply_undo {
+                self.apply_undo_rewind();
+            }
         }
         if self.history_drafts.is_empty() {
             return;

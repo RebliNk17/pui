@@ -349,12 +349,41 @@ struct Shared {
     /// start chats on it without scanning a second QR code.
     linked_cloud: RwLock<Option<cloud::CloudHostConfig>>,
     snapshot: RwLock<RemoteSnapshot>,
+    /// Artifact paths discovered on-demand when serving saved/hydrated session details
+    /// (`GET /v1/sessions/detail`), preserved across periodic `update_snapshot` ticks.
+    hydrated_artifacts: RwLock<BTreeSet<PathBuf>>,
     clients: Mutex<Vec<WsClient>>,
     cmd_tx: Sender<RemoteCommand>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
+const MAX_HYDRATED_ARTIFACTS: usize = 2048;
+
 impl Shared {
+    fn record_hydrated_artifacts(&self, paths: BTreeSet<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.hydrated_artifacts.write() {
+            for path in paths {
+                if guard.len() >= MAX_HYDRATED_ARTIFACTS && !guard.contains(&path) {
+                    if let Some(oldest) = guard.iter().next().cloned() {
+                        guard.remove(&oldest);
+                    }
+                }
+                guard.insert(path);
+            }
+        }
+    }
+
+    fn effective_allowed_artifacts(&self, snap: &RemoteSnapshot) -> BTreeSet<PathBuf> {
+        let mut combined = snap.allowed_artifacts.clone();
+        if let Ok(guard) = self.hydrated_artifacts.read() {
+            combined.extend(guard.iter().cloned());
+        }
+        combined
+    }
+
     fn broadcast(&self, frame: &str, filter_path: Option<&str>) {
         let mut clients = self.clients.lock().unwrap_or_else(|p| p.into_inner());
         clients.retain(|client| {
@@ -414,6 +443,7 @@ impl RemoteServer {
                 tailscale_ip: tailscale_ip.clone(),
                 ..Default::default()
             }),
+            hydrated_artifacts: RwLock::new(BTreeSet::new()),
             clients: Mutex::new(Vec::new()),
             cmd_tx,
             wake: Box::new(wake),
@@ -516,6 +546,15 @@ impl RemoteServer {
             .map(|a| a.port())
             .unwrap_or(self.config.port);
         Some(tailscale::ws_url(&host, port, self.config.use_tls_in_qr))
+    }
+
+    #[cfg(test)]
+    pub fn current_snapshot(&self) -> RemoteSnapshot {
+        self.shared
+            .snapshot
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     pub fn update_snapshot(&mut self, mut snapshot: RemoteSnapshot) {
@@ -730,12 +769,80 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
+fn extract_markdown_local_images(text: &str) -> Vec<(String, String)> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut found = Vec::new();
+    let mut active_url: Option<String> = None;
+    let mut alt = String::new();
+    for event in Parser::new(text) {
+        match event {
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                active_url = Some(dest_url.to_string());
+                alt.clear();
+            }
+            Event::Text(t) | Event::Code(t) if active_url.is_some() => {
+                alt.push_str(&t);
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some(url) = active_url.take() {
+                    let trimmed = url.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    let is_remote = lower.starts_with("http://")
+                        || lower.starts_with("https://")
+                        || lower.starts_with("data:");
+                    if !trimmed.is_empty()
+                        && !is_remote
+                        && files::is_image_path(std::path::Path::new(trimmed))
+                    {
+                        found.push((trimmed.to_owned(), alt.trim().to_owned()));
+                    }
+                }
+                alt.clear();
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 pub fn extract_artifacts(messages: &[Message]) -> (Vec<ArtifactItem>, BTreeSet<PathBuf>) {
     let mut artifacts = Vec::new();
     let mut allowed_paths = BTreeSet::new();
 
     for (msg_idx, msg) in messages.iter().enumerate() {
+        for (md_idx, (img_path, alt)) in extract_markdown_local_images(&msg.text)
+            .into_iter()
+            .enumerate()
+        {
+            let target_path = PathBuf::from(&img_path);
+            let is_new = allowed_paths.insert(target_path.clone());
+            if is_new {
+                let title = if !alt.is_empty() {
+                    alt
+                } else {
+                    target_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| img_path.clone())
+                };
+                artifacts.push(ArtifactItem {
+                    id: format!("md-img-{msg_idx}-{md_idx}"),
+                    kind: "image".into(),
+                    title,
+                    html: None,
+                    height: None,
+                    path: Some(img_path),
+                    mime: Some(files::mime_for_path(&target_path).into()),
+                    data_base64: None,
+                    message_index: msg_idx,
+                });
+            }
+        }
         for (img_idx, img) in msg.images.iter().enumerate() {
+            let file_path = img.file.as_ref().map(|f| {
+                allowed_paths.insert(f.path.clone());
+                f.path.to_string_lossy().into_owned()
+            });
             artifacts.push(ArtifactItem {
                 id: format!("msg-img-{msg_idx}-{img_idx}"),
                 kind: "image".into(),
@@ -746,12 +853,15 @@ pub fn extract_artifacts(messages: &[Message]) -> (Vec<ArtifactItem>, BTreeSet<P
                     .unwrap_or_else(|| format!("Image {}", img_idx + 1)),
                 html: None,
                 height: None,
-                path: img
-                    .file
-                    .as_ref()
-                    .map(|f| f.path.to_string_lossy().into_owned()),
+                // Avoid duplicating multi-MB base64 blobs when the image is already
+                // servable via /v1/files/raw; ArtifactsView loads path-backed images lazily.
+                data_base64: if file_path.is_some() {
+                    None
+                } else {
+                    Some(img.data.to_string())
+                },
+                path: file_path,
                 mime: Some(img.mime.clone()),
-                data_base64: Some(img.data.to_string()),
                 message_index: msg_idx,
             });
         }
@@ -803,6 +913,10 @@ pub fn extract_artifacts(messages: &[Message]) -> (Vec<ArtifactItem>, BTreeSet<P
                 });
             }
             for (img_idx, img) in tool.images.iter().enumerate() {
+                let file_path = img.file.as_ref().map(|f| {
+                    allowed_paths.insert(f.path.clone());
+                    f.path.to_string_lossy().into_owned()
+                });
                 artifacts.push(ArtifactItem {
                     id: format!("tool-img-{msg_idx}-{tool_idx}-{img_idx}"),
                     kind: "image".into(),
@@ -813,12 +927,13 @@ pub fn extract_artifacts(messages: &[Message]) -> (Vec<ArtifactItem>, BTreeSet<P
                         .unwrap_or_else(|| format!("{} image", tool.name)),
                     html: None,
                     height: None,
-                    path: img
-                        .file
-                        .as_ref()
-                        .map(|f| f.path.to_string_lossy().into_owned()),
+                    data_base64: if file_path.is_some() {
+                        None
+                    } else {
+                        Some(img.data.to_string())
+                    },
+                    path: file_path,
                     mime: Some(img.mime.clone()),
-                    data_base64: Some(img.data.to_string()),
                     message_index: msg_idx,
                 });
             }
@@ -1157,7 +1272,8 @@ fn route_http(req: &http::Request, stream: &mut TcpStream, shared: &Shared) {
                     if let Ok(preview) = crate::history::load(&path_buf) {
                         if !preview.messages.is_empty() {
                             let mut hydrated = detail.clone();
-                            let (artifacts, _) = extract_artifacts(&preview.messages);
+                            let (artifacts, allowed_paths) = extract_artifacts(&preview.messages);
+                            shared.record_hydrated_artifacts(allowed_paths);
                             hydrated.messages = preview.messages;
                             hydrated.artifacts = artifacts;
                             let _ = http::write_json(stream, 200, "OK", &json!(hydrated));
@@ -1175,7 +1291,8 @@ fn route_http(req: &http::Request, stream: &mut TcpStream, shared: &Shared) {
                 let messages = crate::history::load(&path_buf)
                     .map(|p| p.messages)
                     .unwrap_or_default();
-                let (artifacts, _) = extract_artifacts(&messages);
+                let (artifacts, allowed_paths) = extract_artifacts(&messages);
+                shared.record_hydrated_artifacts(allowed_paths);
                 let detail = SessionDetail {
                     path: summary.path.clone(),
                     title: summary.title.clone(),
@@ -1742,7 +1859,8 @@ fn route_http(req: &http::Request, stream: &mut TcpStream, shared: &Shared) {
                 );
                 return;
             };
-            match files::read_file_content(&cwd, path, &snap.projects, &snap.allowed_artifacts) {
+            let allowed_artifacts = shared.effective_allowed_artifacts(&snap);
+            match files::read_file_content(&cwd, path, &snap.projects, &allowed_artifacts) {
                 Ok(resp) => {
                     let _ = http::write_json(stream, 200, "OK", &json!(resp));
                 }
@@ -1767,7 +1885,8 @@ fn route_http(req: &http::Request, stream: &mut TcpStream, shared: &Shared) {
                 );
                 return;
             };
-            match files::read_file_raw(&cwd, path, &snap.projects, &snap.allowed_artifacts) {
+            let allowed_artifacts = shared.effective_allowed_artifacts(&snap);
+            match files::read_file_raw(&cwd, path, &snap.projects, &allowed_artifacts) {
                 Ok((mime, bytes)) => {
                     let _ = http::write_bytes(stream, 200, "OK", &mime, &bytes);
                 }

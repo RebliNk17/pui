@@ -35,7 +35,7 @@ open dist/Pui.app
 open dist/Pui.app --args --demo
 ```
 
-The local bundle includes an app icon and an ad-hoc signature. GitHub Actions builds Apple Silicon ZIP/DMG artifacts with ad-hoc signatures and publishes stable version tags to GitHub Releases, with checksums and changelog notes. Branch builds remain artifacts only. The optional GitLab pipeline is disabled until hosted macOS access is available; it supports Developer ID signing/notarization. See [CI and release setup](releases.md). The app includes pinned Pi **1.6.0**, Node.js **22.23.5** with npm/npx, and `fd`/`rg`. The complete runtime and license inventory lives under `Pui.app/Contents/Resources/runtime`; download integrity and npm dependencies are pinned. Updates to the bundled harness/runtime ship with Pui. Finder launches prepend bundled tools to child PATH without shell startup scripts, while retaining your other tool directories. See [bundled runtime](bundled-runtime.md) for provider setup, external-tool limitations and verification.
+The local bundle includes an app icon and an ad-hoc signature. GitHub Actions builds Apple Silicon ZIP/DMG artifacts with ad-hoc signatures and publishes stable version tags to GitHub Releases, with checksums and changelog notes. Branch builds remain artifacts only. The optional GitLab pipeline is disabled until hosted macOS access is available; it supports Developer ID signing/notarization. See [CI and release setup](releases.md). The app includes pinned Pi **1.10.0**, Node.js **22.23.5** with npm/npx, and `fd`/`rg`. The complete runtime and license inventory lives under `Pui.app/Contents/Resources/runtime`; download integrity and npm dependencies are pinned. Updates to the bundled harness/runtime ship with Pui. Finder launches prepend bundled tools to child PATH without shell startup scripts, while retaining your other tool directories. See [bundled runtime](bundled-runtime.md) for provider setup, external-tool limitations and verification.
 
 ### Pi executable
 
@@ -162,6 +162,17 @@ Verified-task proposal and verifier agents intentionally return strict JSON for 
 
 Use `cargo run --release -- --demo` for performance measurements. Debug builds are not representative. High-DPI memory use is still a tuning target.
 
+## Software Factory
+
+For test results, fixture coverage and known limits, see [Software Factory validation](software-factory-validation.md).
+
+Open **Software Factory** from the sidebar. An *intent* describes the result you want and how to check it; a *blueprint* lists the stages that turn it into a run. To start from an existing conversation, use the chat’s **Send to Software Factory** menu item. This opens the intent form for that chat’s folder and starts a read-only AI refiner. Review its suggestions, checks, budget, and whether to archive the source chat before submitting.
+
+- **Draft vs. queued:** a draft does not start work. An intent you queue can start when a lane is free; a run waiting for approval still occupies its lane. Turn off auto-launch on a trigger if Jira, pull request, or scheduled events should produce drafts for review instead. After relaunch, previously queued intents require a fresh launch decision.
+- **Inspecting work:** select a run on the Factory floor, then **Inspect worker** for a stage’s task, output, and status. The refiner has its own inspector in the intent form. Back returns to the same place without stopping the worker or switching chats. The inspector can show a worker’s pending input request but cannot answer or approve it.
+- **Approval and cancellation:** the default policy is **Gate on Release**. Approving a stage is separate from authorizing its listed shell checks or release actions. Cancelling prevents further stages; it cannot undo a command already dispatched, a commit, a push, or a pull request. Release is not yet bound to the exact file contents evaluated earlier: review the worktree before authorizing release.
+- **Where records live:** intents, runs, evidence, and audit history are stored locally under the application-data `pui/factory-v1/` directory. One Pui window manages that store at a time. Loading or saving shared context and custom blueprints under a repository’s `.pui/factory/` is opt-in; it is not a backup of run history.
+
 ## Workflows
 
 Regular development in chat is the default: the agent should inspect and do the work, not open each chat with a workflow question. **`pui_workflow`** is reserved for genuinely hard, high-risk changes identified after inspection (for example, a major architecture migration or difficult cross-system reliability change), or an explicit user request. Routine fixes/features, UI polish, code review, documentation, tests, several changed files, and ordinary planning or subagent use do not justify an offer. Ultracode does not lower this threshold. Choosing **Regular development** suppresses further offers in that conversation, including after reload, until the user explicitly asks to use a workflow. The agent gives a short, change-specific reason only when the threshold is met. Pui asks **Use a workflow?** before creating a workflow, calling a provider or touching a workspace. Choose **Use workflow** or **Regular development**; cancellation grants nothing and does not retry automatically. There is no manual creation or editable acceptance contract; retained-workflow setup, recovery, continuation and apply-back each have their own narrowly scoped native confirmation. The old proposal-only CLI is no longer available.
@@ -248,6 +259,8 @@ cargo run -- --demo-changes --light --screenshot /tmp/pui-changes.png
 cargo run -- --demo-terminal --screenshot /tmp/pui-terminal.png
 cargo run -- --demo-notifications --screenshot /tmp/pui-notifications.png
 cargo run -- --demo-kanban --screenshot /tmp/pui-kanban.png
+cargo run -- --demo-factory --screenshot /tmp/pui-factory.png
+cargo run -- --demo-factory=context --light --screenshot /tmp/pui-factory-context.png # also: queue, governance, audit
 cargo run -- --demo-send-now --screenshot /tmp/pui-send-now.png
 cargo run -- --demo --light --screenshot /tmp/pui-light.png
 cargo run -- --demo-settings --settings-page Appearance --light --screenshot /tmp/pui-settings-light.png

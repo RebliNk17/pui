@@ -70,7 +70,7 @@ fn identity(bytes: Vec<u8>) -> Result<Identity, String> {
         email: email.into(),
     })
 }
-fn index_bytes(path: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn index_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let m = fs::symlink_metadata(path).map_err(|_| "Index unavailable")?;
     if !m.is_file() || m.file_type().is_symlink() || m.len() > 16 * 1024 * 1024 {
         return Err("Requires ordinary index <=16 MiB.".into());
@@ -611,8 +611,28 @@ pub(crate) fn apply_message_preparation(
     {
         return Err("Index or branch changed; unattached commit object may remain.".into());
     }
-    run(&snapshot.root,&["-c","core.hooksPath=/dev/null","update-ref","-m","Pui: commit staged snapshot",&snapshot.branch,&oid,&snapshot.head],cancel,deadline).map_err(|_|"Branch update failed or completion uncertain; inspect History before retrying. An unattached object may remain.")?;
+    publish_branch(
+        &snapshot.root,
+        &snapshot.branch,
+        &oid,
+        &snapshot.head,
+        cancel,
+        deadline,
+    )?;
     Ok(oid)
+}
+/// Shared final compare-and-swap; callers hold the Git index lock and validated HEAD.
+pub(super) fn publish_branch(
+    root: &Path,
+    branch: &str,
+    oid: &str,
+    parent: &str,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<(), String> {
+    run(root, &["-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "-m", "Pui: commit verified snapshot", branch, oid, parent], cancel, deadline)
+        .map(|_| ())
+        .map_err(|_| "Branch update failed or completion uncertain; inspect History before retrying. An unattached object may remain.".into())
 }
 /// Run only after successful publication. Error is a warning, never a failed commit.
 pub(crate) fn post_commit(root: &Path, cancel: &AtomicBool, timeout: u64) -> Result<(), String> {

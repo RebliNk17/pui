@@ -177,7 +177,11 @@ impl Table {
                 egui::vec2(19.0, 19.0),
             );
             let resp = ui
-                .interact(btn_rect, ui.id().with("expand-table"), egui::Sense::click())
+                .interact(
+                    btn_rect,
+                    scroll_out.id.with("expand-table"),
+                    egui::Sense::click(),
+                )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text("Expand wide table");
             ui.painter().rect(

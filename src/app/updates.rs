@@ -905,7 +905,7 @@ impl Updates {
         let mut reveal_staged = None;
         let mut discard_staged = false;
         let mut cancel_download = false;
-        let response = prompt_ui::modal(ctx, egui::Id::new("pui-updates"), 360.0, |ui| {
+        let response = prompt_ui::modal(ctx, egui::Id::new("pui-updates"), 380.0, |ui| {
             let mut close = prompt_ui::close(ui);
             prompt_ui::badge(ui, Icon::Refresh, false);
             let (title, description) = self.status(configured());
@@ -918,7 +918,7 @@ impl Updates {
                     ui.add(egui::Label::new(theme::small(ui, &description)).wrap());
                     if let Some(release) = self.displayed_release() {
                         if release.newer && !release.body.trim().is_empty() {
-                            ui.add_space(8.0);
+                            ui.add_space(10.0);
                             // Release notes are the changelog section: render its Markdown.
                             crate::markdown::show(ui, release.body.trim());
                         }
@@ -931,7 +931,7 @@ impl Updates {
                     }
                     ui.add_space(14.0);
                     installed_version(ui);
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     update_preferences(ui, settings);
                     self.auto_check = settings.auto_check_updates;
                 });
@@ -1081,41 +1081,57 @@ impl Updates {
 /// silently opts the user back into installation.
 pub(super) fn update_preferences(ui: &mut egui::Ui, settings: &mut settings::Settings) {
     settings.normalize_update_preferences();
-    let narrow = ui.available_width() < 280.0;
-    prompt_ui::compact_toggle_row(
-        ui,
-        &mut settings.auto_check_updates,
-        if narrow {
-            "Automatically check"
-        } else {
-            "Automatically check for updates"
-        },
+    egui::Frame::new()
+        .fill(prompt_ui::subtle(ui.ctx()))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let narrow = ui.available_width() < 280.0;
+            prompt_ui::compact_toggle_row(
+                ui,
+                &mut settings.auto_check_updates,
+                if narrow {
+                    "Automatically check"
+                } else {
+                    "Automatically check for updates"
+                },
+            );
+            ui.add_space(4.0);
+            prompt_ui::compact_toggle_row(
+                ui,
+                &mut settings.auto_download_updates,
+                if narrow {
+                    "Automatically download"
+                } else {
+                    "Automatically download updates"
+                },
+            );
+            settings.normalize_update_preferences();
+            ui.add_space(4.0);
+            ui.add_enabled_ui(settings.auto_download_updates, |ui| {
+                prompt_ui::compact_toggle_row(
+                    ui,
+                    &mut settings.auto_install_updates,
+                    if narrow {
+                        "Automatically install"
+                    } else {
+                        "Automatically install updates"
+                    },
+                );
+            });
+        });
+    ui.add_space(8.0);
+    ui.add(
+        egui::Label::new(
+            theme::small(
+                ui,
+                "Downloads are verified with SHA-256 and codesign. Optional auto-install relaunches only when all agents are sleeping and you’ve been inactive for 10 minutes.",
+            )
+            .color(theme::palette(ui.ctx()).muted),
+        )
+        .wrap(),
     );
-    prompt_ui::compact_toggle_row(
-        ui,
-        &mut settings.auto_download_updates,
-        if narrow {
-            "Automatically download"
-        } else {
-            "Automatically download updates"
-        },
-    );
-    settings.normalize_update_preferences();
-    ui.add_enabled_ui(settings.auto_download_updates, |ui| {
-        prompt_ui::compact_toggle_row(
-            ui,
-            &mut settings.auto_install_updates,
-            if narrow {
-                "Automatically install"
-            } else {
-                "Automatically install updates"
-            },
-        );
-    });
-    ui.add_space(6.0);
-    ui.add(egui::Label::new(theme::small(ui,
-        "Downloads are verified with SHA-256 and codesign. Optional auto-install relaunches only when all agents are sleeping and you’ve been inactive for 10 minutes, even with Pui in the foreground. Otherwise, use Install & Relaunch.",
-    )).wrap());
 }
 
 fn format_mb(bytes: u64) -> String {

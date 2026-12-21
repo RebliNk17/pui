@@ -247,6 +247,27 @@ impl Browser {
                 self.address_error = Some(error);
             }
         }
+        let html_source = page.as_ref().is_some_and(|key| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.path == Path::new(key) && is_html(&tab.path) && tab.source)
+        });
+        if !html_source {
+            let mut dev_err = None;
+            egui::TopBottomPanel::top("browser-dev-header")
+                .exact_height(32.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(colors.bg)
+                        .inner_margin(egui::Margin::symmetric(8, 3)),
+                )
+                .show_inside(ui, |ui| {
+                    dev_err = self.web.dev_header(ui);
+                });
+            if let Some(error) = dev_err {
+                self.address_error = Some(error);
+            }
+        }
         if let Some(error) = &self.address_error {
             egui::TopBottomPanel::top("viewer-address-error")
                 .frame(egui::Frame::new().fill(colors.error_bg).inner_margin(10))

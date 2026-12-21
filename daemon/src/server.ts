@@ -115,6 +115,7 @@ export class PuiDaemonServer {
   readonly tailscaleIp: string | null;
   private meta: Record<string, ChatMeta>;
   private liveAgents = new Map<string, LiveAgent>();
+  private allowedArtifacts = new Set<string>();
   private clients = new Set<WsClient>();
   private revision = 1;
   private server: http.Server;
@@ -195,7 +196,7 @@ export class PuiDaemonServer {
         unread: false,
         has_pending_dialog: Boolean(live && live.dialogs.length > 0),
         model: live?.model || s.model,
-        modified_ms: live ? Math.max(s.modified_ms, Date.now()) : s.modified_ms,
+        modified_ms: live ? Math.max(s.modified_ms, live.lastActivityMs) : s.modified_ms,
         created_ms: s.created_ms,
         origin: m?.origin || live?.origin || s.origin,
         parent_session: m?.parent_session || s.parent_session,
@@ -220,8 +221,8 @@ export class PuiDaemonServer {
         unread: false,
         has_pending_dialog: live.dialogs.length > 0,
         model: live.model,
-        modified_ms: Date.now(),
-        created_ms: live.origin.created_at ?? Date.now(),
+        modified_ms: live.lastActivityMs,
+        created_ms: live.origin.created_at ?? live.lastActivityMs,
         origin: m?.origin || live.origin,
         parent_session: m?.parent_session ?? null,
         pinned: Boolean(m?.pinned),
@@ -229,6 +230,7 @@ export class PuiDaemonServer {
       });
     }
 
+    list.sort((a, b) => b.modified_ms - a.modified_ms);
     return list;
   }
 
@@ -672,6 +674,11 @@ export class PuiDaemonServer {
           sendJson(res, 404, { error: 'Session not found.' });
           return;
         }
+        for (const art of detail.artifacts ?? []) {
+          if (art.path && !/^https?:\/\//i.test(art.path)) {
+            this.allowedArtifacts.add(art.path);
+          }
+        }
         sendJson(res, 200, detail);
         return;
       }
@@ -1007,14 +1014,14 @@ export class PuiDaemonServer {
       if (method === 'GET' && url.pathname === '/v1/files/content') {
         const cwd = url.searchParams.get('cwd') || this.projects()[0] || this.config.workspaces_dir;
         const filePath = url.searchParams.get('path') || '';
-        sendJson(res, 200, readFileContent(cwd, filePath, this.projects()));
+        sendJson(res, 200, readFileContent(cwd, filePath, this.projects(), this.allowedArtifacts));
         return;
       }
 
       if (method === 'GET' && url.pathname === '/v1/files/raw') {
         const cwd = url.searchParams.get('cwd') || this.projects()[0] || this.config.workspaces_dir;
         const filePath = url.searchParams.get('path') || '';
-        const resolved = resolveSafeFile(cwd, filePath, this.projects());
+        const resolved = resolveSafeFile(cwd, filePath, this.projects(), this.allowedArtifacts);
         if (!resolved) {
           sendJson(res, 404, { error: 'File not found.' });
           return;

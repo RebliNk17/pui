@@ -82,10 +82,14 @@ pub(super) struct Branches {
     tab_key: Option<bool>, // false branches, true history
     switch_control: Option<egui::Id>,
     switch_key: Option<egui::Id>,
+    request_open: bool,
     #[cfg(test)]
     requests: usize,
 }
 impl Branches {
+    pub(super) fn request_open_popup(&mut self) {
+        self.request_open = true;
+    }
     pub(super) fn cancel(&mut self) {
         *self = Self::default(); // drops delivery, signals active child; no background retry
     }
@@ -574,8 +578,9 @@ impl Changes {
                 });
             return;
         }
-        if response.clicked() && owner.is_some() {
-            if branch.open {
+        let requested_open = std::mem::take(&mut branch.request_open);
+        if (response.clicked() || (requested_open && !branch.open)) && owner.is_some() {
+            if branch.open && !requested_open {
                 branch.close(&ctx, true);
             } else {
                 // Pointer-open plus an approval/send chord in the same frame
@@ -597,6 +602,7 @@ impl Changes {
             return;
         }
         let mut switch_draft = None;
+        let mut quick_switch_now = None;
         let mut open_create_branch = false;
         let switch_key = branch.switch_key.take();
         branch.switch_control = None;
@@ -738,12 +744,6 @@ impl Changes {
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if selected {
                                     ui.painter().rect_filled(row_rect, 5, selected_tint);
-                                    ui.painter().rect_stroke(
-                                        row_rect,
-                                        5,
-                                        Stroke::new(1.0, colors.accent),
-                                        egui::StrokeKind::Inside,
-                                    );
                                 } else if row.hovered() {
                                     ui.painter().rect_filled(row_rect, 5, colors.hover);
                                 }
@@ -805,27 +805,43 @@ impl Changes {
                                     && branch.owner == owner
                                     && snapshot.current != Current::Local(name.clone());
                                 if enabled {
-                                    let prepare = ui
-                                        .push_id(("branch-switch-draft", name), |ui| {
-                                            prompt_ui::button(
-                                                ui,
-                                                "Prepare switch…",
-                                                prompt_ui::Button::Secondary,
-                                                true,
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .push_id(("branch-switch-now", name), |ui| {
+                                                prompt_ui::button(
+                                                    ui,
+                                                    "Switch branch",
+                                                    prompt_ui::Button::Primary,
+                                                    true,
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            quick_switch_now = Some(name.clone());
+                                        }
+                                        let prepare = ui
+                                            .push_id(("branch-switch-draft", name), |ui| {
+                                                prompt_ui::button(
+                                                    ui,
+                                                    "Prepare switch…",
+                                                    prompt_ui::Button::Secondary,
+                                                    true,
+                                                )
+                                            })
+                                            .inner;
+                                        #[cfg(test)]
+                                        ctx.data_mut(|d| {
+                                            d.insert_temp(
+                                                popup_id().with("branch-switch-draft"),
+                                                (prepare.id, prepare.rect, prepare.enabled()),
                                             )
-                                        })
-                                        .inner;
-                                    #[cfg(test)]
-                                    ctx.data_mut(|d| {
-                                        d.insert_temp(
-                                            popup_id().with("branch-switch-draft"),
-                                            (prepare.id, prepare.rect, prepare.enabled()),
-                                        )
+                                        });
+                                        branch.switch_control = Some(prepare.id);
+                                        if prepare.clicked() || switch_key == Some(prepare.id) {
+                                            switch_draft = Some(name.clone());
+                                        }
                                     });
-                                    branch.switch_control = Some(prepare.id);
-                                    if prepare.clicked() || switch_key == Some(prepare.id) {
-                                        switch_draft = Some(name.clone());
-                                    }
                                 } else {
                                     #[cfg(test)]
                                     {
@@ -910,13 +926,21 @@ impl Changes {
                 ui.input_mut(|input| input.events.retain(|event| !keyboard_event(event)));
             });
         let draft = branch.history.branch_draft.take();
-        if draft.is_some() || switch_draft.is_some() || open_create_branch {
+        if draft.is_some()
+            || switch_draft.is_some()
+            || quick_switch_now.is_some()
+            || open_create_branch
+        {
             branch.close(&ctx, false);
             egui::Popup::close_id(&ctx, popup_id());
             ctx.input_mut(|i| i.events.retain(|e| !keyboard_event(e)));
         }
         if !egui::Popup::is_id_open(&ctx, popup_id()) {
             branch.close(&ctx, false);
+        }
+        if let Some(name) = quick_switch_now {
+            self.start_quick_branch_switch(&ctx, workspace.root.clone(), name);
+            ctx.request_repaint();
         }
         if open_create_branch {
             self.repo_sheet = Some(RepoSheet::CreateBranch);

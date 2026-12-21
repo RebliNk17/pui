@@ -223,6 +223,54 @@ fn selection_popover_asks_sends_or_fills_draft() {
 }
 
 #[test]
+fn right_click_on_rendered_text_opens_context_menu_with_copy_copy_block_and_quote() {
+    let (ctx, mut app) = setup(true);
+    open(&ctx, &mut app);
+    assert!(egui::Popup::is_any_open(&ctx));
+
+    let output = frame(&ctx, &mut app, vec![]);
+    let copy_pos = super::tests::text(&output, "Copy")
+        .galley
+        .rect
+        .translate(super::tests::text(&output, "Copy").pos.to_vec2())
+        .center();
+    assert!(
+        output.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains("Copy block"),
+            _ => false,
+        }),
+        "context menu includes Copy block"
+    );
+    assert!(
+        output.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains("Quote in chat"),
+            _ => false,
+        }),
+        "context menu includes Quote in chat"
+    );
+
+    let mut commands = Vec::new();
+    for pressed in [true, false] {
+        commands.extend(
+            frame(
+                &ctx,
+                &mut app,
+                pointer(copy_pos, egui::PointerButton::Primary, pressed),
+            )
+            .platform_output
+            .commands,
+        );
+    }
+    assert!(
+        commands.iter().any(|cmd| matches!(
+            cmd,
+            egui::OutputCommand::CopyText(text) if text == "chosen link literal"
+        )),
+        "clicking Copy copies selected text to clipboard"
+    );
+}
+
+#[test]
 fn composer_quote_card_removes_with_close_or_backspace_on_empty_composer() {
     let (ctx, mut app) = setup(true);
     app.draft.clear();

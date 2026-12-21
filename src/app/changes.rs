@@ -6,6 +6,7 @@ mod branches;
 mod clone;
 mod commit;
 mod conflict;
+mod diff_overview;
 mod fetch;
 pub(super) mod git_files;
 mod git_modes;
@@ -80,6 +81,7 @@ pub(super) struct Changes {
     pub(super) review_comments: review_comments::Comments,
     search_open: bool,
     read_state: read_state::ReadState,
+    diff_overview: diff_overview::DiffOverview,
     worktrees: worktrees::Worktrees,
     pub(super) repo_sheet: Option<RepoSheet>,
 }
@@ -111,6 +113,15 @@ impl Changes {
     }
     pub(super) fn set_expanded(&mut self, expanded: bool) {
         self.expanded = expanded;
+    }
+
+    pub(in crate::app) fn open_git_source(&mut self) {
+        self.source = Source::Git;
+    }
+
+    pub(in crate::app) fn open_git_branches(&mut self) {
+        self.source = Source::Git;
+        self.branches.request_open_popup();
     }
 
     pub(super) fn open_review(
@@ -226,6 +237,7 @@ impl Changes {
             self.review_comments.stale(None);
             self.search_open = false;
             self.read_state.clear();
+            self.diff_overview.reset();
             self.worktrees.reset();
             if session_changed {
                 self.source = Source::Recorded;
@@ -235,6 +247,14 @@ impl Changes {
 
     pub(super) fn take_refresh(&mut self) -> bool {
         std::mem::take(&mut self.refresh)
+    }
+
+    pub(in crate::app) fn cached_git_diff(&self, path: &str) -> Option<&str> {
+        self.diffs
+            .get(path)
+            .and_then(|d| d.content.as_ref())
+            .and_then(|r| r.as_ref().ok())
+            .map(String::as_str)
     }
 
     pub(super) fn cancel_inline_reads(&mut self) {
@@ -421,6 +441,7 @@ impl Changes {
                                 self.query.clear();
                             }
                         }
+                        self.explain_changes_button(ui);
                     }
                     ui.add_space(5.0);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -458,6 +479,13 @@ impl Changes {
             if self.review_comments.source_root.as_ref() != source_root {
                 self.review_comments.stale(Some(recorded));
                 self.review_comments.source_root = source_root.cloned();
+            }
+            if let Some(comment_id) = self.review_comments.take_pending_focus_comment() {
+                self.review_comments.focus_and_edit_in_document(
+                    comment_id,
+                    ui.ctx(),
+                    self.review.as_mut().unwrap(),
+                );
             }
             self.review_comments.prepare_recorded_targets(
                 outputs,
@@ -601,6 +629,7 @@ impl Changes {
                             });
                         if let Some(notice)=&self.index_actions.notice{ui.add(egui::Label::new(theme::small(ui,notice)).wrap());}
                         self.recovery_control(ui,workspace);
+                        self.diff_overview_panel(ui, workspace, outputs);
                         self.inline_capacity(ui);
                         let query = self.query.trim().to_lowercase();
                         let mut count = 0;
@@ -1729,10 +1758,12 @@ pub(super) fn numbered_diff_annotated(
         scroll.show(ui, |ui| {
             let mut job = egui::text::LayoutJob::default();
             let mut backgrounds = Vec::new();
+            let mut hunk_headers: Vec<(usize, usize)> = Vec::new();
             for row in lines::rows(source) {
                 let line = row.text;
                 if row.header {
                     backgrounds.push(None);
+                    hunk_headers.push((row.index, row.hunk));
                     job.append(
                         lines::HUNK_CAPTION,
                         0.0,
@@ -1793,11 +1824,21 @@ pub(super) fn numbered_diff_annotated(
             let mut shapes = Vec::new();
             let mut target_rect = egui::Rect::NOTHING;
             let mut target_rows = 0;
+            let mut hunk_rects: Vec<(usize, usize, egui::Rect)> = Vec::new();
             for row in &galley.rows {
                 let rect = egui::Rect::from_min_size(
                     response.rect.min + row.pos.to_vec2(),
                     Vec2::new(width, row.size.y),
                 );
+                if let Some(&(header_idx, hunk_num)) = hunk_headers
+                    .iter()
+                    .find(|&&(header_idx, _)| header_idx == logical)
+                    && hunk_rects
+                        .last()
+                        .is_none_or(|&(idx, _, _)| idx != header_idx)
+                {
+                    hunk_rects.push((header_idx, hunk_num, rect));
+                }
                 if target_rows < 2
                     && target.is_some_and(|target| logical == target || logical == target + 1)
                 {
@@ -1823,6 +1864,66 @@ pub(super) fn numbered_diff_annotated(
                 });
             }
             ui.painter().set(background, egui::Shape::Vec(shapes));
+            let hunk_enabled = !egui::Popup::is_any_open(ui.ctx())
+                && ui.ctx().memory(|m| m.top_modal_layer().is_none());
+            let total_hunks = hunk_headers.len();
+            for (header_idx, hunk_num, row_rect) in hunk_rects {
+                let visible_right = ui.clip_rect().right().min(row_rect.right()) - 6.0;
+                if visible_right - row_rect.left() < 64.0 {
+                    continue;
+                }
+                let btn_rect = egui::Rect::from_center_size(
+                    egui::pos2(visible_right - 10.0, row_rect.center().y),
+                    egui::vec2(20.0, 18.0),
+                );
+                if !ui.is_rect_visible(btn_rect) {
+                    continue;
+                }
+                let hunk_resp = ui
+                    .interact(
+                        btn_rect,
+                        ui.id().with(("hunk-ask-side", header_idx)),
+                        Sense::hover(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!(
+                        "Ask about hunk {hunk_num}/{total_hunks} in side chat (btw)"
+                    ));
+                if hunk_resp.hovered() && hunk_enabled {
+                    ui.painter().rect_filled(btn_rect, 4, colors.hover);
+                }
+                icons::draw(
+                    ui,
+                    egui::Rect::from_center_size(btn_rect.center(), Vec2::splat(11.0)),
+                    Icon::Branch,
+                    if hunk_resp.hovered() && hunk_enabled {
+                        colors.accent
+                    } else {
+                        colors.dim
+                    },
+                );
+                #[cfg(test)]
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(
+                        egui::Id::new(("diff-hunk-ask-side", path, recorded, hunk_num)),
+                        btn_rect,
+                    );
+                });
+                if hunk_enabled
+                    && hunk_resp.hovered()
+                    && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
+                    && let Some((num, total, header, body)) =
+                        diff_viewer::Navigation::hunk_slice_at(source, header_idx)
+                {
+                    let kind = if recorded {
+                        "Recorded edits (not net Git)"
+                    } else {
+                        "Working tree vs HEAD"
+                    };
+                    let label = format!("{path} (hunk {num}/{total}) · {kind} diff · {header}");
+                    side_chat::actions::queue_diff_ask(ui.ctx(), &label, &body);
+                }
+            }
             annotate(ui, &response, &galley);
         });
         // The inner horizontal area consumes both scroll targets. Issue the

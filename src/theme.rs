@@ -86,8 +86,8 @@ const NEUTRAL_DARK: Palette = Palette {
     amber: Color32::from_rgb(231, 177, 82),
     code_bg: Color32::from_rgb(30, 28, 38),
     code_text: Color32::from_rgb(229, 225, 239),
-    inline_code_bg: Color32::from_rgb(41, 35, 57),
-    inline_code_text: Color32::from_rgb(199, 185, 255),
+    inline_code_bg: Color32::from_rgb(43, 34, 28),
+    inline_code_text: Color32::from_rgb(242, 174, 118),
     user_bg: Color32::from_rgb(39, 39, 39),
     accent_bg: Color32::from_rgb(44, 40, 80),
     error_bg: Color32::from_rgb(49, 30, 34),
@@ -118,8 +118,8 @@ const NEUTRAL_LIGHT: Palette = Palette {
     amber: Color32::from_rgb(147, 98, 15),
     code_bg: Color32::from_rgb(244, 241, 249),
     code_text: Color32::from_rgb(51, 43, 64),
-    inline_code_bg: Color32::from_rgb(238, 232, 248),
-    inline_code_text: Color32::from_rgb(96, 64, 165),
+    inline_code_bg: Color32::from_rgb(246, 237, 230),
+    inline_code_text: Color32::from_rgb(168, 66, 24),
     user_bg: Color32::from_rgb(235, 235, 231),
     accent_bg: Color32::from_rgb(237, 232, 252),
     error_bg: Color32::from_rgb(253, 235, 233),
@@ -377,6 +377,46 @@ pub fn caption(ui: &egui::Ui, text: impl Into<String>) -> egui::RichText {
         .color(palette(ui.ctx()).dim)
         .strong()
         .extra_letter_spacing(1.0)
+}
+
+/// Crisp, single-row Quiet Mac badge chip (`corner_radius: 5`, exact `19px` height)
+/// that centers its text geometrically and never inflates parent row height.
+pub fn badge(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
+    let dark = ui.ctx().style().visuals.dark_mode;
+    let fill = color.gamma_multiply(if dark { 0.14 } else { 0.11 });
+    let stroke = color.gamma_multiply(if dark { 0.24 } else { 0.20 });
+    badge_custom(ui, label, color, fill, stroke)
+}
+
+pub fn badge_custom(
+    ui: &mut egui::Ui,
+    label: &str,
+    fg: Color32,
+    fill: Color32,
+    stroke: Color32,
+) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(10.5), fg);
+    let height = 19.0;
+    let pad_x = 6.5;
+    let width = (galley.size().x + pad_x * 2.0).max(20.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            5,
+            fill,
+            Stroke::new(0.75, stroke),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+    response
 }
 
 #[cfg(test)]

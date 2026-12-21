@@ -12,8 +12,9 @@ pub(super) struct SideChat {
     ui: ui_state::ChatUi,
     ui_owner: String,
     keyboard_focus: Option<egui::Id>,
+    pub(super) pending_auto_send: Option<String>,
 }
-mod actions;
+pub(in crate::app) mod actions;
 #[cfg(test)]
 mod control_tests;
 mod dock;
@@ -62,6 +63,12 @@ impl Pui {
             .iter()
             .any(|(main, side)| main == id || side == id)
     }
+    pub(in crate::app) fn focus_docked_side_chat(&mut self) {
+        self.side_chat.docked = true;
+        self.side_chat.preview_open = true;
+        self.side_chat.focus = true;
+        self.focus_composer = false;
+    }
     fn live_side_chat_connections(&self) -> usize {
         usize::from(self.client.is_some())
             + self
@@ -93,6 +100,7 @@ impl Pui {
         };
         let cwd = self.prefs.cwd.clone();
         self.draft.clear();
+        self.context_chips.discard_staged_review();
         self.context_chips.clear();
         self.context_chips.clear_quotes();
         self.completions = Default::default();
@@ -158,6 +166,12 @@ impl Pui {
         true
     }
     fn side_chat_creation_allowed(&mut self) -> bool {
+        self.side_chat_creation_allowed_with_options(true)
+    }
+    pub(super) fn side_chat_creation_allowed_with_options(
+        &mut self,
+        check_main_attachments: bool,
+    ) -> bool {
         self.side_chat.pairs.retain(|(a, b)| {
             self.agents.nodes.contains_key(a) && self.agents.nodes.contains_key(b)
         });
@@ -189,7 +203,7 @@ impl Pui {
             Some("16 side chats reached; dismiss an unused companion")
         } else if !self.prefs.cwd.is_dir() {
             Some("choose an available project folder")
-        } else if !self.draft_images.is_empty() {
+        } else if check_main_attachments && !self.draft_images.is_empty() {
             Some("remove attachments before opening a side chat")
         } else {
             None

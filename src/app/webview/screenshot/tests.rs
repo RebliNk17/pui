@@ -314,3 +314,85 @@ fn quiet_prompt_light_dark_narrow_zoom_escape_chords_and_disabled_add() {
         }
     }
 }
+
+#[test]
+fn colors_highlight_and_numbered_callout_labels_render_onto_frozen_pixels() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let (_, ticket, mut frozen) = captured(&ctx);
+    let mut editor = Editor::new("fixture", ticket.epoch, 99);
+    editor.ticket = Some(ticket);
+    editor.edits = Some(Edits::full(&frozen.pixels));
+    if let Some(preview) = frozen.preview.take() {
+        editor.texture =
+            Some(ctx.load_texture("test-capture", preview, egui::TextureOptions::LINEAR));
+    }
+    editor.frozen = Some(frozen);
+    editor.phase = Phase::Editing;
+
+    for mode in [theme::Theme::Light, theme::Theme::Dark] {
+        mode.apply(&ctx);
+        for width in [260.0, 420.0, 700.0] {
+            frame(&ctx, &mut editor, true, vec![], width);
+        }
+    }
+    frame(&ctx, &mut editor, true, vec![], 700.0);
+
+    // Blue rectangle
+    click(&ctx, &mut editor, "Blue", true);
+    assert_eq!(editor.color, AnnotationColor::Blue);
+    editor.edit(Tool::Rectangle, [4, 4], [20, 20]);
+
+    // Amber translucent highlight over [30, 10]..=[45, 25]
+    editor.color = AnnotationColor::Amber;
+    editor.edit(Tool::Highlight, [30, 10], [45, 25]);
+
+    // Green numbered callout #1 with bounded text label at [16, 42]
+    editor.color = AnnotationColor::Green;
+    editor.callout_label = "Fix margin".into();
+    editor.edit(Tool::Callout, [16, 42], [16, 42]);
+    assert!(
+        editor.callout_label.is_empty(),
+        "placing a callout clears the draft label for the next badge"
+    );
+
+    // Second callout gets badge #2 automatically
+    editor.color = AnnotationColor::Coral;
+    editor.edit(Tool::Callout, [60, 42], [72, 52]);
+
+    let edits = editor.edits.as_ref().unwrap();
+    assert_eq!(edits.marks.len(), 4);
+    assert_eq!(edits.marks[2].badge, 1);
+    assert_eq!(edits.marks[2].label, "Fix margin");
+    assert_eq!(edits.marks[3].badge, 2);
+
+    let (attachment, _) = pixels::render(editor.frozen.as_ref().unwrap(), edits).unwrap();
+    let decoded_bytes = base64::engine::general_purpose::STANDARD
+        .decode(attachment.data.as_bytes())
+        .unwrap();
+    let rendered = image::load_from_memory(&decoded_bytes)
+        .unwrap()
+        .into_rgba8();
+
+    // Blue rectangle stroke pixel
+    assert_eq!(
+        rendered.get_pixel(4, 4).0,
+        AnnotationColor::Blue.rgba(),
+        "blue rectangle must use selected color"
+    );
+
+    // Translucent Amber highlight interior blends with base [30, 80, 120, 255] without opaque overwrite
+    let hl_px = rendered.get_pixel(35, 15).0;
+    assert_ne!(hl_px, [30, 80, 120, 255]);
+    assert_ne!(hl_px, AnnotationColor::Amber.rgba());
+    assert!(
+        hl_px[0] > 30 && hl_px[1] > 80,
+        "highlight should translucently tint source pixel: {hl_px:?}"
+    );
+
+    // Callout #1 badge & pill pixels differ from base background
+    let badge_edge_px = rendered.get_pixel(16 - 5, 42).0;
+    assert_eq!(badge_edge_px, AnnotationColor::Green.rgba());
+    // Pill region to the right of badge (x ~ 32, y ~ 42) has rendered pill/glyph pixels
+    assert_ne!(rendered.get_pixel(32, 42).0, [30, 80, 120, 255]);
+}

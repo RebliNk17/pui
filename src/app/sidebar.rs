@@ -82,7 +82,15 @@ enum Action {
     Restore(PathBuf),
     Delete(deletion::Target),
     Open(usize),
+    SplitSession(usize),
     Agent(String),
+    SplitAgent(String),
+    SendToFactory {
+        title: String,
+        cwd: PathBuf,
+        path: Option<PathBuf>,
+        agent_id: Option<String>,
+    },
     NewChat(PathBuf),
     Task(String, Option<String>),
     Saved(PathBuf, PathBuf),
@@ -120,347 +128,423 @@ impl Pui {
             .default_width(254.0)
             .width_range(220.0..=480.0)
             .resizable(true)
-            .frame(egui::Frame::new().fill(colors.sidebar).inner_margin(12))
+            .frame(
+                egui::Frame::new()
+                    .fill(colors.sidebar)
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 0,
+                        bottom: 12,
+                    }),
+            )
             .show(ctx, |ui| {
-                // Native traffic lights occupy the top-left strip on macOS.
-                // Keep app content below them instead of offsetting only the name.
-                #[cfg(target_os = "macos")]
-                ui.add_space((32.0 / ctx.zoom_factor() - 12.0).max(12.0));
-                ui.horizontal(|ui| {
-                    ui.set_height(theme::CONTROL_HEIGHT);
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(RichText::new("Pui").size(13.0).strong().color(colors.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Align `+` and the activity clock on the exact same titlebar line as the
+                // workspace chat name bar (y = 0..TOP_BAR_HEIGHT), with macOS traffic lights
+                // occupying the top-left strip and blank space remaining window-draggable.
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), views::TOP_BAR_HEIGHT),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         self.attention_button(ui);
                         let new_chat = icons::button(ui, Icon::Plus, "New chat · ⌘N");
+                        #[cfg(test)]
+                        ctx.data_mut(|data| {
+                            data.insert_temp(
+                                egui::Id::new("sidebar-new-chat-button"),
+                                new_chat.rect,
+                            );
+                        });
                         self.attention_reverse_from(new_chat.id);
                         if new_chat.clicked() {
                             action = Some(Action::NewChat(self.prefs.cwd.clone()));
                         }
-                    });
-                });
-                ui.add_space(6.0);
+                        let drag_w = ui.available_width().max(0.0);
+                        if drag_w > 0.0 {
+                            let (_, drag) = ui.allocate_exact_size(
+                                Vec2::new(drag_w, views::TOP_BAR_HEIGHT),
+                                Sense::click_and_drag(),
+                            );
+                            if drag.drag_started() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            }
+                            if drag.double_clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                                    !ctx.input(|i| i.viewport().maximized.unwrap_or(false)),
+                                ));
+                            }
+                        }
+                    },
+                );
+                ui.add_space(4.0);
                 self.sidebar_navigation(ui);
                 ui.add_space(6.0);
-                // Reserve exactly the footer, not a 95px estimate followed by extra layout padding.
+                // Reserve exactly the footer, then render the session list inside a
+                // CentralPanel so egui clips scrolled rows strictly above the divider.
                 egui::TopBottomPanel::bottom("account-footer-v2")
-                    .exact_height(43.0)
+                    .exact_height(46.0)
                     .show_separator_line(false)
                     .frame(egui::Frame::new().fill(colors.sidebar))
                     .show_inside(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         ui.add(egui::Separator::default().spacing(1.0));
                         self.usage.footer(ui, self.demo);
                     });
-                ui.horizontal(|ui| {
-                    ui.label(theme::caption(
-                        ui,
-                        if self.show_hidden {
-                            "HIDDEN CHATS"
-                        } else if self.show_archived {
-                            "ARCHIVED"
-                        } else if self.projects {
-                            "PROJECTS"
-                        } else {
-                            "SESSIONS"
-                        },
-                    ));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.session_list_controls(ui);
-                    });
-                });
-                // Spotlight is an overlay, never part of the sidebar layout.
-                let query = String::new();
-                let mut visible: Vec<_> = branches
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, branch)| {
-                        !(tasks_loading
-                            && matches!(branch.target, sidebar_tree::Target::Session(_)))
-                            && (self.show_hidden || branch.archived == self.show_archived)
-                            && branch.matches(&query)
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
-                let order = self.prefs.session_order;
-                let running = &self.sidebar_running;
-                pinned.sort_by(|a, b| order.compare_running(a, b, running));
-                visible
-                    .sort_by(|a, b| order.compare_running(&branches[*a], &branches[*b], running));
-                let section_groups = sections::partition(self, &branches, &mut visible);
-                let mut groups: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
-                if self.projects {
-                    for index in &visible {
-                        groups
-                            .entry(branches[*index].project.clone())
-                            .or_default()
-                            .push(*index);
-                    }
-                }
-                session_scroll(reveal_new_chat)
-                    .id_salt((
-                        "session-list-v4",
-                        self.projects,
-                        self.show_archived,
-                        self.show_hidden,
-                    ))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        if !pinned.is_empty() {
-                            ui.label(theme::caption(ui, "PINNED"));
-                            for branch in &pinned {
-                                if let Some(next) = self.branch_row(ui, branch, 0, "") {
-                                    action = Some(next);
-                                }
-                            }
-                            ui.add_space(6.0);
-                            ui.separator();
-                        }
-                        if let Some(next) =
-                            self.section_rows(ui, &branches, &section_groups, &query)
-                        {
-                            action = Some(next);
-                        }
-                        if visible.is_empty() && pinned.is_empty() && section_groups.is_empty() {
-                            ui.label(theme::small(
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show_inside(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::caption(
                                 ui,
-                                if self.session_rx.is_some() {
-                                    "Loading sessions…"
-                                } else if tasks_loading {
-                                    "Loading workflows…"
-                                } else if self.show_hidden {
-                                    "No hidden chats."
+                                if self.show_hidden {
+                                    "HIDDEN CHATS"
+                                } else if self.show_archived {
+                                    "ARCHIVED"
+                                } else if self.projects {
+                                    "PROJECTS"
                                 } else {
-                                    "No sessions found."
+                                    "SESSIONS"
                                 },
                             ));
-                        }
-                        if self.projects {
-                            let mut groups: Vec<_> = groups.into_iter().collect();
-                            groups.sort_by(|a, b| {
-                                self.sidebar_running
-                                    .compare_groups(&a.1, &b.1, &branches)
-                                    .then_with(|| {
-                                        order.compare_groups((&a.0, &a.1), (&b.0, &b.1), &branches)
-                                    })
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                self.session_list_controls(ui);
                             });
-                            for (project, indices) in groups {
-                                let open = !self.closed_projects.contains(&project);
-                                let (_, rect) = ui.allocate_space(Vec2::new(
-                                    ui.available_width(),
-                                    theme::CONTROL_HEIGHT,
-                                ));
-                                let plus_rect = egui::Rect::from_center_size(
-                                    rect.right_center() - egui::vec2(16.0, 0.0),
-                                    Vec2::splat(theme::CONTROL_HEIGHT),
-                                );
-                                let header_rect = egui::Rect::from_min_max(
-                                    rect.min,
-                                    egui::pos2(plus_rect.left() - 4.0, rect.bottom()),
-                                );
-                                let response = ui.interact(
-                                    header_rect,
-                                    ui.make_persistent_id(("project-heading", &project)),
-                                    Sense::click(),
-                                );
-                                let plus = ui
-                                    .interact(
-                                        plus_rect,
-                                        ui.make_persistent_id(("new-project-chat", &project)),
-                                        Sense::click(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("New chat in this project");
-                                plus.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::WidgetType::Button,
-                                        true,
-                                        format!("New chat in {}", sessions::project_name(&project)),
-                                    )
-                                });
-                                if plus.hovered() {
-                                    ui.painter().rect_filled(plus_rect, 6, colors.hover);
-                                }
-                                icons::draw(
-                                    ui,
-                                    plus_rect,
-                                    Icon::Plus,
-                                    if plus.hovered() {
-                                        colors.text
-                                    } else {
-                                        colors.dim
-                                    },
-                                );
-                                if plus.clicked() {
-                                    action = Some(Action::NewChat(project.clone()));
-                                }
-                                let response = response
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(project.display().to_string());
-                                icons::chevron(
-                                    ui,
-                                    egui::Rect::from_center_size(
-                                        rect.left_center() + egui::vec2(6.0, 0.0),
-                                        Vec2::splat(12.0),
-                                    ),
-                                    open,
-                                    colors.dim,
-                                );
-                                icons::draw(
-                                    ui,
-                                    egui::Rect::from_center_size(
-                                        rect.left_center() + egui::vec2(25.0, 0.0),
-                                        Vec2::splat(14.0),
-                                    ),
-                                    Icon::Folder,
-                                    colors.muted,
-                                );
-                                paint_text(
-                                    ui,
-                                    &sessions::project_name(&project),
-                                    rect.left_center() + egui::vec2(40.0, 0.0),
-                                    rect.width() - 102.0,
-                                    FontId::proportional(12.0),
-                                    colors.text,
-                                );
-                                ui.painter().text(
-                                    rect.right_center() - egui::vec2(34.0, 0.0),
-                                    egui::Align2::RIGHT_CENTER,
-                                    indices.len().to_string(),
-                                    FontId::proportional(10.0),
-                                    colors.dim,
-                                );
-                                if response.clicked() {
-                                    if open {
-                                        self.closed_projects.insert(project.clone());
-                                    } else {
-                                        self.closed_projects.remove(&project);
-                                    }
-                                }
-                                if open {
-                                    let expanded = self.prefs.sidebar_view.view_all
-                                        || self.expanded_projects.contains(&project);
-                                    let count = indices.len();
-                                    for index in
-                                        indices.into_iter().take(if expanded { count } else { 5 })
-                                    {
-                                        if let Some(next) =
-                                            self.branch_row(ui, &branches[index], 0, &query)
-                                        {
+                        });
+                        // Spotlight is an overlay, never part of the sidebar layout.
+                        let query = String::new();
+                        let mut visible: Vec<_> = branches
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, branch)| {
+                                !(tasks_loading
+                                    && matches!(branch.target, sidebar_tree::Target::Session(_)))
+                                    && (self.show_hidden || branch.archived == self.show_archived)
+                                    && branch.matches(&query)
+                            })
+                            .map(|(index, _)| index)
+                            .collect();
+                        let order = self.prefs.session_order;
+                        let running = &self.sidebar_running;
+                        pinned.sort_by(|a, b| order.compare_running(a, b, running));
+                        visible.sort_by(|a, b| {
+                            order.compare_running(&branches[*a], &branches[*b], running)
+                        });
+                        let section_groups = sections::partition(self, &branches, &mut visible);
+                        let mut groups: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+                        if self.projects {
+                            for index in &visible {
+                                groups
+                                    .entry(branches[*index].project.clone())
+                                    .or_default()
+                                    .push(*index);
+                            }
+                        }
+                        let scroll_max_h = ui.available_height().max(40.0);
+                        session_scroll(reveal_new_chat)
+                            .id_salt((
+                                "session-list-v4",
+                                self.projects,
+                                self.show_archived,
+                                self.show_hidden,
+                            ))
+                            .max_height(scroll_max_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if !pinned.is_empty() {
+                                    ui.label(theme::caption(ui, "PINNED"));
+                                    for branch in &pinned {
+                                        if let Some(next) = self.branch_row(ui, branch, 0, "") {
                                             action = Some(next);
                                         }
                                     }
-                                    if count > 5
-                                        && ui
-                                            .add(
-                                                egui::Button::new(theme::small(
-                                                    ui,
-                                                    if expanded {
-                                                        "Show less".into()
-                                                    } else {
-                                                        format!("Show {} more", count - 5)
-                                                    },
-                                                ))
-                                                .small()
-                                                .frame(false),
-                                            )
-                                            .clicked()
-                                    {
-                                        if expanded {
-                                            self.prefs.sidebar_view.view_all = false;
-                                            self.expanded_projects.remove(&project);
-                                        } else {
-                                            self.expanded_projects.insert(project.clone());
-                                        }
-                                    }
+                                    ui.add_space(6.0);
+                                    ui.separator();
                                 }
-                                ui.add_space(6.0);
-                            }
-                        } else {
-                            let today = chrono::Local::now().date_naive();
-                            let group = self.prefs.sidebar_view.group;
-                            if matches!(
-                                group,
-                                sidebar_view::Group::Status | sidebar_view::Group::Environment
-                            ) {
-                                let mut grouped = BTreeMap::<String, Vec<usize>>::new();
-                                for index in visible {
-                                    let label = if group == sidebar_view::Group::Status {
-                                        self.sidebar_status(&branches[index])
-                                    } else {
-                                        "Local workspace".into()
-                                    };
-                                    grouped.entry(label).or_default().push(index);
+                                if let Some(next) =
+                                    self.section_rows(ui, &branches, &section_groups, &query)
+                                {
+                                    action = Some(next);
                                 }
-                                for (label, indices) in grouped {
-                                    date_separator(ui, &label, false);
-                                    for index in indices {
-                                        if let Some(next) =
-                                            self.branch_row(ui, &branches[index], 0, &query)
-                                        {
-                                            action = Some(next);
-                                        }
-                                    }
-                                }
-                            } else {
-                                let mut previous_date = None;
-                                for index in visible {
-                                    let branch = &branches[index];
-                                    let date = (group != sidebar_view::Group::None)
-                                        .then(|| {
-                                            dates::Bucket::for_branch(branch, order.sort, today)
-                                        })
-                                        .flatten();
-                                    if date != previous_date {
-                                        if let Some(date) = date {
-                                            date_separator(
-                                                ui,
-                                                date.label(),
-                                                previous_date.is_none(),
-                                            );
-                                        }
-                                        previous_date = date;
-                                    }
-                                    if let Some(next) = self.branch_row(ui, branch, 0, &query) {
-                                        action = Some(next);
-                                    }
-                                }
-                            }
-                        }
-                        if self.prefs.sidebar_view.empty_groups && self.projects {
-                            for project in &self.prefs.projects {
-                                if !branches.iter().any(|branch| &branch.project == project) {
-                                    ui.label(
-                                        theme::small(ui, sessions::project_name(project)).strong(),
-                                    );
-                                    ui.label(theme::small(ui, "No chats"));
-                                }
-                            }
-                        }
-                        if !self.show_hidden
-                            && (self.show_archived || self.prefs.chats.values().any(|m| m.archived))
-                            && ui
-                                .add(
-                                    egui::Button::new(theme::small(
+                                if visible.is_empty()
+                                    && pinned.is_empty()
+                                    && section_groups.is_empty()
+                                {
+                                    ui.label(theme::small(
                                         ui,
-                                        if self.show_archived {
-                                            "‹ Back to sessions"
+                                        if self.session_rx.is_some() {
+                                            "Loading sessions…"
+                                        } else if tasks_loading {
+                                            "Loading workflows…"
+                                        } else if self.show_hidden {
+                                            "No hidden chats."
                                         } else {
-                                            "Archived"
+                                            "No sessions found."
                                         },
-                                    ))
-                                    .frame(false),
-                                )
-                                .clicked()
-                        {
-                            self.show_archived = !self.show_archived;
-                        }
+                                    ));
+                                }
+                                if self.projects {
+                                    let mut groups: Vec<_> = groups.into_iter().collect();
+                                    groups.sort_by(|a, b| {
+                                        self.sidebar_running
+                                            .compare_groups(&a.1, &b.1, &branches)
+                                            .then_with(|| {
+                                                order.compare_groups(
+                                                    (&a.0, &a.1),
+                                                    (&b.0, &b.1),
+                                                    &branches,
+                                                )
+                                            })
+                                    });
+                                    for (project, indices) in groups {
+                                        let open = !self.closed_projects.contains(&project);
+                                        let (_, rect) = ui.allocate_space(Vec2::new(
+                                            ui.available_width(),
+                                            theme::CONTROL_HEIGHT,
+                                        ));
+                                        let plus_rect = egui::Rect::from_center_size(
+                                            rect.right_center() - egui::vec2(16.0, 0.0),
+                                            Vec2::splat(theme::CONTROL_HEIGHT),
+                                        );
+                                        let header_rect = egui::Rect::from_min_max(
+                                            rect.min,
+                                            egui::pos2(plus_rect.left() - 4.0, rect.bottom()),
+                                        );
+                                        let response = ui.interact(
+                                            header_rect,
+                                            ui.make_persistent_id(("project-heading", &project)),
+                                            Sense::click(),
+                                        );
+                                        let plus = ui
+                                            .interact(
+                                                plus_rect,
+                                                ui.make_persistent_id((
+                                                    "new-project-chat",
+                                                    &project,
+                                                )),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("New chat in this project");
+                                        plus.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::WidgetType::Button,
+                                                true,
+                                                format!(
+                                                    "New chat in {}",
+                                                    sessions::project_name(&project)
+                                                ),
+                                            )
+                                        });
+                                        if plus.hovered() {
+                                            ui.painter().rect_filled(plus_rect, 6, colors.hover);
+                                        }
+                                        icons::draw(
+                                            ui,
+                                            plus_rect,
+                                            Icon::Plus,
+                                            if plus.hovered() {
+                                                colors.text
+                                            } else {
+                                                colors.dim
+                                            },
+                                        );
+                                        if plus.clicked() {
+                                            action = Some(Action::NewChat(project.clone()));
+                                        }
+                                        let response = response
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(project.display().to_string());
+                                        icons::chevron(
+                                            ui,
+                                            egui::Rect::from_center_size(
+                                                rect.left_center() + egui::vec2(6.0, 0.0),
+                                                Vec2::splat(12.0),
+                                            ),
+                                            open,
+                                            colors.dim,
+                                        );
+                                        icons::draw(
+                                            ui,
+                                            egui::Rect::from_center_size(
+                                                rect.left_center() + egui::vec2(25.0, 0.0),
+                                                Vec2::splat(14.0),
+                                            ),
+                                            Icon::Folder,
+                                            colors.muted,
+                                        );
+                                        paint_text(
+                                            ui,
+                                            &sessions::project_name(&project),
+                                            rect.left_center() + egui::vec2(40.0, 0.0),
+                                            rect.width() - 102.0,
+                                            FontId::proportional(12.0),
+                                            colors.text,
+                                        );
+                                        ui.painter().text(
+                                            rect.right_center() - egui::vec2(34.0, 0.0),
+                                            egui::Align2::RIGHT_CENTER,
+                                            indices.len().to_string(),
+                                            FontId::proportional(10.0),
+                                            colors.dim,
+                                        );
+                                        if response.clicked() {
+                                            if open {
+                                                self.closed_projects.insert(project.clone());
+                                            } else {
+                                                self.closed_projects.remove(&project);
+                                            }
+                                        }
+                                        if open {
+                                            let expanded = self.prefs.sidebar_view.view_all
+                                                || self.expanded_projects.contains(&project);
+                                            let count = indices.len();
+                                            for index in indices.into_iter().take(if expanded {
+                                                count
+                                            } else {
+                                                5
+                                            }) {
+                                                if let Some(next) =
+                                                    self.branch_row(ui, &branches[index], 0, &query)
+                                                {
+                                                    action = Some(next);
+                                                }
+                                            }
+                                            if count > 5
+                                                && ui
+                                                    .add(
+                                                        egui::Button::new(theme::small(
+                                                            ui,
+                                                            if expanded {
+                                                                "Show less".into()
+                                                            } else {
+                                                                format!("Show {} more", count - 5)
+                                                            },
+                                                        ))
+                                                        .small()
+                                                        .frame(false),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                if expanded {
+                                                    self.prefs.sidebar_view.view_all = false;
+                                                    self.expanded_projects.remove(&project);
+                                                } else {
+                                                    self.expanded_projects.insert(project.clone());
+                                                }
+                                            }
+                                        }
+                                        ui.add_space(6.0);
+                                    }
+                                } else {
+                                    let today = chrono::Local::now().date_naive();
+                                    let group = self.prefs.sidebar_view.group;
+                                    if matches!(
+                                        group,
+                                        sidebar_view::Group::Status
+                                            | sidebar_view::Group::Environment
+                                    ) {
+                                        let mut grouped = BTreeMap::<String, Vec<usize>>::new();
+                                        for index in visible {
+                                            let label = if group == sidebar_view::Group::Status {
+                                                self.sidebar_status(&branches[index])
+                                            } else {
+                                                "Local workspace".into()
+                                            };
+                                            grouped.entry(label).or_default().push(index);
+                                        }
+                                        for (label, indices) in grouped {
+                                            date_separator(ui, &label, false);
+                                            for index in indices {
+                                                if let Some(next) =
+                                                    self.branch_row(ui, &branches[index], 0, &query)
+                                                {
+                                                    action = Some(next);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let mut previous_date = None;
+                                        for index in visible {
+                                            let branch = &branches[index];
+                                            let date = (group != sidebar_view::Group::None)
+                                                .then(|| {
+                                                    dates::Bucket::for_branch(
+                                                        branch, order.sort, today,
+                                                    )
+                                                })
+                                                .flatten();
+                                            if date != previous_date {
+                                                if let Some(date) = date {
+                                                    date_separator(
+                                                        ui,
+                                                        date.label(),
+                                                        previous_date.is_none(),
+                                                    );
+                                                }
+                                                previous_date = date;
+                                            }
+                                            if let Some(next) =
+                                                self.branch_row(ui, branch, 0, &query)
+                                            {
+                                                action = Some(next);
+                                            }
+                                        }
+                                    }
+                                }
+                                if self.prefs.sidebar_view.empty_groups && self.projects {
+                                    for project in &self.prefs.projects {
+                                        if !branches.iter().any(|branch| &branch.project == project)
+                                        {
+                                            ui.label(
+                                                theme::small(ui, sessions::project_name(project))
+                                                    .strong(),
+                                            );
+                                            ui.label(theme::small(ui, "No chats"));
+                                        }
+                                    }
+                                }
+                                if !self.show_hidden
+                                    && (self.show_archived
+                                        || self.prefs.chats.values().any(|m| m.archived))
+                                    && ui
+                                        .add(
+                                            egui::Button::new(theme::small(
+                                                ui,
+                                                if self.show_archived {
+                                                    "‹ Back to sessions"
+                                                } else {
+                                                    "Archived"
+                                                },
+                                            ))
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                {
+                                    self.show_archived = !self.show_archived;
+                                }
+                            });
                     });
                 self.finish_chat_section_drag(ctx);
             });
         if let Some(action) = action {
             match action {
                 Action::Agent(id) => self.view_agent(&id),
+                Action::SplitAgent(id) => {
+                    self.open_agent_in_split(&id);
+                }
+                Action::SplitSession(index) if !self.demo => {
+                    self.open_session_in_split(self.sessions[index].clone());
+                }
+                Action::SendToFactory {
+                    title,
+                    cwd,
+                    path,
+                    agent_id,
+                } => {
+                    self.send_session_to_factory(title, cwd, path, agent_id);
+                }
                 Action::NewChat(folder) => self.start_chat_in(folder),
                 Action::Delete(target) => self.request_delete(target),
                 Action::Task(task, run) => {
@@ -835,6 +919,58 @@ impl Pui {
                             }
                             let mut contents = |ui: &mut egui::Ui| {
                                 theme::menu_controls(ui);
+                                if let sidebar_tree::Target::Agent(agent_id) = &branch.target {
+                                    let can_split = split_view::split_view_supported(ui.ctx())
+                                        && agent_id != &self.agents.active;
+                                    if ui
+                                        .add_enabled(
+                                            can_split,
+                                            egui::Button::new("Open in split view"),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Requires window width ≥ 900px and a non-primary session",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(Action::SplitAgent(agent_id.clone()));
+                                        ui.close();
+                                    }
+                                } else if let sidebar_tree::Target::Session(idx) = &branch.target {
+                                    let can_split = split_view::split_view_supported(ui.ctx())
+                                        && !selected;
+                                    if ui
+                                        .add_enabled(
+                                            can_split,
+                                            egui::Button::new("Open in split view"),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Requires window width ≥ 900px and a non-primary session",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(Action::SplitSession(*idx));
+                                        ui.close();
+                                    }
+                                }
+                                if ui
+                                    .button("Send to Software Factory")
+                                    .on_hover_text(
+                                        "Turn this session into an executable Software Factory intent (with option to archive the original chat)",
+                                    )
+                                    .clicked()
+                                {
+                                    let agent_id = match &branch.target {
+                                        sidebar_tree::Target::Agent(id) => Some(id.clone()),
+                                        _ => None,
+                                    };
+                                    action = Some(Action::SendToFactory {
+                                        title: branch.title.clone(),
+                                        cwd: branch.cwd.clone(),
+                                        path: branch.path.clone(),
+                                        agent_id,
+                                    });
+                                    ui.close();
+                                }
                                 if let Some(path) = &branch.path {
                                     let prefs_path = self.chat_prefs_path(path);
                                     let meta = self.prefs.chats.entry(prefs_path).or_default();
@@ -1063,6 +1199,7 @@ impl Pui {
         let unread = self.saved_unread(&path);
         let deleting = self.deletion.deleting_chat(&path);
         let selected = !self.kanban.open
+            && !self.factory.open
             && !self.automation.open
             && !self.tasks.open
             && (self
@@ -1371,6 +1508,30 @@ impl Pui {
             theme::menu_controls(ui);
             ui.set_min_width(200.0);
             let shortcut = menu_keys::read(ui);
+            let can_split = split_view::split_view_supported(ui.ctx()) && !selected;
+            if ui
+                .add_enabled(can_split, egui::Button::new("Open in split view"))
+                .on_disabled_hover_text("Requires window width ≥ 900px and a non-primary session")
+                .clicked()
+            {
+                action = Some(Action::SplitSession(index));
+                ui.close();
+            }
+            if ui
+                .button("Send to Software Factory")
+                .on_hover_text(
+                    "Turn this session into an executable Software Factory intent (with option to archive the original chat)",
+                )
+                .clicked()
+            {
+                action = Some(Action::SendToFactory {
+                    title: title.clone(),
+                    cwd: s.cwd.clone(),
+                    path: Some(path.clone()),
+                    agent_id: node.map(|n| n.id.clone()),
+                });
+                ui.close();
+            }
             if menu_keys::button(ui, "Rename", egui::Key::R, shortcut) {
                 action = Some(Action::Rename(path.clone()));
                 ui.close();
@@ -2510,11 +2671,68 @@ mod tests {
             for shape in output.shapes {
                 text(&shape.shape, &mut labels);
             }
-            assert_eq!(labels.iter().filter(|(s, _)| s == "Pui").count(), 1);
+            assert!(
+                !labels.iter().any(|(s, _)| s == "Pui"),
+                "Sidebar header should not render a Pui wordmark"
+            );
             assert!(!labels.iter().any(|(s, _)| s == "New task"));
+            let run_full_header = |ctx: &egui::Context, app: &mut Pui| {
+                for _ in 0..2 {
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                Vec2::new(1024.0, 720.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            if !app.prefs.hide_sidebar {
+                                app.sidebar(ctx);
+                            }
+                            app.top_bar(ctx);
+                        },
+                    );
+                }
+            };
+            run_full_header(&ctx, &mut app);
+            let plus_rect = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("sidebar-new-chat-button")))
+                .expect("sidebar + button rect");
+            let toggle_open = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("workspace-sidebar-toggle")))
+                .expect("workspace sidebar toggle rect");
+            assert!(
+                (plus_rect.center().y - toggle_open.center().y).abs() <= 1.0,
+                "Sidebar + button ({plus_rect:?}) must align vertically with chat titlebar ({toggle_open:?}) at scale {zoom}"
+            );
+            app.prefs.hide_sidebar = true;
+            run_full_header(&ctx, &mut app);
+            let toggle_closed = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("workspace-sidebar-toggle")))
+                .expect("workspace sidebar toggle rect when closed");
+            assert!(
+                (toggle_open.center().y - toggle_closed.center().y).abs() <= 0.5,
+                "Titlebar row must not shift vertically when closing sidebar (open={toggle_open:?}, closed={toggle_closed:?}) at scale {zoom}"
+            );
+            if cfg!(target_os = "macos") {
+                assert!(
+                    toggle_closed.left() * zoom >= 74.0,
+                    "Closed-sidebar titlebar must clear macOS traffic lights horizontally at scale {zoom}: {toggle_closed:?}"
+                );
+            }
+            app.prefs.hide_sidebar = false;
+            for _ in 0..2 {
+                frame(&ctx, &mut app, vec![]);
+            }
             let title = labels.iter().find(|(s, _)| s == "Agents board").unwrap().1;
-            let navigation = ["Agents board", "Scheduled tasks", "Settings"]
-                .map(|label| labels.iter().find(|(s, _)| s == label).unwrap().1);
+            let navigation = [
+                "Agents board",
+                "Software Factory",
+                "Scheduled tasks",
+                "Settings",
+            ]
+            .map(|label| labels.iter().find(|(s, _)| s == label).unwrap().1);
             assert!(!labels.iter().any(|(s, _)| s == "Search sessions"));
             let heading = labels.iter().find(|(s, _)| s == "SESSIONS").unwrap().1;
             assert!(!labels.iter().any(|(s, _)| matches!(
@@ -2529,11 +2747,11 @@ mod tests {
                 );
             }
             assert_eq!(title, navigation[0]);
-            assert!(navigation[0].bottom() < navigation[1].top());
-            assert!(navigation[1].bottom() < navigation[2].top());
-            assert!(navigation[1].center().y - navigation[0].center().y <= 31.0);
-            assert!(navigation[2].center().y - navigation[1].center().y <= 31.0);
-            assert!(navigation[2].bottom() < heading.top());
+            for pair in navigation.windows(2) {
+                assert!(pair[0].bottom() < pair[1].top());
+                assert!(pair[1].center().y - pair[0].center().y <= 31.0);
+            }
+            assert!(navigation.last().unwrap().bottom() < heading.top());
             let (controls, [view, search]) = controls_frame(&ctx, &mut app, vec![]);
             assert!(search.right() <= view.left());
             assert!((search.center().y - view.center().y).abs() <= 1.0 / zoom);

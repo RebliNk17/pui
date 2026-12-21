@@ -127,16 +127,79 @@ fn capsules_wrap_in_prose_lists_tables_and_rtl_without_clipping_or_losing_copy_t
                     assert!((rects[0].height() - HEIGHT).abs() < 0.1);
                     let painted = texts(&output);
                     assert!(painted.iter().any(|t| t.galley.job.text == "#220"));
+                    assert!(painted.iter().any(|t| t.galley.job.text == "Merged"));
                     assert!(painted.iter().any(|t| t.galley.job.text == "CI failed"));
                     let prose = painted
                         .iter()
                         .find(|t| t.galley.job.text.contains('\u{a0}'))
                         .unwrap();
-                    assert!(prose.galley.job.text.contains("#220\u{a0}CI\u{a0}failed"));
+                    assert!(
+                        prose
+                            .galley
+                            .job
+                            .text
+                            .contains("#220\u{a0}Merged\u{a0}CI\u{a0}failed")
+                    );
                     assert!(prose.galley.rows.iter().all(|r| r.size.y < 30.0));
                 }
             }
         }
+    }
+}
+
+#[test]
+fn jira_ticket_keys_and_urls_render_inline_capsules_in_prose_bold_and_code() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut urls = BTreeMap::new();
+    urls.insert(
+        "ALTM-14666".to_owned(),
+        "https://chainalysis.atlassian.net/browse/ALTM-14666".to_owned(),
+    );
+    let mut statuses = BTreeMap::new();
+    statuses.insert(
+        "ALTM-14666".to_owned(),
+        crate::jira::Status {
+            summary: "enforce PostgreSQL TLS (sslmode=require)".into(),
+            description: String::new(),
+            status: "In Progress".into(),
+            issue_type: "Task".into(),
+            priority: "High".into(),
+            assignee: "Shai Cohen".into(),
+            url: Some("https://chainalysis.atlassian.net/browse/ALTM-14666".into()),
+            updated_at: None,
+            error: None,
+        },
+    );
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new("jira-ticket-urls"), urls);
+        data.insert_temp(egui::Id::new("jira-status-cache"), statuses);
+    });
+
+    for source in [
+        "Added a comment to **ALTM-14666** (comment ID `584294`) summarizing:",
+        "Fixed `ALTM-14666` and ignored CVE-2026-38754.",
+        "See https://chainalysis.atlassian.net/browse/ALTM-14666 for details.",
+    ] {
+        ctx.data_mut(|data| {
+            data.remove::<Vec<egui::Rect>>(egui::Id::new((
+                "pr-capsule-rects",
+                "https://chainalysis.atlassian.net/browse/ALTM-14666",
+            )));
+        });
+        let output = frame(&ctx, source, 760.0, vec![]);
+        let rects = ctx
+            .data(|data| {
+                data.get_temp::<Vec<egui::Rect>>(egui::Id::new((
+                    "pr-capsule-rects",
+                    "https://chainalysis.atlassian.net/browse/ALTM-14666",
+                )))
+            })
+            .expect("Jira capsule rect recorded");
+        assert_eq!(rects.len(), 1, "{source}: {rects:?}");
+        let painted = texts(&output);
+        assert!(painted.iter().any(|t| t.galley.job.text == "ALTM-14666"));
+        assert!(painted.iter().any(|t| t.galley.job.text == "In Progress"));
     }
 }
 

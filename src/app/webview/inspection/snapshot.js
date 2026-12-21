@@ -3,8 +3,9 @@ function (selector, shadowHost, expectedOrigin) {
   shadowHost ??= null;
   expectedOrigin ??= null;
   // Fixed reader in a fresh isolated world, not a renderer bridge or a sandbox.
-  // Native getters/methods only. ID/class are the sole attribute reads, used
-  // only for bounded selector identity. No values, HTML, listeners or actions.
+  // Native getters/methods only. ID/class (for bounded selector identity) and
+  // five fixed dev-component attributes are the sole attribute reads. No values,
+  // HTML, arbitrary attributes, listeners or actions.
   try {
     const get = (proto, name, node) => Object.getOwnPropertyDescriptor(proto, name).get.call(node);
     const type = node => get(Node.prototype, "nodeType", node);
@@ -123,8 +124,43 @@ function (selector, shadowHost, expectedOrigin) {
       }
       candidate = component + suffix;
     }
+    const cleanMeta = raw => {
+      if (typeof raw !== "string") return null;
+      const clean = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
+      if (!clean) return null;
+      const chars = [...clean];
+      return chars.length > 128 ? chars.slice(0, 128).join("") : clean;
+    };
+    const hasAttr = typeof Element.prototype.hasAttribute === "function"
+      ? (node, name) => Element.prototype.hasAttribute.call(node, name)
+      : () => false;
+    const readDevAttr = (node, name) => hasAttr(node, name)
+      ? cleanMeta(Element.prototype.getAttribute.call(node, name))
+      : null;
+    let componentName = null, sourceLocation = null;
+    for (let cur = selected, metaDepth = 0; cur && metaDepth < 64; metaDepth++) {
+      const comp = readDevAttr(cur, "data-component")
+        || readDevAttr(cur, "data-sentry-component");
+      const sentrySrc = readDevAttr(cur, "data-sentry-source-file");
+      const vueInsp = readDevAttr(cur, "data-v-inspector");
+      const svelteHash = readDevAttr(cur, "data-svelte-h");
+      if (comp || sentrySrc || vueInsp || svelteHash) {
+        componentName = comp;
+        sourceLocation = sentrySrc || vueInsp;
+        if (!componentName && vueInsp) {
+          const filePart = vueInsp.split(":")[0] || "";
+          const base = filePart.split("/").pop() || "";
+          const stem = cleanMeta(base.replace(/\.(vue|svelte|tsx|jsx|ts|js)$/i, ""));
+          if (stem) componentName = stem;
+        }
+        if (!componentName && svelteHash) componentName = svelteHash;
+        break;
+      }
+      const p = parent(cur);
+      cur = p || (host && root !== document && rootOf(cur) === root ? host : null);
+    }
     const rect = Element.prototype.getBoundingClientRect.call(selected), style = getComputedStyle(selected);
-    return {
+    const out = {
       tag: tag(selected).slice(0, 64),
       text: text.replace(/\s+/g, " ").trim(),
       text_note: "Visible descendant text; up to 256 nodes, depth 32 / 512 UTF-16 units. Hidden, form and editable subtrees excluded; may be incomplete.",
@@ -134,5 +170,8 @@ function (selector, shadowHost, expectedOrigin) {
       display: style.display.slice(0, 160), visibility: style.visibility.slice(0, 160),
       position: style.position.slice(0, 160), color: style.color.slice(0, 160), font_size: style.fontSize.slice(0, 160)
     };
+    if (componentName) out.component_name = componentName;
+    if (sourceLocation) out.source_location = sourceLocation;
+    return out;
   } catch (_) { return { error: "unavailable" }; }
 }

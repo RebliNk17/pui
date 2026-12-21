@@ -345,3 +345,59 @@ fn panel_never_automatically_runs_on_open_epoch_change_or_restoration_and_cancel
     assert!(decision.close);
     assert!(decision.inspect.is_none());
 }
+
+#[test]
+fn component_metadata_validates_128_char_bound_and_snapshot_script_only_reads_allowlisted_attrs() {
+    let mut valid_with_comp = facts();
+    valid_with_comp["component_name"] = json!("CheckoutHeader");
+    valid_with_comp["source_location"] = json!("src/components/CheckoutHeader.tsx:42:5");
+    let parsed: Facts = serde_json::from_value(valid_with_comp).unwrap();
+    assert!(parsed.valid());
+    assert_eq!(
+        parsed.component_summary().as_deref(),
+        Some("CheckoutHeader (src/components/CheckoutHeader.tsx:42:5)")
+    );
+
+    for invalid in [
+        {
+            let mut v = facts();
+            v["component_name"] = json!("X".repeat(129));
+            v
+        },
+        {
+            let mut v = facts();
+            v["source_location"] = json!("a".repeat(129));
+            v
+        },
+        {
+            let mut v = facts();
+            v["component_name"] = json!("");
+            v
+        },
+        {
+            let mut v = facts();
+            v["source_location"] = json!("src/bad\nline.tsx");
+            v
+        },
+    ] {
+        let parsed: Facts = serde_json::from_value(invalid).unwrap();
+        assert!(!parsed.valid());
+    }
+
+    let script = include_str!("snapshot.js");
+    for attr in [
+        "data-component",
+        "data-sentry-component",
+        "data-sentry-source-file",
+        "data-v-inspector",
+        "data-svelte-h",
+    ] {
+        assert!(script.contains(attr), "missing allowlisted attr {attr}");
+    }
+    assert!(
+        !script.contains("innerHTML")
+            && !script.contains("outerHTML")
+            && !script.contains(".attributes")
+            && !script.contains("getAttributeNames")
+    );
+}

@@ -99,6 +99,40 @@ impl Changes {
             && self.branch_create.applying.is_none()
             && self.branch_create.review.is_none()
     }
+
+    pub(super) fn start_quick_branch_switch(
+        &mut self,
+        ctx: &egui::Context,
+        root: PathBuf,
+        name: String,
+    ) {
+        if !self.branch_draft_available() || !workspace::branches::create::valid_name(&name) {
+            return;
+        }
+        let Some(permit) = branches::permit(ctx) else {
+            self.branch_create.notice = Some("Git busy; retry explicitly.".into());
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.branch_create.owner = Some(self.identity.clone());
+        self.branch_create.notice = None;
+        self.branch_create.applying = Some(workspace::read_only::Request::new(rx, cancel.clone()));
+        let ctx = ctx.clone();
+        if std::thread::Builder::new()
+            .name("pui-quick-branch-switch".into())
+            .spawn(move || {
+                let result = workspace::branches::create::quick_switch(&root, &name, &cancel);
+                drop(permit);
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            })
+            .is_err()
+        {
+            self.branch_create.applying = None;
+            self.branch_create.notice = Some("Cannot start branch switch.".into());
+        }
+    }
     pub(super) fn prepare_branch_switch(&mut self, name: String) -> bool {
         if !self.branch_draft_available() || !workspace::branches::create::valid_name(&name) {
             return false;

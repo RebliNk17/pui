@@ -267,12 +267,9 @@ impl Pui {
                 ui.ctx().cumulative_frame_nr(),
             ));
         if response.has_focus() {
-            ui.painter().rect_stroke(
-                response.rect,
-                6,
-                Stroke::new(1.0, theme::palette(ui.ctx()).accent),
-                egui::StrokeKind::Inside,
-            );
+            let colors = theme::palette(ui.ctx());
+            ui.painter().rect_filled(response.rect, 6, colors.hover);
+            icons::draw(ui, response.rect, Icon::Clock, colors.text);
         }
         #[cfg(test)]
         ui.ctx()
@@ -552,14 +549,6 @@ impl Pui {
                                     focus_ids.push(row.id);
                                     if row.hovered() || row.has_focus() {
                                         ui.painter().rect_filled(rect, 5, colors.hover);
-                                    }
-                                    if row.has_focus() {
-                                        ui.painter().rect_stroke(
-                                            rect.shrink(0.5),
-                                            5,
-                                            Stroke::new(1.0, colors.accent),
-                                            egui::StrokeKind::Inside,
-                                        );
                                     }
                                     ui.painter().circle_filled(
                                         rect.left_center() + egui::vec2(4.0, 0.0),

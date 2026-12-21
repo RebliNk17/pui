@@ -188,3 +188,181 @@ fn long_paste_becomes_a_card_and_short_paste_stays_text() {
         )
     );
 }
+
+#[test]
+fn unresolved_review_comment_chips_jump_edit_resolve_pause_and_auto_send_once() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    app.demo = false;
+    app.connected = true;
+    app.ultracode_ready = true;
+    app.state = State::default();
+    app.state.session_file = Some("/fixture/review-chips.jsonl".into());
+    app.client = Some(rpc::Client::stub());
+    app.prefs.hide_sidebar = true;
+
+    let diff_a = "@@ -10,2 +10,2 @@\n-old alpha\n+new alpha\n";
+    let diff_b = "@@ -25,1 +25,1 @@\n-old beta\n+new beta\n";
+    app.outputs = vec![
+        RecordedFile {
+            path: "src/beta.rs".into(),
+            added: 1,
+            removed: 1,
+            diff: diff_b.into(),
+        },
+        RecordedFile {
+            path: "src/alpha.rs".into(),
+            added: 1,
+            removed: 1,
+            diff: diff_a.into(),
+        },
+    ];
+    app.output_revision = app.state.outputs_revision;
+
+    let owner = app.review_comment_owner();
+    let cwd = app.prefs.cwd.clone();
+    let id_a = app.changes.review_comments.test_add_unresolved(
+        (&cwd, &owner),
+        ("src/alpha.rs", diff_a, true),
+        "+new alpha",
+        "Guard empty input in alpha",
+    );
+    let id_b = app.changes.review_comments.test_add_unresolved(
+        (&cwd, &owner),
+        ("src/beta.rs", diff_b, true),
+        "+new beta",
+        "Avoid redundant clone in beta",
+    );
+
+    queue(
+        &ctx,
+        "src/frozen.rs:1–2 · selected source",
+        "fn frozen() {}",
+    );
+    app.collect_context_capture();
+
+    for dark in [false, true] {
+        ctx.set_visuals(if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        assert!(
+            ctx.data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new("composer-review-chip").with(id_a))
+            })
+            .is_some()
+        );
+        assert!(
+            ctx.data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new("composer-review-chip").with(id_b))
+            })
+            .is_some()
+        );
+    }
+
+    // 1. Clicking chip A opens Changes pane, opens src/alpha.rs, and begins editing comment A!
+    let chip_a_rect = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("composer-review-chip").with(id_a)))
+        .unwrap();
+    click(&ctx, &mut app, chip_a_rect.center());
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert!(app.inspector_panel, "Changes pane opened");
+    assert_eq!(app.changes.review.as_ref().unwrap().0, "src/alpha.rs");
+    assert_eq!(
+        app.changes.review_comments.editing_comment_id(),
+        Some(id_a),
+        "Inline editor opened on exact comment"
+    );
+
+    // Close Changes back to main conversation
+    app.inspector_panel = false;
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+
+    // 2. Clicking `×` on chip B resolves comment B without touching comment A
+    let remove_b_rect = ctx
+        .data(|d| {
+            d.get_temp::<egui::Rect>(
+                egui::Id::new("composer-review-chip")
+                    .with(id_b)
+                    .with("remove-rect"),
+            )
+        })
+        .unwrap();
+    click(&ctx, &mut app, remove_b_rect.center());
+    assert_eq!(app.changes.review_comments.is_resolved(id_b), Some(true));
+    assert_eq!(app.changes.review_comments.is_resolved(id_a), Some(false));
+
+    // 3. Toggle "Send with message" -> Paused: sending a message leaves comment A unresolved and excluded
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let toggle_rect = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("composer-review-send-toggle")))
+        .unwrap();
+    click(&ctx, &mut app, toggle_rect.center());
+    assert!(!app.changes.review_comments.enabled_for_send());
+
+    app.draft = "Quick unrelated question".into();
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let send_rect = ctx
+        .data(|d| d.get_temp::<egui::Rect>(composer_text::widget_id(&ctx, "composer-send-rect")))
+        .unwrap();
+    click(&ctx, &mut app, send_rect.center());
+    assert_eq!(app.deliveries.len(), 1);
+    assert!(
+        !app.deliveries[0]
+            .message
+            .text
+            .contains("Guard empty input in alpha"),
+        "Paused review comments must not be sent"
+    );
+    assert_eq!(app.changes.review_comments.is_resolved(id_a), Some(false));
+    app.deliveries.clear();
+    app.state.pending = false;
+
+    // 4. Re-enable "Send with message" and send (even with empty draft!) -> sends batch & marks resolved!
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let toggle_rect = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("composer-review-send-toggle")))
+        .unwrap();
+    click(&ctx, &mut app, toggle_rect.center());
+    assert!(app.changes.review_comments.enabled_for_send());
+
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let send_rect = ctx
+        .data(|d| d.get_temp::<egui::Rect>(composer_text::widget_id(&ctx, "composer-send-rect")))
+        .unwrap();
+    click(&ctx, &mut app, send_rect.center());
+
+    assert_eq!(app.deliveries.len(), 1);
+    let sent = &app.deliveries[0].message.text;
+    assert!(sent.contains("[Context: Local review comments (original snapshots)]"));
+    assert!(sent.contains("src/alpha.rs"));
+    assert!(sent.contains("Guard empty input in alpha"));
+    assert!(!sent.contains("Avoid redundant clone in beta"));
+    assert_eq!(
+        app.changes.review_comments.is_resolved(id_a),
+        Some(true),
+        "Submitted review comment is automatically marked resolved"
+    );
+    assert!(
+        app.changes
+            .review_comments
+            .unresolved_chips(&cwd, &owner)
+            .is_empty()
+    );
+}

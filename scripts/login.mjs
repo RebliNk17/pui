@@ -49,6 +49,10 @@ function jwtEmail(token) {
 async function email(family, credential) {
   try {
     if (family === "openai-codex") return jwtEmail(credential.access);
+    if (family === "google-ai-ultra") {
+      const response = await fetch("https://openidconnect.googleapis.com/v1/userinfo", { headers: { Authorization: `Bearer ${credential.access}` }, signal: AbortSignal.timeout(10_000) });
+      if (response.ok) return (await response.json())?.email;
+    }
     if (family === "anthropic") {
       const response = await fetch("https://api.anthropic.com/api/oauth/profile", { headers: { Authorization: `Bearer ${credential.access}`, "anthropic-beta": "oauth-2025-04-20" }, signal: AbortSignal.timeout(10_000) });
       if (response.ok) return (await response.json())?.account?.email;

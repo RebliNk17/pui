@@ -344,6 +344,127 @@ impl Navigation {
     pub fn take_target(&mut self) -> Option<usize> {
         self.target.take().map(|row| row as usize)
     }
+
+    /// Extract `(hunk_1based, total_hunks, header_line, hunk_text)` starting at `header_row`.
+    pub(in crate::app) fn hunk_slice_at(
+        source: &str,
+        header_row: usize,
+    ) -> Option<(usize, usize, String, String)> {
+        let lines: Vec<&str> = source.lines().collect();
+        if !lines.get(header_row)?.starts_with("@@") {
+            return None;
+        }
+        let header_indices: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| line.starts_with("@@").then_some(idx))
+            .collect();
+        let pos = header_indices.iter().position(|&idx| idx == header_row)?;
+        let end = header_indices.get(pos + 1).copied().unwrap_or(lines.len());
+        let header = lines[header_row]
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(160)
+            .collect::<String>();
+        let body = lines[header_row..end].join("\n");
+        Some((pos + 1, header_indices.len(), header, body))
+    }
+
+    pub(in crate::app) fn selected_hunk_slice(
+        &self,
+        source: &str,
+    ) -> Option<(usize, usize, String, String)> {
+        let idx = self.selected?;
+        let header_row = *self.rows.get(idx)? as usize;
+        Self::hunk_slice_at(source, header_row)
+    }
+
+    pub(in crate::app) fn ask_side_chat_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &str,
+        source: &str,
+        recorded: bool,
+    ) {
+        if self.untracked || source.trim().is_empty() {
+            return;
+        }
+        let enabled = !egui::Popup::is_any_open(ui.ctx())
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none());
+        let has_selected_hunk = self.selected.is_some() && !self.rows.is_empty();
+        let button_label = if let Some(idx) = self.selected.filter(|_| !self.rows.is_empty()) {
+            format!("Ask hunk {} in side chat", idx + 1)
+        } else {
+            "Ask in side chat".into()
+        };
+        let tip = if has_selected_hunk {
+            "Open docked side chat (btw) with the selected hunk attached · keeps main draft untouched"
+        } else {
+            "Open docked side chat (btw) with this file diff attached · keeps main draft untouched"
+        };
+        let colors = theme::palette(ui.ctx());
+        let galley =
+            ui.painter()
+                .layout_no_wrap(button_label, FontId::proportional(11.0), colors.text);
+        let size = egui::vec2(galley.size().x + 26.0, 22.0);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let id = self.focus.with("ask-side-chat");
+        let resp = ui
+            .interact(rect, id, Sense::hover())
+            .on_hover_cursor(if enabled {
+                egui::CursorIcon::PointingHand
+            } else {
+                egui::CursorIcon::Default
+            })
+            .on_hover_text(tip);
+        let hovered = enabled && resp.hovered();
+        if hovered {
+            ui.painter().rect_filled(rect, 5, colors.hover);
+        }
+        let fg = if !enabled {
+            colors.dim
+        } else if hovered {
+            colors.accent
+        } else {
+            colors.muted
+        };
+        icons::draw(
+            ui,
+            egui::Rect::from_center_size(
+                rect.left_center() + egui::vec2(10.0, 0.0),
+                Vec2::splat(11.0),
+            ),
+            Icon::Branch,
+            fg,
+        );
+        ui.painter().galley(
+            egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            fg,
+        );
+        if hovered && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+            let kind = if recorded {
+                "Recorded edits (not net Git)"
+            } else {
+                "Working tree vs HEAD"
+            };
+            if let Some((num, total, header, body)) = self.selected_hunk_slice(source) {
+                let label = format!("{path} (hunk {num}/{total}) · {kind} diff · {header}");
+                side_chat::actions::queue_diff_ask(ui.ctx(), &label, &body);
+            } else {
+                let label = format!("{path} · {kind} diff");
+                side_chat::actions::queue_diff_ask(ui.ctx(), &label, source);
+            }
+        }
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::new("diff-ask-side-chat"), rect);
+            data.insert_temp(
+                egui::Id::new(("diff-ask-side-chat-path", path, recorded)),
+                rect,
+            );
+        });
+    }
 }
 
 pub(in crate::app) fn demo_wrap(ctx: &egui::Context) -> Document {

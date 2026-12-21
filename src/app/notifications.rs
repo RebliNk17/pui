@@ -165,10 +165,14 @@ impl Pui {
             }
             self.settings_open = false;
             self.kanban.open = false;
+            self.factory.open = false;
             self.automation.open = false;
             self.tasks.open = false;
             self.files.close();
             self.inspector_panel = false;
+            self.background_tasks.open = false;
+            self.background_tasks.expanded = false;
+            self.pr_pane.close();
             self.terminals.close(&self.ctx);
             self.open_chat(Session {
                 path: target.path,
@@ -307,10 +311,28 @@ mod macos {
     }
     impl Native {
         pub fn new(ctx: &egui::Context) -> Result<Self, String> {
-            let Some(bundle_id) = NSBundle::mainBundle().bundleIdentifier() else {
+            let main_bundle = NSBundle::mainBundle();
+            let Some(bundle_id) = main_bundle.bundleIdentifier() else {
                 return Err("OS notifications need a bundled app. Open Pui or Pui Dev, not the standalone binary.".into());
             };
             let bundle_id = bundle_id.to_string();
+            let bundle_path = main_bundle.bundlePath().to_string();
+            // Ensure LaunchServices always maps this bundle identifier to the currently
+            // running app bundle (especially `/Applications/Pui.app`) rather than an older
+            // `dist/Pui.previous.*` or `/tmp` backup bundle when a notification banner is clicked.
+            if bundle_path.starts_with("/Applications/") {
+                let path = bundle_path.clone();
+                std::thread::spawn(move || {
+                    let _ = std::process::Command::new(
+                        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+                    )
+                    .args(["-f", &path])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                });
+            }
             let center = UNUserNotificationCenter::currentNotificationCenter();
             let (tx, results) = mpsc::channel();
             let this = CompletionDelegate::alloc().set_ivars(Ivars {

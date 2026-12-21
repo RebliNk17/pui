@@ -338,11 +338,33 @@ fn local_file(value: &str) -> bool {
     known_bare_extension(ext)
 }
 
+pub fn parse_terminal_link(url: &str) -> Option<&str> {
+    let id = url.strip_prefix("#terminal/")?;
+    (!id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(id)
+}
+
+pub fn parse_agent_link(url: &str) -> Option<&str> {
+    let id = url.strip_prefix("#agent/")?;
+    (!id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(id)
+}
+
 fn safe_url(url: &str) -> bool {
     url.starts_with("https://")
         || url.starts_with("http://")
         || url.starts_with("mailto:")
         || url.starts_with("file://")
+        || parse_terminal_link(url).is_some()
+        || parse_agent_link(url).is_some()
         || local_file(url)
         || {
             let (base, _) = split_file_line(url);
@@ -442,12 +464,86 @@ fn flush(ui: &mut Ui, job: &mut LayoutJob, links: &mut Vec<Link>) {
 fn show_galley(ui: &mut Ui, galley: Arc<egui::Galley>, links: &[Link]) {
     show_galley_with_find(ui, galley, links, None);
 }
+/// Paint Claude-style rounded `.cds-inline-code` pills behind inline monospace runs
+/// whose `TextFormat.background` was left transparent (chat reply mode).
+fn paint_inline_code_pills(ui: &Ui, galley: &egui::Galley, origin: egui::Pos2) -> Vec<egui::Shape> {
+    let colors = crate::theme::palette(ui.ctx());
+    let fill = colors.inline_code_bg;
+    let border = colors.inline_code_text.gamma_multiply(0.24);
+    let stroke = egui::Stroke::new(0.75, border);
+    let mut shapes = Vec::new();
+
+    let mut byte = 0usize;
+    for row in &galley.rows {
+        let row_rect = row.rect();
+        let pill_h = (row_rect.height() - 3.5).clamp(15.0, 22.0);
+        let top = origin.y + row_rect.center().y - pill_h * 0.5;
+        let bottom = top + pill_h;
+        let mut run_min_x: Option<f32> = None;
+        let mut run_max_x: f32 = 0.0;
+
+        let flush_run = |min_x: &mut Option<f32>, max_x: f32, out: &mut Vec<egui::Shape>| {
+            if let Some(left_local) = min_x.take() {
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(origin.x + left_local - 2.0, top),
+                    egui::pos2(origin.x + max_x + 2.0, bottom),
+                );
+                if rect.width() > 3.0 {
+                    out.push(egui::Shape::rect_filled(rect, 4, fill));
+                    out.push(egui::Shape::rect_stroke(
+                        rect,
+                        4,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    ));
+                }
+            }
+        };
+
+        for glyph in &row.glyphs {
+            let sec = galley
+                .job
+                .sections
+                .iter()
+                .find(|s| s.byte_range.contains(&byte));
+            let is_pill_code = sec.is_some_and(|s| {
+                s.format.font_id.family == egui::FontFamily::Monospace
+                    && s.format.background == Color32::TRANSPARENT
+            });
+            if is_pill_code {
+                let g_rect = glyph.logical_rect();
+                let gx0 = row.pos.x + g_rect.min.x;
+                let gx1 = row.pos.x + g_rect.max.x;
+                match &mut run_min_x {
+                    Some(min_x) => {
+                        *min_x = min_x.min(gx0);
+                        run_max_x = run_max_x.max(gx1);
+                    }
+                    None => {
+                        run_min_x = Some(gx0);
+                        run_max_x = gx1;
+                    }
+                }
+            } else {
+                flush_run(&mut run_min_x, run_max_x, &mut shapes);
+            }
+            byte += glyph.chr.len_utf8();
+        }
+        flush_run(&mut run_min_x, run_max_x, &mut shapes);
+        if row.ends_with_newline {
+            byte += 1;
+        }
+    }
+    shapes
+}
+
 fn show_galley_with_find(
     ui: &mut Ui,
     galley: Arc<egui::Galley>,
     links: &[Link],
     active_byte: Option<usize>,
 ) {
+    let pill_slot = ui.painter().add(egui::Shape::Noop);
     let response = ui.add(egui::Label::new(galley.clone()).wrap().selectable(true));
     capture::offer(ui, &response, &galley.job.text);
     let origin = match galley.job.halign {
@@ -455,6 +551,10 @@ fn show_galley_with_find(
         egui::Align::Center => response.rect.center_top(),
         egui::Align::Max => response.rect.right_top(),
     };
+    let pills = paint_inline_code_pills(ui, &galley, origin);
+    if !pills.is_empty() {
+        ui.painter().set(pill_slot, egui::Shape::Vec(pills));
+    }
     if let Some(byte_start) = active_byte {
         record_find_match_rect(ui, &galley, origin, byte_start);
     }
@@ -476,15 +576,24 @@ fn show_galley_with_find(
                 .clone()
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(pr_capsule::tooltip(link).unwrap_or_else(|| {
-                    format!(
-                        "{}{}",
-                        link.url,
-                        crate::pulls::inline(ui.ctx(), &link.url).unwrap_or_default()
-                    )
+                    if let Some(tab_id) = parse_terminal_link(&link.url) {
+                        format!("Open Terminal tab {tab_id}")
+                    } else if let Some(agent_id) = parse_agent_link(&link.url) {
+                        format!("Open session {agent_id}")
+                    } else {
+                        format!(
+                            "{}{}",
+                            link.url,
+                            crate::pulls::inline(ui.ctx(), &link.url).unwrap_or_default()
+                        )
+                    }
                 }));
             if response.clicked() {
                 let mut target = link.url.clone();
-                if !target.contains(':') {
+                if parse_terminal_link(&target).is_none()
+                    && parse_agent_link(&target).is_none()
+                    && !target.contains(':')
+                {
                     let base = ui.ctx().data(|data| {
                         data.get_temp::<std::path::PathBuf>(egui::Id::new("markdown-file-base"))
                     });
@@ -499,6 +608,17 @@ fn show_galley_with_find(
         }
     }
 }
+fn heading_metrics(level: Option<pulldown_cmark::HeadingLevel>) -> (f32, f32, f32, f32) {
+    use pulldown_cmark::HeadingLevel::*;
+    match level {
+        Some(H1) => (19.5, 26.0, 11.0, 6.0),
+        Some(H2) => (17.0, 22.0, 10.0, 5.0),
+        Some(H3) => (15.0, 22.0, 8.0, 4.0),
+        Some(H4 | H5 | H6) => (14.0, 21.0, 6.0, 3.0),
+        None => (14.0, 22.0, 0.0, 0.0),
+    }
+}
+
 fn format(
     ctx: &egui::Context,
     bold: bool,
@@ -507,17 +627,35 @@ fn format(
     code: bool,
     link: bool,
 ) -> TextFormat {
+    format_with_heading(
+        ctx,
+        bold,
+        italic,
+        heading.then_some(pulldown_cmark::HeadingLevel::H2),
+        code,
+        link,
+    )
+}
+
+fn format_with_heading(
+    ctx: &egui::Context,
+    bold: bool,
+    italic: bool,
+    heading_level: Option<pulldown_cmark::HeadingLevel>,
+    code: bool,
+    link: bool,
+) -> TextFormat {
     let colors = crate::theme::palette(ctx);
     // Inline code shares the surrounding text's size; a smaller monospace font
     // has a shorter ascent and looks raised even with the same line height.
-    let size = if heading { 17.0 } else { 14.0 };
+    let (size, leading, _, _) = heading_metrics(heading_level);
     TextFormat {
         font_id: if code {
             FontId::monospace(size)
         } else {
             FontId::new(
                 size,
-                if bold || heading {
+                if bold || heading_level.is_some() {
                     egui::FontFamily::Name("body-bold".into())
                 } else {
                     egui::FontFamily::Proportional
@@ -537,45 +675,283 @@ fn format(
             Color32::TRANSPARENT
         },
         italics: italic,
-        line_height: Some(22.0),
+        line_height: Some(leading),
         valign: egui::Align::Center,
         ..Default::default()
     }
 }
+
+fn is_code_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "fn" | "let"
+            | "mut"
+            | "pub"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "where"
+            | "match"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "loop"
+            | "in"
+            | "return"
+            | "break"
+            | "continue"
+            | "async"
+            | "await"
+            | "move"
+            | "use"
+            | "mod"
+            | "crate"
+            | "super"
+            | "self"
+            | "Self"
+            | "const"
+            | "static"
+            | "type"
+            | "unsafe"
+            | "as"
+            | "ref"
+            | "dyn"
+            | "function"
+            | "var"
+            | "class"
+            | "interface"
+            | "extends"
+            | "implements"
+            | "import"
+            | "export"
+            | "from"
+            | "default"
+            | "new"
+            | "try"
+            | "catch"
+            | "finally"
+            | "throw"
+            | "typeof"
+            | "instanceof"
+            | "void"
+            | "yield"
+            | "def"
+            | "lambda"
+            | "with"
+            | "pass"
+            | "raise"
+            | "except"
+            | "elif"
+            | "None"
+            | "True"
+            | "False"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
+            | "then"
+            | "fi"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+            | "local"
+    )
+}
+
+fn highlight_code_block(
+    text: &str,
+    language: &str,
+    colors: &crate::theme::Palette,
+    default_fg: Color32,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let font = FontId::monospace(12.5);
+    let lang = language
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_diff = matches!(lang.as_str(), "diff" | "patch");
+    let hash_comments = matches!(
+        lang.as_str(),
+        "sh" | "bash" | "zsh" | "shell" | "py" | "python" | "toml" | "yaml" | "yml" | "rb" | ""
+    );
+
+    let push_span = |job: &mut LayoutJob, slice: &str, color: Color32, italics: bool| {
+        if slice.is_empty() {
+            return;
+        }
+        job.append(
+            slice,
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color,
+                italics,
+                line_height: Some(19.0),
+                ..Default::default()
+            },
+        );
+    };
+
+    let lines: Vec<&str> = text.split('\n').collect();
+    for (line_idx, line) in lines.iter().enumerate() {
+        if line_idx > 0 {
+            push_span(&mut job, "\n", default_fg, false);
+        }
+        if is_diff {
+            let color = if line.starts_with('+') && !line.starts_with("+++") {
+                colors.green
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                colors.red
+            } else if line.starts_with("@@") {
+                colors.blue
+            } else {
+                default_fg
+            };
+            push_span(&mut job, line, color, false);
+            continue;
+        }
+
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        while i < len {
+            // Line comments (`//` or `#` at start / after whitespace).
+            if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                push_span(&mut job, &line[i..], colors.dim, true);
+                break;
+            }
+            if hash_comments && bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                push_span(&mut job, &line[i..], colors.dim, true);
+                break;
+            }
+            // String literals (`"..."`, `'...'`, `` `...` ``).
+            if matches!(bytes[i], b'"' | b'\'' | b'`') {
+                let quote = bytes[i];
+                let start = i;
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                push_span(&mut job, &line[start..i], colors.green, false);
+                continue;
+            }
+            // CLI flags (`--flag`, `-f`) after start or whitespace.
+            if bytes[i] == b'-'
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+                && i + 1 < len
+                && (bytes[i + 1] == b'-' || bytes[i + 1].is_ascii_alphabetic())
+            {
+                let start = i;
+                i += 1;
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
+                {
+                    i += 1;
+                }
+                push_span(&mut job, &line[start..i], colors.amber, false);
+                continue;
+            }
+            // Numbers.
+            if bytes[i].is_ascii_digit()
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            {
+                let start = i;
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_'))
+                {
+                    i += 1;
+                }
+                push_span(&mut job, &line[start..i], colors.amber, false);
+                continue;
+            }
+            // Identifiers / keywords / PascalCase types.
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &line[start..i];
+                let color = if is_code_keyword(word) {
+                    colors.accent
+                } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && word.chars().any(|c| c.is_ascii_lowercase())
+                {
+                    colors.blue
+                } else {
+                    default_fg
+                };
+                push_span(&mut job, word, color, false);
+                continue;
+            }
+            // Advance one UTF-8 char for operators/punctuation/non-ASCII.
+            let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+            push_span(&mut job, &line[i..i + ch_len], default_fg, false);
+            i += ch_len;
+        }
+    }
+    job
+}
+
 fn terminal_command_id() -> egui::Id {
     egui::Id::new("pui-markdown-run-in-terminal")
 }
 
-/// Shell commands from assistant replies get a Run action. Unlabeled fences
-/// qualify too: agents often omit the language for one-off commands.
-fn runnable_command(language: &str, code: &str) -> Option<String> {
-    let language = language.split_whitespace().next().unwrap_or("");
-    let shell = [
-        "",
-        "sh",
-        "bash",
-        "zsh",
-        "fish",
-        "shell",
-        "console",
-        "terminal",
-        "shellsession",
-    ];
-    if !shell.iter().any(|l| l.eq_ignore_ascii_case(language)) {
+fn has_heredoc(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'<' {
+            if i + 2 < bytes.len() && bytes[i + 2] == b'<' {
+                i += 3;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Single-line shell commands from assistant replies get a one-click Run action.
+pub fn is_runnable_shell_block(lang: &str, code: &str) -> Option<String> {
+    let token = lang.split_whitespace().next().unwrap_or("");
+    if !matches!(
+        token.to_ascii_lowercase().as_str(),
+        "bash" | "sh" | "zsh" | "shell"
+    ) {
         return None;
     }
-    let lines: Vec<&str> = code
-        .lines()
-        .map(|line| {
-            let trimmed = line.trim_start();
-            trimmed
-                .strip_prefix("$ ")
-                .or_else(|| trimmed.strip_prefix("% "))
-                .unwrap_or(line)
-        })
-        .collect();
-    let command = lines.join("\n").trim().to_owned();
-    (!command.is_empty() && lines.len() <= 20).then_some(command)
+    let mut non_empty = code.lines().filter(|line| !line.trim().is_empty());
+    let line = non_empty.next()?;
+    if non_empty.next().is_some() {
+        return None;
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 2000
+        || trimmed.starts_with("$ ")
+        || trimmed == "$"
+        || trimmed.starts_with('#')
+        || trimmed.ends_with('\\')
+        || has_heredoc(trimmed)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 fn request_terminal_command(ctx: &egui::Context, command: String) {
@@ -630,17 +1006,37 @@ fn show_events_with_media(
     } else {
         Vec::new()
     };
-    let text_format = |ctx: &egui::Context, bold, italic, heading, code, link| {
-        let mut format = format(ctx, bold, italic, heading, code, link);
+    let text_format = |ctx: &egui::Context,
+                       bold,
+                       italic,
+                       heading_level: Option<pulldown_cmark::HeadingLevel>,
+                       code,
+                       link| {
+        let mut format = format_with_heading(ctx, bold, italic, heading_level, code, link);
         if reply {
-            format.line_height = Some(21.0);
+            let dark = ctx.style().visuals.dark_mode;
+            if heading_level.is_none() {
+                format.line_height = Some(21.0);
+            }
             if code {
-                // A neutral wash, not a second card or an accent-colored pill.
-                format.background = if ctx.style().visuals.dark_mode {
-                    Color32::from_white_alpha(6)
+                if !link {
+                    format.color = crate::theme::palette(ctx).inline_code_text;
+                }
+                format.background = Color32::TRANSPARENT;
+            } else if !link {
+                if bold || heading_level.is_some() {
+                    format.color = if dark {
+                        Color32::from_rgb(247, 247, 250)
+                    } else {
+                        Color32::from_rgb(18, 18, 17)
+                    };
                 } else {
-                    Color32::from_black_alpha(8)
-                };
+                    format.color = crate::theme::palette(ctx).text.gamma_multiply(if dark {
+                        0.87
+                    } else {
+                        0.93
+                    });
+                }
             }
         }
         format
@@ -655,7 +1051,9 @@ fn show_events_with_media(
     };
     let mut job = LayoutJob::default();
     let mut links = Vec::new();
-    let (mut bold, mut italic, mut heading) = (false, false, false);
+    let (mut bold, mut italic) = (false, false);
+    let mut heading: Option<pulldown_cmark::HeadingLevel> = None;
+    let mut has_emitted_block = false;
     let mut link: Option<String> = None;
     let mut capsule_link = false;
     let mut image_dest: Option<(String, String)> = None;
@@ -689,10 +1087,14 @@ fn show_events_with_media(
                 event_index += 1;
             }
             reply::list(ui, &events[start..event_index], top_level);
+            has_emitted_block = true;
+            if top_level {
+                ui.add_space(4.0);
+            }
             event_index = (event_index + 1).min(events.len());
             continue;
         }
-        if let Event::Start(Tag::BlockQuote(Some(kind))) = event {
+        if let Event::Start(Tag::BlockQuote(kind_opt)) = event {
             flush(ui, &mut job, &mut links);
             let start = event_index;
             let mut depth = 1;
@@ -710,7 +1112,12 @@ fn show_events_with_media(
                 event_index += 1;
             }
             let body = &events[start..event_index];
-            alert(ui, kind, body);
+            if let Some(kind) = kind_opt {
+                alert(ui, kind, body);
+            } else {
+                blockquote(ui, body, reply);
+            }
+            has_emitted_block = true;
             event_index = (event_index + 1).min(events.len());
             continue;
         }
@@ -734,15 +1141,20 @@ fn show_events_with_media(
             Event::End(TagEnd::Table) => {
                 if let Some(table) = table.take() {
                     table.show(ui);
-                    ui.add_space(6.0);
+                    has_emitted_block = true;
+                    ui.add_space(8.0);
                 }
             }
             Event::Start(Tag::Strong) => bold = true,
             Event::End(TagEnd::Strong) => bold = false,
             Event::Start(Tag::Emphasis) => italic = true,
             Event::End(TagEnd::Emphasis) => italic = false,
-            Event::Start(Tag::Heading { .. }) => {
+            Event::Start(Tag::Heading { level, .. }) => {
                 flush(ui, &mut job, &mut links);
+                let (_, _, space_before, _) = heading_metrics(Some(level));
+                if has_emitted_block && top_level {
+                    ui.add_space(space_before);
+                }
                 let target: Option<usize> = ui.ctx().data(|d| d.get_temp(scroll_heading_id()));
                 if target == Some(heading_index) {
                     ui.scroll_to_cursor(Some(egui::Align::TOP));
@@ -750,16 +1162,21 @@ fn show_events_with_media(
                         .data_mut(|d| d.remove_temp::<usize>(scroll_heading_id()));
                 }
                 heading_index += 1;
-                heading = true;
+                heading = Some(level);
             }
-            Event::End(TagEnd::Heading(_)) => {
+            Event::End(TagEnd::Heading(level)) => {
                 flush(ui, &mut job, &mut links);
-                heading = false;
-                ui.add_space(4.0);
+                let (_, _, _, space_after) = heading_metrics(Some(level));
+                heading = None;
+                has_emitted_block = true;
+                ui.add_space(space_after);
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
                 capsule_link = false;
-                if let Some(capsule) = pr_capsule::Capsule::new(ui, &dest_url) {
+                if let Some(capsule) = pr_capsule::Capsule::new(ui, &dest_url).or_else(|| {
+                    crate::jira::parse_url(&dest_url)
+                        .and_then(|_| pr_capsule::Capsule::new_jira(ui, &dest_url))
+                }) {
                     capsule.append(
                         &mut job,
                         &mut links,
@@ -836,82 +1253,163 @@ fn show_events_with_media(
                         .ctx()
                         .data(|d| d.get_temp::<bool>(mermaid_src_id))
                         .unwrap_or(false);
+                if has_emitted_block && top_level {
+                    ui.add_space(2.0);
+                }
+                let block_width = ui.available_width().max(120.0);
+                let dark = ui.ctx().style().visuals.dark_mode;
+                let block_bg = if reply {
+                    if dark {
+                        Color32::from_rgb(20, 20, 19)
+                    } else {
+                        Color32::from_rgb(244, 243, 239)
+                    }
+                } else {
+                    colors.code_bg
+                };
+                let block_fg = if reply { colors.text } else { colors.code_text };
+                let header_bg = if dark {
+                    Color32::from_white_alpha(7)
+                } else {
+                    Color32::from_black_alpha(7)
+                };
                 egui::Frame::new()
-                    .fill(colors.code_bg)
+                    .fill(block_bg)
                     .stroke(egui::Stroke::new(1.0, colors.border))
-                    .corner_radius(8)
-                    .inner_margin(12)
+                    .corner_radius(10)
+                    .inner_margin(0)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(theme::small(ui, &language));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if crate::icons::button(
-                                        ui,
-                                        crate::icons::Icon::Copy,
-                                        "Copy code",
-                                    )
-                                    .clicked()
-                                    {
-                                        ui.ctx().copy_text(code_text.clone());
-                                    }
-                                    if reply
-                                        && let Some(command) =
-                                            runnable_command(&language, &code_text)
-                                        && crate::icons::button(
-                                            ui,
-                                            crate::icons::Icon::Play,
-                                            "Run in terminal",
-                                        )
-                                        .clicked()
-                                    {
-                                        request_terminal_command(ui.ctx(), command);
-                                    }
-                                    if is_mermaid {
-                                        let toggle_label = if show_mermaid_source {
-                                            "Diagram"
+                        let inner_w = (block_width - 2.0).max(100.0);
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        egui::Frame::new()
+                            .fill(header_bg)
+                            .corner_radius(egui::CornerRadius {
+                                nw: 9,
+                                ne: 9,
+                                sw: 0,
+                                se: 0,
+                            })
+                            .inner_margin(egui::Margin::symmetric(12, 4))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 24.0).max(80.0));
+                                ui.horizontal(|ui| {
+                                    let lang_label =
+                                        language.split_whitespace().next().unwrap_or("");
+                                    ui.label(
+                                        RichText::new(if lang_label.is_empty() {
+                                            "code"
                                         } else {
-                                            "Source"
-                                        };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(theme::small(ui, toggle_label))
-                                                    .frame(false),
+                                            lang_label
+                                        })
+                                        .font(FontId::monospace(11.0))
+                                        .color(
+                                            if lang_label.is_empty() {
+                                                colors.muted
+                                            } else {
+                                                colors.inline_code_text
+                                            },
+                                        ),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if crate::icons::button(
+                                                ui,
+                                                crate::icons::Icon::Copy,
+                                                "Copy code",
                                             )
                                             .clicked()
-                                        {
-                                            show_mermaid_source = !show_mermaid_source;
-                                            ui.ctx().data_mut(|d| {
-                                                d.insert_temp(mermaid_src_id, show_mermaid_source);
-                                            });
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                        let rendered_diagram =
-                            is_mermaid && !show_mermaid_source && mermaid::show(ui, &code_text);
-                        if !rendered_diagram {
-                            egui::ScrollArea::horizontal()
-                                .id_salt(ui.next_auto_id())
-                                .show(ui, |ui| {
-                                    let text = code_text.trim_end();
-                                    let response = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(text)
-                                                .font(FontId::monospace(12.0))
-                                                .color(colors.code_text),
-                                        )
-                                        .selectable(true),
+                                            {
+                                                ui.ctx().copy_text(code_text.clone());
+                                            }
+                                            if reply
+                                                && let Some(command) =
+                                                    is_runnable_shell_block(&language, &code_text)
+                                            {
+                                                let run_btn = crate::icons::button(
+                                                    ui,
+                                                    crate::icons::Icon::Play,
+                                                    "Run in Terminal",
+                                                );
+                                                #[cfg(test)]
+                                                ui.ctx().data_mut(|d| {
+                                                    let mut rects = d
+                                                        .get_temp::<Vec<(String, egui::Rect)>>(
+                                                            egui::Id::new("markdown-run-buttons"),
+                                                        )
+                                                        .unwrap_or_default();
+                                                    rects.push((command.clone(), run_btn.rect));
+                                                    d.insert_temp(
+                                                        egui::Id::new("markdown-run-buttons"),
+                                                        rects,
+                                                    );
+                                                });
+                                                if run_btn.clicked() {
+                                                    request_terminal_command(ui.ctx(), command);
+                                                }
+                                            }
+                                            if is_mermaid {
+                                                let toggle_label = if show_mermaid_source {
+                                                    "Diagram"
+                                                } else {
+                                                    "Source"
+                                                };
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(theme::small(
+                                                            ui,
+                                                            toggle_label,
+                                                        ))
+                                                        .frame(false),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    show_mermaid_source = !show_mermaid_source;
+                                                    ui.ctx().data_mut(|d| {
+                                                        d.insert_temp(
+                                                            mermaid_src_id,
+                                                            show_mermaid_source,
+                                                        );
+                                                    });
+                                                }
+                                            }
+                                        },
                                     );
-                                    capture::offer(ui, &response, text);
                                 });
-                        }
+                            });
+                        let div_y = ui.cursor().top();
+                        let left = ui.min_rect().left();
+                        ui.painter().line_segment(
+                            [egui::pos2(left, div_y), egui::pos2(left + inner_w, div_y)],
+                            egui::Stroke::new(1.0, colors.border.gamma_multiply(0.75)),
+                        );
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 28.0).max(80.0));
+                                let rendered_diagram = is_mermaid
+                                    && !show_mermaid_source
+                                    && mermaid::show(ui, &code_text);
+                                if !rendered_diagram {
+                                    egui::ScrollArea::horizontal()
+                                        .id_salt(ui.next_auto_id())
+                                        .show(ui, |ui| {
+                                            let text = code_text.trim_end();
+                                            let code_job = highlight_code_block(
+                                                text, &language, colors, block_fg,
+                                            );
+                                            let response =
+                                                ui.add(egui::Label::new(code_job).selectable(true));
+                                            capture::offer(ui, &response, text);
+                                        });
+                                }
+                            });
                     });
                 code_text.clear();
                 code = false;
-                ui.add_space(4.0);
+                has_emitted_block = true;
+                ui.add_space(8.0);
             }
             Event::Start(Tag::List(start)) => {
                 flush(ui, &mut job, &mut links);
@@ -935,17 +1433,19 @@ fn show_events_with_media(
                 job.append(
                     &marker,
                     0.0,
-                    text_format(ui.ctx(), false, false, false, false, false),
+                    text_format(ui.ctx(), false, false, None, false, false),
                 );
             }
             Event::End(TagEnd::Item) => {
                 flush(ui, &mut job, &mut links);
                 in_item = false;
+                has_emitted_block = true;
             }
             Event::End(TagEnd::Paragraph) => {
                 if !in_item {
                     flush(ui, &mut job, &mut links);
-                    ui.add_space(4.0);
+                    has_emitted_block = true;
+                    ui.add_space(if top_level { 5.5 } else { 4.0 });
                 }
             }
             Event::Text(text) if image_dest.is_some() => {
@@ -961,18 +1461,27 @@ fn show_events_with_media(
             Event::Text(text) if code => code_text.push_str(&text),
             Event::Text(_) | Event::Code(_) if capsule_link => {}
             Event::Code(text) => {
+                if link.is_none()
+                    && crate::jira::parse_key(text.trim()).is_some()
+                    && let Some(capsule) = pr_capsule::Capsule::new_jira(ui, text.trim())
+                {
+                    capsule.append(
+                        &mut job,
+                        &mut links,
+                        text_format(ui.ctx(), false, false, heading, false, false),
+                    );
+                    continue;
+                }
                 let start = job.text.len();
+                let is_styled_link = if reply {
+                    link.is_some()
+                } else {
+                    link.is_some() || local_file(&text)
+                };
                 job.append(
                     &text,
                     0.0,
-                    text_format(
-                        ui.ctx(),
-                        false,
-                        false,
-                        heading,
-                        true,
-                        link.is_some() || local_file(&text),
-                    ),
+                    text_format(ui.ctx(), false, false, heading, true, is_styled_link),
                 );
                 if let Some(url) = link
                     .as_deref()
@@ -1059,13 +1568,51 @@ fn show_events_with_media(
             ),
             Event::Rule => {
                 flush(ui, &mut job, &mut links);
-                ui.separator();
+                ui.add_space(6.0);
+                let y = ui.cursor().top();
+                let left = ui.min_rect().left();
+                let w = ui.available_width();
+                ui.painter().line_segment(
+                    [egui::pos2(left, y), egui::pos2(left + w, y)],
+                    egui::Stroke::new(1.0, colors.border.gamma_multiply(0.75)),
+                );
+                ui.add_space(8.0);
+                has_emitted_block = true;
             }
             _ => {}
         }
     }
     flush(ui, &mut job, &mut links);
     table::show_expanded_modal(ui.ctx());
+}
+
+fn blockquote(ui: &mut Ui, events: &[Event<'static>], reply: bool) {
+    let colors = theme::palette(ui.ctx());
+    let response = egui::Frame::new()
+        .fill(colors.surface.gamma_multiply(0.45))
+        .corner_radius(egui::CornerRadius {
+            nw: 3,
+            sw: 3,
+            ne: 7,
+            se: 7,
+        })
+        .inner_margin(egui::Margin {
+            left: 14,
+            right: 12,
+            top: 7,
+            bottom: 5,
+        })
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(0.0));
+            show_events(ui, events, reply, None);
+        });
+    let rect = response.response.rect;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(rect.left_top(), egui::vec2(3.0, rect.height())),
+        2,
+        colors.accent.gamma_multiply(0.65),
+    );
+    ui.add_space(6.0);
 }
 
 fn alert(ui: &mut Ui, kind: pulldown_cmark::BlockQuoteKind, events: &[Event<'static>]) {
@@ -1207,21 +1754,168 @@ mod tests {
     use egui::cache::ComputerMut;
 
     #[test]
-    fn only_shell_fences_offer_run_and_prompt_markers_are_stripped() {
-        assert_eq!(
-            runnable_command("", "git status && git log -1\n").as_deref(),
-            Some("git status && git log -1")
-        );
-        assert_eq!(
-            runnable_command("console", "$ cargo test\n$ cargo fmt\n").as_deref(),
-            Some("cargo test\ncargo fmt")
-        );
-        assert_eq!(runnable_command("bash title", "ls").as_deref(), Some("ls"));
-        for language in ["rust", "json", "diff", "mermaid"] {
-            assert!(runnable_command(language, "ls").is_none());
+    fn is_runnable_shell_block_accepts_single_line_shell_and_rejects_unsafe_or_multiline() {
+        for (lang, code, expected) in [
+            ("bash", "cargo test", "cargo test"),
+            (
+                " BASH ",
+                "\n  git status && git log -1  \n\n",
+                "git status && git log -1",
+            ),
+            ("sh", "echo hello", "echo hello"),
+            ("ZSH", "ls -la", "ls -la"),
+            ("shell", "pwd", "pwd"),
+            ("bash title", "ls", "ls"),
+            ("bash", "cat <<< 'here-string'", "cat <<< 'here-string'"),
+        ] {
+            assert_eq!(
+                is_runnable_shell_block(lang, code).as_deref(),
+                Some(expected),
+                "expected runnable for lang={lang:?} code={code:?}"
+            );
         }
-        assert!(runnable_command("sh", "  \n").is_none());
-        assert!(runnable_command("sh", &"echo\n".repeat(21)).is_none());
+        let max_len = "a".repeat(2000);
+        assert_eq!(
+            is_runnable_shell_block("bash", &max_len).as_deref(),
+            Some(max_len.as_str())
+        );
+
+        for (lang, code) in [
+            ("bash", "echo a\necho b"),
+            ("bash", "echo a\n\necho b"),
+            ("bash", "cat <<EOF\nhello\nEOF"),
+            ("bash", "cat <<EOF"),
+            ("bash", "cargo test \\"),
+            ("bash", "$ cargo test"),
+            ("bash", "$"),
+            ("bash", "# comment line"),
+            ("bash", "#!/bin/bash"),
+            ("bash", ""),
+            ("bash", "   \n  \n"),
+            ("sh", &"a".repeat(2001)),
+            ("", "git status"),
+            ("rust", "fn main() {}"),
+            ("json", "{\"ok\": true}"),
+            ("python", "print(1)"),
+            ("diff", "+line"),
+            ("mermaid", "graph TD; A-->B;"),
+        ] {
+            assert!(
+                is_runnable_shell_block(lang, code).is_none(),
+                "expected None for lang={lang:?} code={code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_button_renders_only_for_single_line_shell_and_emits_transcript_action() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let source = concat!(
+            "```bash\ncargo test\n```\n\n",
+            "```bash\necho one\necho two\n```\n\n",
+            "```rust\nfn main() {}\n```\n",
+        );
+        let mut transcript = crate::transcript::Transcript::default();
+        let messages = vec![crate::protocol::Message {
+            role: "assistant".into(),
+            text: source.into(),
+            ..Default::default()
+        }];
+        let mut run_frame = |events: Vec<egui::Event>| {
+            ctx.data_mut(|d| {
+                d.remove::<Vec<(String, egui::Rect)>>(egui::Id::new("markdown-run-buttons"));
+            });
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        transcript.show(ui, &messages, "model", "medium", false, "run-ui-test");
+                    });
+                },
+            );
+            ctx.data(|d| {
+                d.get_temp::<Vec<(String, egui::Rect)>>(egui::Id::new("markdown-run-buttons"))
+                    .unwrap_or_default()
+            })
+        };
+
+        let buttons = run_frame(vec![]);
+        assert_eq!(
+            buttons.len(),
+            1,
+            "Only the single-line bash block should render a Run button: {buttons:?}"
+        );
+        assert_eq!(buttons[0].0, "cargo test");
+
+        let pos = buttons[0].1.center();
+        run_frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        run_frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(
+            transcript.action.take(),
+            Some(crate::transcript::TranscriptAction::RunInTerminal(
+                "cargo test".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_terminal_link_accepts_valid_tab_ids_and_rejects_invalid_fragments() {
+        assert_eq!(parse_terminal_link("#terminal/term-1"), Some("term-1"));
+        assert_eq!(parse_terminal_link("#terminal/term_42"), Some("term_42"));
+        assert!(safe_url("#terminal/term-1"));
+        for bad in [
+            "#terminal/",
+            "#terminal/a/b",
+            "#terminal/term 1",
+            "#other/term-1",
+            "terminal/term-1",
+            "javascript:alert(1)",
+        ] {
+            assert!(parse_terminal_link(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_agent_link_accepts_valid_agent_ids_and_rejects_invalid_fragments() {
+        assert_eq!(parse_agent_link("#agent/agent-2"), Some("agent-2"));
+        assert_eq!(parse_agent_link("#agent/session_42"), Some("session_42"));
+        assert!(safe_url("#agent/agent-2"));
+        let too_long = format!("#agent/{}", "a".repeat(65));
+        for bad in [
+            "#agent/",
+            "#agent/a/b",
+            "#agent/agent 1",
+            "#other/agent-1",
+            "agent/agent-1",
+            "javascript:alert(1)",
+            too_long.as_str(),
+        ] {
+            assert!(parse_agent_link(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

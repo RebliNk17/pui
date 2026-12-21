@@ -1,26 +1,28 @@
 use super::*;
 
+/// Shared unified titlebar height across the sidebar header and workspace top bar.
+pub(super) const TOP_BAR_HEIGHT: f32 = 46.0;
+
 impl Pui {
     pub(super) fn top_bar(&mut self, ctx: &egui::Context) {
         let colors = crate::theme::palette(ctx);
         let mut notifications_button = None;
         egui::TopBottomPanel::top("workspace-bar-v2")
-            .exact_height(if cfg!(target_os = "macos") && self.prefs.hide_sidebar {
-                64.0
-            } else {
-                54.0
-            })
+            .exact_height(TOP_BAR_HEIGHT)
             .frame(
                 egui::Frame::new()
                     .fill(colors.bg)
-                    .inner_margin(egui::Margin::symmetric(20, 0)),
+                    .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
-                if cfg!(target_os = "macos") && self.prefs.hide_sidebar {
-                    ui.add_space(24.0 / ctx.zoom_factor());
-                }
                 ui.horizontal_centered(|ui| {
-                    if icons::button(
+                    // Keep the titlebar on the exact same vertical line when the
+                    // sidebar is hidden by offsetting horizontally past macOS traffic lights.
+                    #[cfg(target_os = "macos")]
+                    if self.prefs.hide_sidebar {
+                        ui.add_space((78.0 / ctx.zoom_factor() - 16.0).max(0.0));
+                    }
+                    let toggle = icons::button(
                         ui,
                         Icon::Sidebar,
                         if self.prefs.hide_sidebar {
@@ -28,17 +30,29 @@ impl Pui {
                         } else {
                             "Hide sessions · ⌘B"
                         },
-                    )
-                    .clicked()
-                    {
+                    );
+                    #[cfg(test)]
+                    ctx.data_mut(|data| {
+                        data.insert_temp(egui::Id::new("workspace-sidebar-toggle"), toggle.rect);
+                    });
+                    if toggle.clicked() {
                         self.prefs.hide_sidebar = !self.prefs.hide_sidebar;
                     }
                     if self.prefs.hide_sidebar {
+                        if icons::button(ui, Icon::Plus, "New chat · ⌘N").clicked() {
+                            self.start_chat_in(self.prefs.cwd.clone());
+                        }
                         self.attention_button(ui);
                     }
                     let narrow = ui.available_width() < 520.0;
-                    let width =
-                        (ui.available_width() - if narrow { 68.0 } else { 266.0 }).max(40.0);
+                    let right_reserve = if narrow {
+                        68.0
+                    } else if split_view::split_view_supported(ctx) {
+                        332.0
+                    } else {
+                        298.0
+                    };
+                    let width = (ui.available_width() - right_reserve).max(40.0);
                     self.navigation_header(ui, width);
                     if narrow {
                         self.compact_view_menu(ui);
@@ -57,6 +71,7 @@ impl Pui {
                             );
                         }
                         notifications_button = Some(self.notifications_button(ui));
+                        self.split_view_toolbar_button(ui);
                         let response =
                             icons::button(ui, Icon::Terminal, "Terminal · current project");
                         #[cfg(test)]
@@ -67,15 +82,12 @@ impl Pui {
                             )
                         });
                         if self.terminals.is_open() {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.5, colors.accent),
-                                egui::StrokeKind::Inside,
-                            );
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
+                            icons::draw(ui, response.rect, Icon::Terminal, colors.text);
                         }
                         if response.clicked() {
                             self.kanban.open = false;
+                            self.factory.open = false;
                             self.automation.open = false;
                             self.terminals.toggle(ctx, &self.prefs.cwd, self.demo);
                             self.focus_composer = !self.terminals.is_open();
@@ -86,20 +98,18 @@ impl Pui {
                             data.insert_temp(egui::Id::new("browser-toolbar-button"), response.rect)
                         });
                         if self.files.browser_open() {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.5, colors.accent),
-                                egui::StrokeKind::Inside,
-                            );
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
+                            icons::draw(ui, response.rect, Icon::Globe, colors.text);
                         }
                         if response.clicked() {
                             self.kanban.open = false;
+                            self.factory.open = false;
                             self.automation.open = false;
                             self.diff_rx = None; // explicit navigation abandons the pending review open
                             self.files.toggle_browser(ctx, &self.prefs.cwd);
                             self.inspector_panel = false;
                             self.background_tasks.open = false;
+                            self.pr_pane.close();
                         }
                         let response = icons::button(ui, Icon::Folder, "Browse workspace files");
                         #[cfg(test)]
@@ -107,20 +117,18 @@ impl Pui {
                             data.insert_temp(egui::Id::new("files-toolbar-button"), response.rect)
                         });
                         if self.files.files_open() {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.5, colors.accent),
-                                egui::StrokeKind::Inside,
-                            );
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
+                            icons::draw(ui, response.rect, Icon::Folder, colors.text);
                         }
                         if response.clicked() {
                             self.kanban.open = false;
+                            self.factory.open = false;
                             self.automation.open = false;
                             self.diff_rx = None;
                             self.files.toggle(ctx, &self.prefs.cwd);
                             self.inspector_panel = false;
                             self.background_tasks.open = false;
+                            self.pr_pane.close();
                         }
                         let response = icons::button(
                             ui,
@@ -128,19 +136,50 @@ impl Pui {
                             "Changes · current Git and recorded edits",
                         );
                         if self.inspector_panel {
-                            ui.painter().rect_filled(response.rect, 7, colors.accent_bg);
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
                             icons::draw(ui, response.rect, Icon::File, colors.text);
                         }
                         if response.clicked() {
                             self.kanban.open = false;
+                            self.factory.open = false;
                             self.automation.open = false;
                             self.files.close();
                             self.background_tasks.open = false;
+                            self.pr_pane.close();
                             self.inspector_panel = !self.inspector_panel;
                             self.prefs.hide_inspector = false;
                             if self.inspector_panel {
                                 self.changes.invalidate();
                                 self.refresh_workspace();
+                            }
+                        }
+                        let active_pr = self.active_bound_pr().map(|b| (b.number, b.auto_fix));
+                        let pr_tip = match active_pr {
+                            Some((num, true)) => format!("Pull request · #{num} · Auto-fix ON"),
+                            Some((num, false)) => format!("Pull request · #{num}"),
+                            None => "Pull request".into(),
+                        };
+                        let response = icons::button(ui, Icon::Branch, &pr_tip);
+                        if self.pr_pane.open {
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
+                            icons::draw(ui, response.rect, Icon::Branch, colors.text);
+                        } else if active_pr.is_some_and(|(_, auto)| auto) {
+                            ui.painter().circle_filled(
+                                response.rect.right_top() + egui::vec2(-5.0, 5.0),
+                                3.0,
+                                colors.accent,
+                            );
+                        }
+                        if response.clicked() {
+                            self.kanban.open = false;
+                            self.automation.open = false;
+                            self.files.close();
+                            self.inspector_panel = false;
+                            self.background_tasks.open = false;
+                            self.background_tasks.expanded = false;
+                            self.pr_pane.open = !self.pr_pane.open;
+                            if !self.pr_pane.open {
+                                self.pr_pane.expanded = false;
                             }
                         }
                         let (bg_running, bg_finished) = self.active_background_counts();
@@ -153,14 +192,13 @@ impl Pui {
                         };
                         let response = icons::button(ui, Icon::Agents, &bg_tip);
                         if self.background_tasks.open {
-                            ui.painter().rect_filled(response.rect, 7, colors.accent_bg);
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
                             icons::draw(ui, response.rect, Icon::Agents, colors.text);
                         } else if bg_running > 0 {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.5, colors.accent),
-                                egui::StrokeKind::Inside,
+                            ui.painter().circle_filled(
+                                response.rect.right_top() + egui::vec2(-5.0, 5.0),
+                                3.0,
+                                colors.accent,
                             );
                         }
                         if response.clicked() {
@@ -168,6 +206,7 @@ impl Pui {
                             self.automation.open = false;
                             self.files.close();
                             self.inspector_panel = false;
+                            self.pr_pane.close();
                             self.background_tasks.open = !self.background_tasks.open;
                             if !self.background_tasks.open {
                                 self.background_tasks.expanded = false;
@@ -176,15 +215,12 @@ impl Pui {
                         let active = !self.prefs.hide_inspector
                             && !self.inspector_panel
                             && !self.background_tasks.open
+                            && !self.pr_pane.open
                             && !self.files.is_open();
                         let response = icons::button(ui, Icon::Details, "Session details · ⌘I");
                         if active {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.0, colors.hover),
-                                egui::StrokeKind::Inside,
-                            );
+                            ui.painter().rect_filled(response.rect, 7, colors.hover);
+                            icons::draw(ui, response.rect, Icon::Details, colors.text);
                         }
                         if response.clicked() {
                             self.kanban.open = false;
@@ -199,6 +235,9 @@ impl Pui {
                                 self.background_tasks.open = false;
                                 self.background_tasks.expanded = false;
                                 self.prefs.hide_inspector = false;
+                            } else if self.pr_pane.open {
+                                self.pr_pane.close();
+                                self.prefs.hide_inspector = false;
                             } else {
                                 self.prefs.hide_inspector = !self.prefs.hide_inspector;
                             }
@@ -210,6 +249,7 @@ impl Pui {
         if let Some(button) = notifications_button {
             self.notifications_popup(&button);
         }
+        self.split_view_picker_popup(ctx);
     }
 
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
@@ -262,6 +302,23 @@ impl Pui {
                             .to_owned();
                         let connectors = load_mcp_connectors(&self.prefs.cwd, &self.state.diagnostics);
                         let (active_bg_count, finished_bg_count) = self.active_background_counts();
+                        let bound_pr_summary = self.active_bound_pr().map(|b| {
+                            (
+                                format!("#{}", b.number),
+                                b.repo.clone(),
+                                b.auto_fix,
+                                b.detail.as_ref().map(|d| d.state.label().to_owned()),
+                            )
+                        });
+                        let jira_summary = if let Some(first) = self.jira.tickets.first() {
+                            if self.jira.tickets.len() == 1 {
+                                first.key.clone()
+                            } else {
+                                format!("{} (+{})", first.key, self.jira.tickets.len() - 1)
+                            }
+                        } else {
+                            "—".into()
+                        };
                         let summaries = [
                             status.to_owned(),
                             crate::context::usage_summary(&self.state),
@@ -271,7 +328,15 @@ impl Pui {
                                 self.outputs.len()
                             }
                             .to_string(),
-                            if self.demo { "4" } else { "—" }.into(),
+                            if let Some((ref num, _, _, _)) = bound_pr_summary {
+                                num.clone()
+                            } else if !self.pulls.links.is_empty() {
+                                self.pulls.links.len().to_string()
+                            } else if self.demo {
+                                "4".into()
+                            } else {
+                                "—".into()
+                            },
                             self.workspace.files.len().to_string(),
                             connectors.len().to_string(),
                             if active_bg_count > 0 {
@@ -281,6 +346,7 @@ impl Pui {
                             } else {
                                 "Idle".into()
                             },
+                            jira_summary,
                         ];
                         let mut layout = std::mem::take(&mut self.prefs.cards);
                         let original_hidden = layout.hidden.clone();
@@ -289,6 +355,7 @@ impl Pui {
                                 Card::Context,
                                 Card::Connectors,
                                 Card::Pulls,
+                                Card::Jira,
                                 Card::Changes,
                                 Card::BackgroundTasks,
                             ]);
@@ -297,14 +364,37 @@ impl Pui {
                         if workflow_id.is_none() {
                             layout.hidden.insert(Card::Workflow);
                         }
-                        let header_action = workflow_id
-                            .as_ref()
-                            .map(|_| (Card::Workflow, "Open"))
-                            .or_else(|| {
-                                (active_bg_count > 0 || finished_bg_count > 0)
-                                    .then_some((Card::BackgroundTasks, "Open"))
-                            });
-                        let action = inspector::stack(
+                        let outputs_empty = if task.is_some() {
+                            task_outputs.is_empty()
+                        } else {
+                            self.outputs.is_empty()
+                        };
+                        let pulls_empty =
+                            bound_pr_summary.is_none() && self.pulls.links.is_empty();
+                        let jira_empty = self.jira.tickets.is_empty();
+                        let has_bg_jobs = !self.agents.active.is_empty()
+                            && !self.automation.active_chat_jobs(&self.agents.active).is_empty();
+                        let bg_empty = active_bg_count == 0
+                            && finished_bg_count == 0
+                            && !has_bg_jobs
+                            && self
+                                .inspector_workflow()
+                                .is_none_or(|t| !t.phase.active());
+                        if outputs_empty {
+                            layout.hidden.insert(Card::Outputs);
+                        }
+                        if pulls_empty {
+                            layout.hidden.insert(Card::Pulls);
+                        }
+                        if jira_empty {
+                            layout.hidden.insert(Card::Jira);
+                        }
+                        if bg_empty {
+                            layout.hidden.insert(Card::BackgroundTasks);
+                        }
+                        let mut open_pr_from_card = false;
+                        let mut refresh_bound_pr = false;
+                        let action = inspector::stack_actions(
                             ui,
                             &mut layout,
                             |card| {
@@ -320,10 +410,20 @@ impl Pui {
                                     Card::Changes => 4,
                                     Card::Connectors => 5,
                                     Card::BackgroundTasks => 6,
+                                    Card::Jira => 7,
                                 }]
                                 .clone()
                             },
-                            header_action,
+                            |card| match card {
+                                Card::Workflow if workflow_id.is_some() => Some("Open"),
+                                Card::BackgroundTasks
+                                    if active_bg_count > 0 || finished_bg_count > 0 =>
+                                {
+                                    Some("View")
+                                }
+                                Card::Pulls => Some("View"),
+                                _ => None,
+                            },
                             crate::context::usage_fraction(&self.state),
                             |ui, card| match card {
                                 Card::Workflow => self.task_workflow(ui),
@@ -582,7 +682,51 @@ impl Pui {
                                     }
                                 }
                                 Card::Pulls => {
-                                    self.pulls.show(ui);
+                                    if let Some((ref num, ref repo, auto_fix, ref state)) =
+                                        bound_pr_summary
+                                    {
+                                        ui.horizontal(|ui| {
+                                            let icon_color = match state.as_deref() {
+                                                Some("Merged") => colors.accent,
+                                                Some("Closed") => colors.red,
+                                                Some("Open") => colors.green,
+                                                Some("Draft") => colors.muted,
+                                                _ if auto_fix => colors.accent,
+                                                _ => colors.green,
+                                            };
+                                            icons::inline(ui, Icon::Branch, icon_color);
+                                            let label = match (state.as_deref(), auto_fix) {
+                                                (Some(st), true) => {
+                                                    format!("{num} · {st} · Auto-fix ON")
+                                                }
+                                                (Some(st), false) => format!("{num} · {st}"),
+                                                (None, true) => format!("{num} · Auto-fix ON"),
+                                                (None, false) => format!("{num} · {repo}"),
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(label)
+                                                            .size(11.5)
+                                                            .color(colors.text),
+                                                    )
+                                                    .truncate()
+                                                    .frame(false),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                open_pr_from_card = true;
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                    if self.pulls.show(ui) {
+                                        refresh_bound_pr = true;
+                                    }
+                                }
+                                Card::Jira => {
+                                    let _ = self.jira.show(&mut ctx.clone(), ui);
                                 }
                                 Card::Changes => self.working_tree(ui),
                                 Card::BackgroundTasks => self.background_tasks_card(ui),
@@ -593,6 +737,7 @@ impl Pui {
                                 Card::Context,
                                 Card::Connectors,
                                 Card::Pulls,
+                                Card::Jira,
                                 Card::Changes,
                                 Card::BackgroundTasks,
                             ] {
@@ -604,6 +749,16 @@ impl Pui {
                         if workflow_id.is_none() && !original_hidden.contains(&Card::Workflow) {
                             layout.hidden.remove(&Card::Workflow);
                         }
+                        for (empty, card) in [
+                            (outputs_empty, Card::Outputs),
+                            (pulls_empty, Card::Pulls),
+                            (jira_empty, Card::Jira),
+                            (bg_empty, Card::BackgroundTasks),
+                        ] {
+                            if empty && !original_hidden.contains(&card) {
+                                layout.hidden.remove(&card);
+                            }
+                        }
                         self.prefs.cards = layout;
                         if action == Some(Card::Workflow) {
                             if let Some(id) = workflow_id {
@@ -611,9 +766,14 @@ impl Pui {
                             }
                         } else if action == Some(Card::BackgroundTasks) {
                             self.open_background_tasks_panel(None, None);
+                        } else if action == Some(Card::Pulls) || open_pr_from_card {
+                            self.open_pr_pane();
                         } else if action == Some(Card::Connectors) {
                             self.settings_view.select("Resources");
                             self.settings_open = true;
+                        }
+                        if refresh_bound_pr {
+                            self.refresh_active_bound_pr();
                         }
                     });
     }
@@ -732,7 +892,7 @@ impl Pui {
             ui.label(theme::small(ui, "No MCP connectors configured."));
         } else {
             let blocked = self.connector_reconnect_blocked();
-            let mut reconnect = None;
+            let mut connector_action: Option<(String, bool)> = None;
             for conn in connectors {
                 ui.push_id(&conn.name, |ui| {
                     // Allocate the action first, from the shared right edge. A
@@ -745,15 +905,31 @@ impl Pui {
                         egui::pos2(row.right() - action_width, row.top()), row.max);
                     let reconnected = self.resource_reload.connector_reconnected(&conn.name);
                     let pending = self.resource_reload.connector_connecting(&conn.name);
-                    let action_label = if pending { "Connecting…" } else { "Reconnect" };
+                    let needs_login = !reconnected
+                        && conn
+                            .error
+                            .as_deref()
+                            .is_some_and(resource_reload::connector_needs_login);
+                    let action_label = if pending {
+                        "Connecting…"
+                    } else if needs_login {
+                        "Sign in"
+                    } else {
+                        "Reconnect"
+                    };
+                    let tip = if needs_login {
+                        "Sign in to this OAuth MCP connector in your browser (/mcp login) without restarting the chat."
+                    } else {
+                        "Reconnect only this connector without restarting the chat. Active requests using it may fail; configuration is not reloaded."
+                    };
                     let action = ui.scope_builder(egui::UiBuilder::new().max_rect(action_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
                         ui.add_enabled(blocked.is_none(),
                             egui::Button::new(RichText::new(action_label).size(10.5)
                                 .color(if conn.error.is_some() && !reconnected { colors.amber } else { colors.muted }))
                                 .frame(false))
-                    }).inner.on_hover_text(blocked.unwrap_or("Reconnect only this connector without restarting the chat. Active requests using it may fail; configuration is not reloaded."))
+                    }).inner.on_hover_text(blocked.unwrap_or(tip))
                         .on_disabled_hover_text(blocked.unwrap_or("Reconnect unavailable."));
-                    if action.clicked() { reconnect = Some(conn.name.clone()); }
+                    if action.clicked() { connector_action = Some((conn.name.clone(), needs_login)); }
                     let dot_center = row.left_center() + egui::vec2(4.0, 0.0);
                     ui.painter().circle_filled(dot_center, 3.0,
                         if pending || (conn.error.is_some() && !reconnected) { colors.amber } else if self.connected { colors.green } else { colors.dim });
@@ -777,8 +953,12 @@ impl Pui {
                     });
                 });
             }
-            if let Some(name) = reconnect {
-                self.request_connector_reconnect(&name);
+            if let Some((name, login)) = connector_action {
+                if login {
+                    self.request_connector_login(&name);
+                } else {
+                    self.request_connector_reconnect(&name);
+                }
             }
             ui.label(theme::small(ui, "Reconnect affects one connector, not the chat. Use /reload when idle to load configuration changes."));
         }
@@ -854,17 +1034,7 @@ impl Pui {
                                     }
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    egui::Frame::new()
-                                        .fill(colors.accent.gamma_multiply(0.14))
-                                        .corner_radius(99)
-                                        .inner_margin(egui::Margin::symmetric(8, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("Auto · Worktree")
-                                                    .size(10.0)
-                                                    .color(colors.accent),
-                                            );
-                                        });
+                                    let _ = theme::badge(ui, "Auto · Worktree", colors.accent);
                                 });
                             });
                         });
@@ -888,7 +1058,17 @@ impl Pui {
                             ui.add_space(padding);
                             ui.vertical(|ui| {
                                 ui.set_width(width);
+                                if !self.state.messages.is_empty()
+                                    || !self.state.pending_messages.is_empty()
+                                {
+                                    self.parallel_attempts_card(ui, ctx);
+                                    if self.has_active_parallel_group() {
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                                self.turn_ux_strip(ui, ctx);
                                 self.composer(ui, ctx);
+                                self.finish_composer_review_comments();
                             });
                         });
                     });
@@ -955,7 +1135,12 @@ impl Pui {
                                 ui.add_space(pad);
                                 ui.vertical(|ui| {
                                     ui.set_width((width - pad * 2.0).max(180.0));
-                                    self.welcome(ui);
+                                    if self.has_active_parallel_group() {
+                                        ui.add_space(20.0);
+                                        self.parallel_attempts_card(ui, ctx);
+                                    } else {
+                                        self.welcome(ui);
+                                    }
                                 });
                             });
                         });
@@ -1014,6 +1199,25 @@ impl Pui {
                                 .open_visual_html(ctx, &self.prefs.cwd, &id, &title, &html);
                             self.settings_open = false;
                             self.inspector_panel = false;
+                            self.background_tasks.open = false;
+                            self.pr_pane.close();
+                        }
+                        crate::transcript::TranscriptAction::OpenWorkflow(id) => {
+                            self.settings_open = false;
+                            if self.background_tasks.workflows.iter().any(|w| w.id == id)
+                                || id.starts_with("wf-")
+                            {
+                                self.open_background_tasks_panel(None, None);
+                            } else {
+                                self.open_task_from_board(id, None);
+                            }
+                        }
+                        crate::transcript::TranscriptAction::OpenAgent(id) => {
+                            self.settings_open = false;
+                            self.view_agent(&id);
+                        }
+                        crate::transcript::TranscriptAction::RunInTerminal(command) => {
+                            self.run_in_terminal(ctx, &command);
                         }
                     }
                     ctx.request_repaint();
@@ -1439,10 +1643,16 @@ mod tests {
             collect_texts(&clipped.shape, &mut texts);
         }
         assert!(
-            texts
+            !texts
                 .iter()
-                .any(|(t, _)| t == "No active background tasks."),
-            "foreground tools should not populate Background tasks: {texts:?}"
+                .any(|(t, _)| t == "Background tasks" || t == "No active background tasks."),
+            "empty Background tasks card must stay hidden when only foreground tools ran: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|(t, _)| t == "Pull requests" || t == "No pull request links in this chat."),
+            "empty Pull requests card must stay hidden: {texts:?}"
         );
         assert!(
             !texts

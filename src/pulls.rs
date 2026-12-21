@@ -162,7 +162,7 @@ fn shared_cache(ctx: &egui::Context) -> SharedCache {
     })
 }
 
-fn parse_url(url: &str) -> Option<Pull> {
+pub fn parse_url(url: &str) -> Option<Pull> {
     let rest = url
         .strip_prefix("https://github.com/")
         .or_else(|| url.strip_prefix("https://www.github.com/"))?;
@@ -284,11 +284,35 @@ impl Pulls {
         links
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    /// Injects a freshly fetched status (e.g. from `pr_pane`) into the shared
+    /// cache and immediate view so inline chat capsules and the Pull requests card
+    /// update on the same frame without waiting for the next 30s background poll.
+    pub fn record_external_status(&mut self, ctx: &egui::Context, url: &str, status: Status) {
+        let Some(pull) = parse_url(url) else {
+            return;
+        };
+        let key = pull.url;
+        let now = chrono::Utc::now().timestamp_millis();
+        let cache = self.cache.get_or_insert_with(|| shared_cache(ctx)).clone();
+        let merged_status = {
+            let mut cached = cache.lock().unwrap();
+            cached.record(key.clone(), status.clone(), now);
+            cached
+                .entries
+                .get(&key)
+                .map(|e| e.status.clone())
+                .unwrap_or(status)
+        };
+        self.results.insert(key, merged_status);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("pull-status-cache"), self.results.clone()));
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
         let colors = theme::palette(ui.ctx());
+        let mut refreshed = false;
         if self.links.is_empty() {
             ui.label(theme::small(ui, "No pull request links in this chat."));
-            return;
+            return false;
         }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -339,15 +363,17 @@ impl Pulls {
                 };
                 ui.label(theme::small(ui, summary).size(10.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::labeled_button(ui, Icon::Refresh, "Refresh", true).clicked()
-                        && let Some(cache) = &self.cache
-                    {
-                        cache.lock().unwrap().refresh(&self.links);
-                        ui.ctx().request_repaint();
+                    if icons::labeled_button(ui, Icon::Refresh, "Refresh", true).clicked() {
+                        refreshed = true;
+                        if let Some(cache) = &self.cache {
+                            cache.lock().unwrap().refresh(&self.links);
+                            ui.ctx().request_repaint();
+                        }
                     }
                 });
             });
         });
+        refreshed
     }
 }
 

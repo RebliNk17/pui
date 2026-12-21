@@ -317,14 +317,6 @@ fn row(
             if response.hovered() || response.has_focus() {
                 ui.painter().rect_filled(rect, 5, colors.hover);
             }
-            if response.has_focus() {
-                ui.painter().rect_stroke(
-                    rect,
-                    5,
-                    Stroke::new(1.0, colors.accent),
-                    egui::StrokeKind::Inside,
-                );
-            }
             if selected {
                 let center = rect.left_center() + egui::vec2(12.0, 0.0);
                 ui.painter().add(egui::Shape::line(
@@ -499,12 +491,9 @@ pub(super) fn show(app: &mut Pui, ui: &mut egui::Ui) -> egui::Response {
         state.child = true;
         state.focus = true;
     }
-    ui.painter().rect_stroke(
-        view.rect,
-        6,
-        Stroke::new(1.0, theme::palette(&ctx).accent),
-        egui::StrokeKind::Inside,
-    );
+    ui.painter()
+        .rect_filled(view.rect, 6, theme::palette(&ctx).hover);
+    icons::draw(ui, view.rect, Icon::Sliders, theme::palette(&ctx).text);
     let mut anchor = None;
     let previous_child = ctx.memory(|memory| memory.area_rect(id().with("child")));
     let moving_to_child = state.page.is_some()

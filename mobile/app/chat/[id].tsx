@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  BackHandler,
   FlatList,
   Keyboard,
   KeyboardAvoidingView,
@@ -31,7 +32,12 @@ import { usePui } from '../../src/store/connectionStore';
 import { usePreferences } from '../../src/store/preferencesStore';
 import { usePalette } from '../../src/theme/colors';
 import { findMatchingEntryIndices } from '../../src/utils/search';
-import { childrenOfSession } from '../../src/utils/sessions';
+import {
+  collectChatGalleryImages,
+  type GalleryImage,
+  isImageFilePath,
+} from '../../src/utils/imageZoom';
+import { descendantsOfSession } from '../../src/utils/sessions';
 import { groupTranscript } from '../../src/utils/transcript';
 
 type Tab = 'chat' | 'artifacts' | 'files' | 'changes';
@@ -49,6 +55,8 @@ export default function ChatScreen() {
     getHostInfoForHost,
     clientOrigin,
     loadSessionDetail: loadSessionDetailFromStore,
+    sendMessage: sendMessageFromStore,
+    removeQueuedMessage: removeQueuedMessageFromStore,
     setActiveChatPath,
     pendingShare,
     setPendingShare,
@@ -71,7 +79,10 @@ export default function ChatScreen() {
   const detail = detailsByPath[sessionPath];
   const [tab, setTab] = useState<Tab>('chat');
   const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
-  const [previewImage, setPreviewImage] = useState<{ uri: string; title?: string } | null>(null);
+  const [previewGallery, setPreviewGallery] = useState<{
+    images: GalleryImage[];
+    initialIndex: number;
+  } | null>(null);
   const [fileToOpen, setFileToOpen] = useState<string | null>(null);
   const [usageOpen, setUsageOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -150,7 +161,7 @@ export default function ChatScreen() {
     [detail?.messages],
   );
   const childAgents = useMemo(
-    () => childrenOfSession(sessions, sessionPath),
+    () => descendantsOfSession(sessions, sessionPath),
     [sessions, sessionPath],
   );
   const findMatches = useMemo(
@@ -194,10 +205,76 @@ export default function ChatScreen() {
     { key: 'bypassPermissions', label: 'Bypass' },
   ];
 
+  const resolveChatImageUri = useCallback(
+    (src: string): string | null => {
+      const trimmed = src.trim();
+      if (!trimmed) return null;
+      if (/^(https?:\/\/|data:image\/)/i.test(trimmed)) return trimmed;
+      if (!transport) return null;
+      return transport.getRawFileUrl(cwd, trimmed);
+    },
+    [transport, cwd],
+  );
+
+  const chatGallery = useMemo(
+    () => collectChatGalleryImages(detail?.messages ?? [], resolveChatImageUri),
+    [detail?.messages, resolveChatImageUri],
+  );
+
+  const openGalleryImage = useCallback(
+    (uri: string, imgTitle?: string) => {
+      const idx = chatGallery.findIndex((item) => item.uri === uri);
+      if (idx >= 0) {
+        setPreviewGallery({ images: chatGallery, initialIndex: idx });
+      } else {
+        setPreviewGallery({ images: [{ uri, title: imgTitle }], initialIndex: 0 });
+      }
+    },
+    [chatGallery],
+  );
+
   const openFileInTree = (target: string) => {
+    if (transport && isImageFilePath(target)) {
+      const label = target.split('/').pop() || target;
+      openGalleryImage(transport.getRawFileUrl(cwd, target), label);
+      return;
+    }
     setFileToOpen(target);
     setTab('files');
   };
+
+  const handleNavigateBack = useCallback((): boolean => {
+    if (previewGallery) {
+      setPreviewGallery(null);
+      return true;
+    }
+    if (menuOpen) {
+      setMenuOpen(false);
+      return true;
+    }
+    if (usageOpen) {
+      setUsageOpen(false);
+      return true;
+    }
+    if (tab !== 'chat') {
+      setFileToOpen(null);
+      setTab('chat');
+      return true;
+    }
+    if (findOpen) {
+      setFindOpen(false);
+      setFindQuery('');
+      return true;
+    }
+    return false;
+  }, [previewGallery, menuOpen, usageOpen, tab, findOpen]);
+
+  // Intercept Android swipe-back / hardware back so leaving Files/Artifacts/Changes
+  // returns to the chat that opened them instead of popping all the way to the chat list.
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', handleNavigateBack);
+    return () => sub.remove();
+  }, [handleNavigateBack]);
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}>
@@ -210,9 +287,7 @@ export default function ChatScreen() {
       >
         <Pressable
           onPress={() => {
-            if (tab !== 'chat') {
-              setTab('chat');
-            } else {
+            if (!handleNavigateBack()) {
               router.back();
             }
           }}
@@ -231,7 +306,7 @@ export default function ChatScreen() {
             </Text>
           </View>
           <Text numberOfLines={1} style={[styles.subText, { color: colors.muted }]}>
-            {projectLabel}
+            {summary?.parent_session ? `Subagent · ${projectLabel}` : projectLabel}
             {tab !== 'chat'
               ? ` · ${tab === 'artifacts' ? 'Artifacts' : tab === 'files' ? 'Files' : 'Changes'}`
               : detail?.busy
@@ -397,7 +472,7 @@ export default function ChatScreen() {
                           hasRunning={item.hasRunning}
                           hasError={item.hasError}
                           verbose={verbose}
-                          onOpenImage={(uri, imgTitle) => setPreviewImage({ uri, title: imgTitle })}
+                          onOpenImage={openGalleryImage}
                         />
                       );
                     }
@@ -406,8 +481,9 @@ export default function ChatScreen() {
                         <MessageBubble
                           message={item.message}
                           highlighted={isHit}
-                          onOpenImage={(uri, imgTitle) => setPreviewImage({ uri, title: imgTitle })}
+                          onOpenImage={openGalleryImage}
                           onOpenFileTarget={openFileInTree}
+                          resolveImageUri={resolveChatImageUri}
                         />
                       );
                     }
@@ -416,8 +492,9 @@ export default function ChatScreen() {
                         message={item.message}
                         inlineTools={item.inlineTools}
                         highlighted={isHit}
-                        onOpenImage={(uri, imgTitle) => setPreviewImage({ uri, title: imgTitle })}
+                        onOpenImage={openGalleryImage}
                         onOpenFileTarget={openFileInTree}
+                        resolveImageUri={resolveChatImageUri}
                       />
                     );
                   }}
@@ -502,26 +579,22 @@ export default function ChatScreen() {
               models={detail?.models ?? []}
               slashCommands={slashCommands.length > 0 ? slashCommands : (detail?.commands ?? [])}
               waitingMessages={detail?.waiting_messages ?? []}
-              onRemoveQueued={async (index) => {
-                await transport?.removeQueuedMessage(sessionPath, index);
-                setTimeout(() => void loadSessionDetail(sessionPath).catch(() => {}), 150);
-              }}
+              onRemoveQueued={(index) =>
+                removeQueuedMessageFromStore(sessionPath, resolvedHostId, index)
+              }
               onSteerQueued={async (index) => {
                 await transport?.steerQueuedMessage(sessionPath, index);
                 setTimeout(() => void loadSessionDetail(sessionPath).catch(() => {}), 150);
               }}
               onFetchFileMentions={fetchMentions}
-              onSend={async (text, images, mode) => {
-                if (!transport) return;
-                await transport.sendMessage({
-                  path: sessionPath,
+              onSend={(text, images, mode) =>
+                sendMessageFromStore(sessionPath, resolvedHostId, {
                   text,
                   images,
                   mode,
                   origin: clientOrigin(),
-                });
-                setTimeout(() => void loadSessionDetail(sessionPath).catch(() => {}), 180);
-              }}
+                })
+              }
               onAbort={async () => {
                 await transport?.abortSession(sessionPath);
               }}
@@ -551,7 +624,7 @@ export default function ChatScreen() {
               onLocalCommand={(name) => {
                 if (name === 'files') setTab('files');
               }}
-              onPreviewImage={(uri, imgTitle) => setPreviewImage({ uri, title: imgTitle })}
+              onPreviewImage={openGalleryImage}
             />
           </>
         ) : tab === 'artifacts' ? (
@@ -559,7 +632,7 @@ export default function ChatScreen() {
             cwd={cwd}
             artifacts={artifacts}
             transport={transport}
-            onOpenImage={(uri, imgTitle) => setPreviewImage({ uri, title: imgTitle })}
+            onOpenImage={openGalleryImage}
             onOpenFile={openFileInTree}
           />
         ) : tab === 'files' ? (
@@ -567,7 +640,15 @@ export default function ChatScreen() {
             cwd={cwd}
             transport={transport}
             initialFilePath={fileToOpen}
-            onOpenImage={(uri, imgTitle) => setPreviewImage({ uri, title: imgTitle })}
+            onOpenImage={openGalleryImage}
+            onCloseDirectFile={
+              fileToOpen
+                ? () => {
+                    setFileToOpen(null);
+                    setTab('chat');
+                  }
+                : undefined
+            }
           />
         ) : (
           <ChangesView cwd={cwd} transport={transport} onAskPi={prefillInChat} />
@@ -709,9 +790,9 @@ export default function ChatScreen() {
       />
 
       <ImageModal
-        uri={previewImage?.uri ?? null}
-        title={previewImage?.title}
-        onClose={() => setPreviewImage(null)}
+        images={previewGallery?.images}
+        initialIndex={previewGallery?.initialIndex}
+        onClose={() => setPreviewGallery(null)}
       />
     </SafeAreaView>
   );

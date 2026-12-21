@@ -88,6 +88,7 @@ pub(super) struct SavedLayout {
     open: bool,
     expanded: bool,
     browser_mode: bool,
+    auto_verify: bool,
     selected: Option<PathBuf>,
     selected_url: Option<String>,
     paths: Vec<PathBuf>,
@@ -304,6 +305,7 @@ impl Browser {
                 open: self.open,
                 expanded: self.expanded,
                 browser_mode: self.browser_mode,
+                auto_verify: self.web.auto_verify(),
                 ..saved.clone()
             };
         }
@@ -312,6 +314,7 @@ impl Browser {
             open: self.open,
             expanded: self.expanded,
             browser_mode: self.browser_mode,
+            auto_verify: self.web.auto_verify(),
             selected: self.selected.clone().filter(|p| !is_virtual(p)),
             selected_url: self
                 .selected_url
@@ -359,6 +362,7 @@ impl Browser {
         self.open = saved.open;
         self.expanded = saved.expanded;
         self.browser_mode = saved.browser_mode;
+        self.web.set_auto_verify(saved.auto_verify);
         self.restored = pending.then_some(saved);
     }
 
@@ -419,6 +423,77 @@ impl Browser {
         self.open && self.browser_mode
     }
 
+    pub(super) fn active_browser_key(&self) -> Option<&str> {
+        self.browser_open()
+            .then_some(self.selected_url.as_deref())
+            .flatten()
+    }
+
+    pub(super) fn web(&self) -> &super::webview::BrowserView {
+        &self.web
+    }
+
+    pub(super) fn web_mut(&mut self) -> &mut super::webview::BrowserView {
+        &mut self.web
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.web.stop_dev_server();
+    }
+
+    pub(super) fn on_user_turn_submitted(&mut self, messages: &[protocol::Message]) {
+        self.web.on_user_turn_submitted(messages);
+    }
+
+    pub(super) fn on_agent_turn_start(&mut self, messages: &[protocol::Message]) {
+        self.web.on_agent_turn_start(messages);
+    }
+
+    pub(super) fn on_agent_turn_settled(&mut self, messages: &[protocol::Message]) {
+        if !self.browser_open() {
+            return;
+        }
+        let Some(key) = self.selected_url.clone() else {
+            return;
+        };
+        let live = self.web.location(&key).unwrap_or_else(|| key.clone());
+        if super::webview::local_preview_url(&live) || super::webview::local_preview_url(&key) {
+            self.web.on_agent_turn_settled(&key, messages);
+        }
+    }
+
+    pub(super) fn auto_verify_pending(&self) -> bool {
+        self.web.auto_verify_pending()
+    }
+
+    pub(super) fn take_ready_auto_verify(&mut self) -> Option<String> {
+        self.web.poll_auto_verify()
+    }
+
+    fn navigate_ready_dev_server(&mut self, ctx: &egui::Context, url: &str) {
+        if !super::webview::local_preview_url(url) {
+            return;
+        }
+        let root = self.root.clone();
+        if cfg!(target_os = "macos") {
+            let _ = self.open_target(ctx, &root, url);
+        } else {
+            if !self.urls.iter().any(|u| u == url) {
+                if self.urls.len() >= MAX_TABS {
+                    let old = self.urls.remove(0);
+                    self.web.close(&old);
+                }
+                self.urls.push(url.to_owned());
+            }
+            self.open = true;
+            self.browser_mode = true;
+            self.selected_url = Some(url.to_owned());
+            self.address = url.to_owned();
+            self.address_error = None;
+        }
+        self.web.navigate_existing(url, url);
+    }
+
     pub(super) fn navigation_target(&self) -> Option<String> {
         if self.browser_mode {
             self.selected_url.clone()
@@ -427,6 +502,34 @@ impl Browser {
                 .as_ref()
                 .map(|path| path.display().to_string())
         }
+    }
+
+    /// Returns `(display_label, path, optional_bounded_text)` for the active open file tab.
+    pub(super) fn active_file_context(
+        &self,
+        workspace_root: &Path,
+    ) -> Option<(String, PathBuf, Option<String>)> {
+        let selected_path = if !self.browser_mode {
+            self.selected
+                .as_ref()
+                .or_else(|| self.tabs.last().map(|tab| &tab.path))
+        } else {
+            self.tabs.last().map(|tab| &tab.path)
+        }?;
+        let display = selected_path
+            .strip_prefix(workspace_root)
+            .unwrap_or(selected_path)
+            .display()
+            .to_string();
+        let tab = self.tabs.iter().find(|t| &t.path == selected_path);
+        let excerpt = tab.and_then(|t| match &t.content {
+            Some(Ok(Content::Text(text))) => {
+                let bounded: String = text.chars().take(20_000).collect();
+                Some(bounded)
+            }
+            _ => None,
+        });
+        Some((display, selected_path.clone(), excerpt))
     }
 
     pub(super) fn focused(&self, ctx: &egui::Context) -> bool {
@@ -550,6 +653,7 @@ impl Browser {
         if !self.directories.contains_key(root) {
             self.load_directory(ctx, root.to_path_buf());
         }
+        self.web.sync_dev_workspace(root);
     }
 
     fn load_directory(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -910,7 +1014,10 @@ impl Browser {
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(ready_url) = self.web.poll_dev_server() {
+            self.navigate_ready_dev_server(ctx, &ready_url);
+        }
         if self.browser_mode
             && let Some(location) = self.web.take_location()
             && self
@@ -946,13 +1053,16 @@ impl Browser {
         tables: &mut TableHeaders,
     ) -> bool {
         if !self.open {
+            if let Some(ready_url) = self.web.poll_dev_server() {
+                self.navigate_ready_dev_server(ctx, &ready_url);
+            }
             return false;
         }
         if self.root == root {
             self.activate_restored_tabs(ctx);
         }
         self.workspace(ctx, root);
-        self.poll();
+        self.poll(ctx);
         let colors = theme::palette(ctx);
         let expanded = self.expanded;
         if expanded {
@@ -990,7 +1100,7 @@ impl Browser {
             self.activate_restored_tabs(ui.ctx());
         }
         self.workspace(ui.ctx(), root);
-        self.poll();
+        self.poll(ui.ctx());
         #[cfg(test)]
         ui.ctx()
             .data_mut(|data| data.insert_temp(egui::Id::new("btw-workspace-rect"), ui.max_rect()));
@@ -1235,6 +1345,7 @@ impl Browser {
                     return;
                 }
             } else {
+                self.web.show_dev_logs(ui);
                 ui.vertical_centered(|ui| {
                     ui.add_space((ui.available_height() * 0.30).max(24.0));
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
@@ -1627,7 +1738,7 @@ impl Pui {
         true
     }
 
-    fn present_preview(&mut self, target: &str) -> Result<(), String> {
+    pub(super) fn present_preview(&mut self, target: &str) -> Result<(), String> {
         self.files.open_target(&self.ctx, &self.prefs.cwd, target)?;
         self.settings_open = false;
         self.inspector_panel = false;
@@ -1659,11 +1770,22 @@ impl Pui {
 
     pub(super) fn process_open_links(&mut self, ctx: &egui::Context) {
         // Keep remote web links with the OS/default browser. Only local
-        // development previews and files are captured by the docked viewer.
+        // development previews, files, and internal terminal/session deep links
+        // are captured by Pui.
         let mut targets: Vec<(String, Option<usize>)> = Vec::new();
+        let mut terminal_tabs: Vec<String> = Vec::new();
+        let mut agent_links: Vec<String> = Vec::new();
         ctx.output_mut(|output| {
             output.commands.retain(|command| {
                 if let egui::OutputCommand::OpenUrl(url) = command {
+                    if let Some(tab_id) = crate::markdown::parse_terminal_link(&url.url) {
+                        terminal_tabs.push(tab_id.to_owned());
+                        return false;
+                    }
+                    if let Some(agent_id) = crate::markdown::parse_agent_link(&url.url) {
+                        agent_links.push(agent_id.to_owned());
+                        return false;
+                    }
                     if cfg!(target_os = "macos") && super::webview::local_preview_url(&url.url) {
                         targets.push((url.url.clone(), None));
                         return false;
@@ -1698,6 +1820,23 @@ impl Pui {
                 true
             })
         });
+        for tab_id in terminal_tabs {
+            if self.terminals.focus_tab_by_id(ctx, &tab_id) {
+                self.settings_open = false;
+            } else {
+                self.state.notice = Some(format!("Terminal tab '{tab_id}' is no longer open."));
+            }
+            ctx.request_repaint();
+        }
+        for agent_id in agent_links {
+            if self.agents.nodes.contains_key(&agent_id) {
+                self.settings_open = false;
+                self.view_agent(&agent_id);
+            } else {
+                self.state.notice = Some(format!("Session '{agent_id}' is no longer open."));
+            }
+            ctx.request_repaint();
+        }
         for (target, line) in targets {
             let result = if let Some(line_num) = line {
                 let candidate = Path::new(&target);

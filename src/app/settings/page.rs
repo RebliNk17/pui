@@ -16,19 +16,29 @@ enum Page {
     Models,
     Providers,
     Resources,
+    Marketplace,
+    Hooks,
+    Memory,
+    Personas,
+    Insights,
     Remote,
 }
 impl Page {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 14] = [
         Self::General,
         Self::Appearance,
         Self::Notifications,
         Self::Shortcuts,
         Self::Remote,
         Self::Permissions,
+        Self::Hooks,
+        Self::Memory,
+        Self::Personas,
+        Self::Insights,
         Self::Providers,
         Self::Models,
         Self::Resources,
+        Self::Marketplace,
     ];
     fn title(self) -> &'static str {
         match self {
@@ -37,9 +47,14 @@ impl Page {
             Self::Notifications => "Notifications",
             Self::Shortcuts => "Keyboard shortcuts",
             Self::Permissions => "Permissions",
+            Self::Hooks => "Hooks",
+            Self::Memory => "Memory",
+            Self::Personas => "Personas",
+            Self::Insights => "Insights",
             Self::Models => "Models",
             Self::Providers => "Providers",
             Self::Resources => "Resources",
+            Self::Marketplace => "Marketplace",
             Self::Remote => "Remote & Mobile",
         }
     }
@@ -50,16 +65,31 @@ impl Page {
             Self::Notifications => "Choose how agents let you know their work is finished.",
             Self::Shortcuts => "Shortcuts available across Pui.",
             Self::Permissions => "Choose what your agent can do without asking.",
+            Self::Hooks => {
+                "Deterministic shell hooks triggered on PreToolUse, PostToolUse, Stop, and prompt lifecycle events."
+            }
+            Self::Memory => {
+                "Learned preferences, repo gotchas, and build/test conventions persisted across sessions."
+            }
+            Self::Personas => {
+                "Reusable subagent personas loaded from .claude/agents/*.md and .pi/agents/*.md."
+            }
+            Self::Insights => {
+                "Spend, prompt cache efficiency, tool failure hotspots, and 1-click friction fixes."
+            }
             Self::Models => "Defaults for new chats and the models Pi provides.",
             Self::Providers => "Connected model providers, managed by Pi.",
             Self::Resources => "Manage skills, MCP servers, extensions and Pi packages.",
+            Self::Marketplace => {
+                "Discover and 1-click install curated MCP servers, skills, hook packs, and agent personas."
+            }
             Self::Remote => "Connect Pui Mobile on Android (and iOS) to this host over Tailscale.",
         }
     }
     fn keywords(self) -> &'static str {
         match self {
             Self::General => {
-                "steer queue messages enter context compact tokens worker concurrency updates auto check download install"
+                "steer queue messages enter autocomplete ghost text suggestions context compact tokens worker concurrency worktrees stale cleanup updates auto check download install"
             }
             Self::Appearance => {
                 "layout sidebar inspector scale zoom reset dark light theme color styles midnight ivory forest sage plum rose classic neutral"
@@ -68,7 +98,19 @@ impl Page {
                 "sound completion alerts desktop macos permission notification test"
             }
             Self::Shortcuts => "keyboard shortcuts keys command control enter escape",
-            Self::Permissions => "manual auto accept edits plan dont ask classifier safety tools",
+            Self::Permissions => {
+                "manual auto accept edits plan dont ask classifier safety tools sandbox seatbelt local strict network rules allow deny fallback approval"
+            }
+            Self::Hooks => {
+                "hooks pretooluse posttooluse stop sessionstart userpromptsubmit rustfmt prettier automation guard"
+            }
+            Self::Memory => "memory auto remember preferences gotchas agents.md learned pin export",
+            Self::Personas => {
+                "personas subagents profiles claude agents security auditor reviewer test writer"
+            }
+            Self::Insights => {
+                "insights analytics friction spend tokens cache hit rate tool failures dashboard"
+            }
             Self::Models => "model reasoning effort thinking pricing context provider",
             Self::Providers => {
                 "provider authentication login credentials catalog claude code subscription anthropic openai compatible endpoint local ollama lm studio vllm discover models"
@@ -76,8 +118,11 @@ impl Page {
             Self::Resources => {
                 "skills mcp servers extensions packages install remove prompts templates themes plugins"
             }
+            Self::Marketplace => {
+                "marketplace catalog install mcp atlassian linear sentry playwright skills hooks personas"
+            }
             Self::Remote => {
-                "remote mobile android ios phone tailscale qr pairing token websocket server cloud"
+                "remote mobile android ios phone tailscale qr pairing token websocket server cloud teleport"
             }
         }
     }
@@ -88,9 +133,14 @@ impl Page {
             Self::Notifications => Icon::Bell,
             Self::Shortcuts => Icon::Command,
             Self::Permissions => Icon::Shield,
+            Self::Hooks => Icon::Terminal,
+            Self::Memory => Icon::Details,
+            Self::Personas => Icon::Agents,
+            Self::Insights => Icon::Inspect,
             Self::Models => Icon::Code,
             Self::Providers => Icon::Branch,
             Self::Resources => Icon::Code,
+            Self::Marketplace => Icon::Globe,
             Self::Remote => Icon::Phone,
         }
     }
@@ -123,6 +173,16 @@ pub(in crate::app) fn search_entries() -> Vec<SearchEntry> {
             "steer queue delivery enter",
         ),
         (
+            "Status line command",
+            "General",
+            "composer rail statusline custom shell command git status",
+        ),
+        (
+            "Quick Entry launcher",
+            "Keyboard shortcuts",
+            "quick entry launcher floating prompt option space command shift k",
+        ),
+        (
             "Model context window",
             "Models",
             "context window max tokens limit override vision reasoning fallback pricing edit model",
@@ -146,6 +206,11 @@ pub(in crate::app) fn search_entries() -> Vec<SearchEntry> {
             "Worker concurrency ceiling",
             "General",
             "agents subagents parallel limit",
+        ),
+        (
+            "Isolated Git worktrees",
+            "General",
+            "git worktrees stale cleanup prune disk usage",
         ),
         (
             "Automatically check for updates",
@@ -200,6 +265,26 @@ pub(in crate::app) fn search_entries() -> Vec<SearchEntry> {
             "dont ask again reset remember bypass warning confirmation",
         ),
         (
+            "Local sandbox",
+            "Permissions",
+            "sandbox seatbelt workspace writes credentials macos shell isolation",
+        ),
+        (
+            "Strict sandbox mode",
+            "Permissions",
+            "sandbox seatbelt strict network outbound block external isolation",
+        ),
+        (
+            "Auto mode rules",
+            "Permissions",
+            "auto mode rules allow deny patterns commands tools glob",
+        ),
+        (
+            "Interactive approval fallback",
+            "Permissions",
+            "auto mode fallback approval ask uncertain unavailable oversized prompt",
+        ),
+        (
             "Models and thinking levels",
             "Models",
             "reasoning effort pricing context",
@@ -251,6 +336,9 @@ pub(in crate::app) struct View {
     default_open: bool,
     default_list: crate::app::model_picker::ListState,
     defaults_error: Option<String>,
+    auto_allow_text: String,
+    auto_deny_text: String,
+    auto_rules_synced: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl View {
@@ -454,6 +542,13 @@ pub(in crate::app) fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) {
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, title)
+    });
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(("settings-toggle-rect", title)),
+            (target, ui.is_enabled()),
+        );
     });
     let fill = if *value {
         colors.switch_on
@@ -717,7 +812,8 @@ impl Pui {
         let alerts_before = self.prefs.notifications;
         let theme_before = (self.prefs.theme, self.prefs.color_styles);
 
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        if !self.worktree_cleanup.any_dialog_open()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             && (self.settings_view.page != Page::Resources
                 || !self.settings_view.resources.escape())
             && !self.settings_view.providers.escape()
@@ -832,6 +928,10 @@ impl Pui {
                                     Page::Notifications => self.settings_notifications(ui, ctx),
                                     Page::Shortcuts => self.settings_shortcuts(ui),
                                     Page::Permissions => self.settings_permissions(ui),
+                                    Page::Hooks => self.settings_hooks(ui),
+                                    Page::Memory => self.settings_memory(ui),
+                                    Page::Personas => self.settings_personas(ui),
+                                    Page::Insights => self.settings_insights(ui),
                                     Page::Models => self.settings_models(ui),
                                     Page::Providers => self.settings_providers(ui),
                                     Page::Resources => self.settings_view.resources.show(
@@ -839,6 +939,7 @@ impl Pui {
                                         &self.prefs.cwd,
                                         self.demo,
                                     ),
+                                    Page::Marketplace => self.settings_marketplace(ui),
                                     Page::Remote => self.settings_remote(ui),
                                 }
                                 ui.add_space(45.0);
@@ -854,6 +955,7 @@ impl Pui {
         self.propagate_settings(&before);
         self.settings_view.providers.show_modals(ctx);
         self.show_model_editor_dialog(ctx);
+        self.show_worktree_cleanup_dialog(ctx);
     }
 
     fn escape_model_editor(&mut self) -> bool {
@@ -1009,6 +1111,19 @@ impl Pui {
                     ));
                 },
             );
+            separator(ui);
+            row(
+                ui,
+                "Inline text auto-complete",
+                "Show ghost-text prompt continuations in the composer (Tab or Right Arrow to accept, Option+Right for next word, Escape to dismiss).",
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut self.prefs.settings.text_autocomplete,
+                        "Inline text auto-complete",
+                    );
+                },
+            );
         });
         section(
             ui,
@@ -1055,8 +1170,19 @@ impl Pui {
             ui.add_space(8.0);
             ui.label(RichText::new(error).size(11.0).color(colors.red));
         }
-        section(ui, "Ultracode", "");
+        section(ui, "Ultracode & Workflows", "");
         card(ui, |ui| {
+            let mut dynamic_enabled = !self.prefs.dynamic_workflows_disabled;
+            row(
+                ui,
+                "Dynamic workflows",
+                "Let agents run phased multi-agent workflows in parallel inside Background tasks. Workflows can use your usage limit quickly.",
+                |ui| {
+                    toggle(ui, &mut dynamic_enabled, "Dynamic workflows");
+                    self.prefs.dynamic_workflows_disabled = !dynamic_enabled;
+                },
+            );
+            separator(ui);
             row(
                 ui,
                 "Worker concurrency ceiling",
@@ -1064,12 +1190,128 @@ impl Pui {
                 |ui| {
                     ui.add(egui::DragValue::new(&mut self.prefs.agent_concurrency).range(1..=16));
                 },
-            )
+            );
+            separator(ui);
+            row(
+                ui,
+                "Isolated Git worktrees",
+                "Inspect disk usage and safely prune clean, inactive Pui worktrees.",
+                |ui| {
+                    if prompt_ui::button(
+                        ui,
+                        "Manage Worktrees…",
+                        prompt_ui::Button::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.open_worktree_cleanup();
+                    }
+                },
+            );
+            separator(ui);
+            row(
+                ui,
+                "Environments & Git accounts",
+                "Group multiple workspace folders under one pinned Git account (author, SSH key, and gh/glab login).",
+                |ui| {
+                    let ctx = ui.ctx().clone();
+                    ui.horizontal(|ui| {
+                        if prompt_ui::button(
+                            ui,
+                            "Git Accounts…",
+                            prompt_ui::Button::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.open_git_accounts_dialog(&ctx);
+                        }
+                        if prompt_ui::button(
+                            ui,
+                            "New Environment…",
+                            prompt_ui::Button::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.open_new_environment_dialog(&ctx);
+                        }
+                    });
+                },
+            );
+        });
+        section(
+            ui,
+            "Composer status rail",
+            "Optional shell command run with a 2s timeout on workspace and turn settle; shows the first line above the composer.",
+        );
+        card(ui, |ui| {
+            row(
+                ui,
+                "Status line command",
+                "Leave blank to disable. Runs in the active workspace folder.",
+                |ui| {
+                    let width = 220.0_f32.min(ui.available_width().max(80.0));
+                    ui.add_sized(
+                        [width, theme::CONTROL_HEIGHT],
+                        theme::text_field(
+                            &mut self.prefs.settings.status_line_command,
+                            "Off (optional command)",
+                        ),
+                    );
+                },
+            );
         });
         self.settings_pi_folder(ui);
-        section(ui, "Updates", "");
+        section(
+            ui,
+            "Updates",
+            "Keep Pui up to date with SHA-256 and codesign-verified releases.",
+        );
         card(ui, |ui| {
-            updates::update_preferences(ui, &mut self.prefs.settings);
+            self.prefs.settings.normalize_update_preferences();
+            row(
+                ui,
+                "Automatically check for updates",
+                "Periodically check GitHub Releases for new stable versions.",
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut self.prefs.settings.auto_check_updates,
+                        "Automatically check for updates",
+                    );
+                },
+            );
+            separator(ui);
+            row(
+                ui,
+                "Automatically download updates",
+                "Download and verify new releases with SHA-256 and codesign in the background.",
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut self.prefs.settings.auto_download_updates,
+                        "Automatically download updates",
+                    );
+                },
+            );
+            self.prefs.settings.normalize_update_preferences();
+            separator(ui);
+            ui.add_enabled_ui(self.prefs.settings.auto_download_updates, |ui| {
+                row(
+                    ui,
+                    "Automatically install updates",
+                    "Relaunch only when all agents are sleeping and you’ve been inactive for 10 minutes.",
+                    |ui| {
+                        toggle(
+                            ui,
+                            &mut self.prefs.settings.auto_install_updates,
+                            "Automatically install updates",
+                        );
+                    },
+                );
+            });
             self.updates
                 .apply_download_preference(&mut self.prefs.settings);
             separator(ui);
@@ -1251,6 +1493,7 @@ impl Pui {
             for (index, (title, keys)) in [
                 ("Open settings", vec![cmd, ","]),
                 ("Search chats, messages and settings", vec![cmd, "K"]),
+                ("Quick Entry launcher", vec![cmd, "Shift", "K"]),
                 ("Quick Open workspace file (:line)", vec![cmd, "P"]),
                 ("Toggle sidebar", vec![cmd, "B"]),
                 ("Toggle inspector", vec![cmd, "I"]),
@@ -1379,7 +1622,7 @@ impl Pui {
         section(
             ui,
             "Auto classifier",
-            "Used by chats in Auto mode. Blocked calls return to the agent, not an approval prompt. The agent continues safe work and reports blocked attempts.",
+            "Used by chats in Auto mode. Denied calls return to the agent to continue safe work; uncertain, unavailable, oversized, or repeated blocks can fall back to interactive approval.",
         );
         card(ui, |ui| {
             row(
@@ -1399,6 +1642,50 @@ impl Pui {
                 },
             );
         });
+        let sandbox_supported = crate::sandbox::is_supported();
+        self.prefs.settings.normalize_sandbox_preferences();
+        section(
+            ui,
+            "Sandbox",
+            if sandbox_supported {
+                "OS-level kernel restrictions for shell commands executed by agents."
+            } else {
+                "OS-level sandboxing requires macOS Seatbelt and is unavailable on this platform."
+            },
+        );
+        card(ui, |ui| {
+            ui.add_enabled_ui(sandbox_supported, |ui| {
+                row(
+                    ui,
+                    "Local sandbox",
+                    "Restrict shell writes to the session workspace and block reads of credential directories using macOS Seatbelt.",
+                    |ui| {
+                        toggle(ui, &mut self.prefs.settings.local_sandbox, "Local sandbox");
+                    },
+                );
+                self.prefs.settings.normalize_sandbox_preferences();
+                separator(ui);
+                ui.add_enabled_ui(self.prefs.settings.local_sandbox, |ui| {
+                    row(
+                        ui,
+                        "Strict sandbox mode",
+                        "Also block outbound external network access from sandboxed shell commands.",
+                        |ui| {
+                            toggle(
+                                ui,
+                                &mut self.prefs.settings.strict_sandbox,
+                                "Strict sandbox mode",
+                            );
+                        },
+                    );
+                });
+            });
+        });
+        if !sandbox_supported {
+            ui.add_space(6.0);
+            ui.label(theme::small(ui, "OS-level sandboxing requires macOS."));
+        }
+        self.settings_auto_rules(ui);
         section(ui, "Confirmations", "");
         card(ui, |ui| {
             row(
@@ -1428,6 +1715,139 @@ impl Pui {
             "Trusted extensions",
             "Extensions can run their own code. Bypass skips Pui approvals, not OS permissions or read-only worker restrictions. These are tool-level controls, not a security sandbox.",
         );
+    }
+    fn settings_auto_rules(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::palette(ui.ctx());
+        let current = (
+            normalized_auto_rules(&self.prefs.settings.auto_allow_rules),
+            normalized_auto_rules(&self.prefs.settings.auto_deny_rules),
+        );
+        if self.settings_view.auto_rules_synced.as_ref() != Some(&current) {
+            self.settings_view.auto_allow_text = current.0.join("\n");
+            self.settings_view.auto_deny_text = current.1.join("\n");
+            self.settings_view.auto_rules_synced = Some(current);
+        }
+        section(
+            ui,
+            "Auto mode rules",
+            "Match tool names or command prefixes/globs (one per line, e.g. cargo test*, bash:npm test*, git push*). Deny rules take precedence and never weaken unmanaged-agent or credential protections.",
+        );
+        let allow_count = self.prefs.settings.auto_allow_rules.len();
+        let deny_count = self.prefs.settings.auto_deny_rules.len();
+        let mut changed = false;
+        card(ui, |ui| {
+            let mut rule_editor = |ui: &mut egui::Ui,
+                                   id_salt: &'static str,
+                                   title: &'static str,
+                                   description: &'static str,
+                                   hint: &'static str,
+                                   count: usize,
+                                   text: &mut String| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(18, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).size(13.0).color(colors.text));
+                            if count > 0 {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{count} / 32"))
+                                            .size(11.0)
+                                            .color(colors.dim),
+                                    );
+                                });
+                            }
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(description).size(11.5).color(colors.muted),
+                            )
+                            .wrap(),
+                        );
+                        let response = egui::Frame::new()
+                            .fill(colors.surface)
+                            .stroke(Stroke::new(1.0_f32, colors.border))
+                            .corner_radius(7)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::TextEdit::multiline(text)
+                                        .id_salt(id_salt)
+                                        .hint_text(hint)
+                                        .font(FontId::monospace(11.5))
+                                        .desired_rows(3)
+                                        .desired_width(f32::INFINITY)
+                                        .frame(false),
+                                )
+                            })
+                            .inner;
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::new(("settings-rule-editor", title)),
+                                response.rect,
+                            );
+                        });
+                        if response.changed() {
+                            changed = true;
+                        }
+                    });
+            };
+            rule_editor(
+                ui,
+                "settings-auto-allow-rules",
+                "Allow rules",
+                "Skip the classifier for matching non-risky actions (one per line, e.g. cargo test*, npm test*).",
+                "cargo test*\nnpm test*",
+                allow_count,
+                &mut self.settings_view.auto_allow_text,
+            );
+            separator(ui);
+            rule_editor(
+                ui,
+                "settings-auto-deny-rules",
+                "Deny rules",
+                "Always block matching actions in Auto mode before classification (one per line, e.g. git push*, docker*).",
+                "git push*\ndocker*",
+                deny_count,
+                &mut self.settings_view.auto_deny_text,
+            );
+            separator(ui);
+            row(
+                ui,
+                "Interactive approval fallback",
+                "Ask for approval when Auto is uncertain, the classifier is unavailable, an action is oversized, or three consecutive non-risky calls are blocked. Built-in safety rules and deny rules still block without prompting.",
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut self.prefs.settings.auto_fallback_prompt,
+                        "Interactive approval fallback",
+                    );
+                },
+            );
+        });
+        if changed {
+            self.prefs.settings.auto_allow_rules = self
+                .settings_view
+                .auto_allow_text
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            self.prefs.settings.auto_deny_rules = self
+                .settings_view
+                .auto_deny_text
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            self.prefs.settings.normalize_auto_rules();
+            self.settings_view.auto_rules_synced = Some((
+                self.prefs.settings.auto_allow_rules.clone(),
+                self.prefs.settings.auto_deny_rules.clone(),
+            ));
+        }
     }
     /// Classifier choices from the app catalog (picker scope, Auto's
     /// eligibility rules); before the first catalog load, the chat's report.
@@ -2207,6 +2627,7 @@ mod tests {
                     context_window: 32000,
                     input_cost: 0.1,
                     output_cost: 0.4,
+                    ..Default::default()
                 }];
                 let frame = |app: &mut Pui, events| {
                     ctx.run(
