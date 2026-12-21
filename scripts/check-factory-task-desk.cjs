@@ -51,8 +51,24 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     assert.match(await build.locator('.attempt > .worker-record > .reply').innerText(), /regression-test review/);
     const children=build.locator('.child-worker'); assert.equal(await children.count(),2);
     for (const [i,reply] of [/affected packages/, /did not run the host checks/].entries()) {
-      await children.nth(i).locator('summary').click(); assert.match(await children.nth(i).locator('.reply').innerText(),reply);
+      await children.nth(i).getByRole('button').click();
+      assert.match(await page.locator('#chat-stream').innerText(),reply);
+      assert.equal(await page.locator('#chat-stream .tool-message').count(),2);
+      assert.match(await page.locator('#chat-delivery').innerText(),/not active/);
+      assert.ok((await page.locator('#conversation').boundingBox()).x > (await page.locator('#detail').boundingBox()).x);
+      if (!i) {
+        await page.locator('#chat-input').fill('What did you review?'); await button('Send').click();
+        await page.getByText('This attempt is not live. Its last saved response was:',{exact:false}).waitFor();
+        await choose('chat-mode','Request a change'); await page.locator('#chat-input').fill('Include keyboard-only review of Collection.'); await button('Send').click();
+        await button('Review follow-up draft').click(); assert.equal(await page.locator('#no').inputValue(),'Include keyboard-only review of Collection.');
+        await button('Close').click();assert.equal(await page.evaluate(()=>current().status),'interrupted');
+        assert.equal(await page.evaluate(()=>db.tasks.length),5);
+      } else assert.ok(!(await page.locator('#chat-stream').innerText()).includes('keyboard-only'));
+      await button('Close chat').click();
     }
+    await build.getByRole('button',{name:'Open chat: Build worker',exact:true}).click();
+    assert.ok(!(await page.locator('#chat-stream').innerText()).includes('What did you review?'));
+    await button('Close chat').click();
     const initialEval=page.locator('#stage-1042-3'); await initialEval.locator('summary').click();
     assert.match(await initialEval.locator('.no-reply').innerText(),/disconnected before a reply/);
     assert.equal(await initialEval.locator('.reply').count(),0);
@@ -78,8 +94,14 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     await button('View worker output').click();
     assert.equal(await initialEval.locator('.attempt').count(),3);
     assert.match(await initialEval.locator('.attempt').first().innerText(),/Attempt 3/);
+    const latest=initialEval.locator('.attempt').first();await latest.getByRole('button',{name:'Open chat: Evaluate worker'}).click();
+    await page.locator('#chat-input').fill('Which checkpoint are you using?');await button('Send').click();
+    assert.match(await page.locator('#chat-stream').innerText(),/Forwarded your question/);
     const repliesBefore=await initialEval.locator('.reply').count();
     await page.clock.runFor(10500);
+    assert.match(await page.locator('#chat-delivery').innerText(),/not active/);
+    assert.match(await page.locator('#chat-stream').innerText(),/I completed Evaluate/);
+    await page.keyboard.press('Escape'); assert.ok(await page.locator('#conversation').isHidden());
     assert.equal(await initialEval.getAttribute('open'),'');
     assert.equal(await initialEval.locator('.reply').count(),repliesBefore+1);
     assert.deepEqual(await page.evaluate(() => [current().status,current().at,current().tries[3]]), ['gate',5,3]);
@@ -89,6 +111,32 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     await button('Review release').click();
     await button('Approve sample release').click();
     assert.equal(await page.evaluate(() => current().status), 'shipped');
+    await page.locator('[data-pick="1041"]').click();await button('Connect tasks').click();await choose('link-action','Start automatically when a lane is free');await button('Save connection').click();
+    await page.locator('[data-pick="1039"]').click();assert.match(await page.locator('.banner').innerText(),/Waiting on a linked task/);assert.ok(!await button('Start task').count());
+    await page.reload();assert.equal(await page.evaluate(()=>current().status),'queued');
+    await page.locator('#task-links .link').first().click();await button('Review release').click();await button('Approve sample release').click();
+    assert.equal(await page.evaluate(()=>taskBy(1039).status),'running');
+    await page.reload();assert.equal(await page.evaluate(()=>taskBy(1039).log.filter(e=>e[2].startsWith('Task handoff:')).length),1);
+    await reset();
+    await build.locator(':scope > summary').click();await build.getByRole('button',{name:'Open chat: Dependency inventory'}).click();
+    await choose('chat-mode','Request a change');await page.locator('#chat-input').fill('Document the review checklist.');await button('Send').click();
+    await button('Review follow-up draft').click();await page.locator('#nc').fill('Checklist reviewed.');await button('Add to queue').click();
+    assert.equal(await page.evaluate(()=>current().objective),'Document the review checklist.');assert.equal(await page.evaluate(()=>current().status),'queued');
+    const follow=await page.evaluate(()=>current().id);await page.reload();await page.locator('[data-pick="1042"]').click();
+    await build.locator(':scope > summary').click();await build.getByRole('button',{name:'Open chat: Dependency inventory'}).click();
+    await button('Open follow-up SF-'+follow).click();assert.equal(await page.evaluate(()=>current().id),follow);
+    await reset();
+    // Add a second queued task, then guard duplicate, cyclic and self connections.
+    await button('New task').click();await page.locator('#nt').fill('Collection docs');await page.locator('#no').fill('Update the design guide');await page.locator('#nc').fill('Guide reviewed');await button('Add to queue').click();
+    const docsId=await page.evaluate(()=>current().id);await button('Connect tasks').click();
+    await choose('link-source','SF-1039 · Add an empty state to search');await button('Save connection').click();await button('Connect tasks').click();
+    await choose('link-source','SF-1039 · Add an empty state to search');await button('Save connection').click();assert.match(await page.locator('#link-error').innerText(),/already exists/);
+    await choose('link-source',`SF-${docsId} · Collection docs`);await button('Save connection').click();assert.match(await page.locator('#link-error').innerText(),/itself/);
+    await choose('link-target','SF-1039 · Add an empty state to search');await button('Save connection').click();assert.match(await page.locator('#link-error').innerText(),/cycle/);await button('Close').click();
+    await button('Unlink').click();await button('Remove connection').click();assert.ok(await button('Start task').isVisible());
+    await button('Connect tasks').click();await choose('link-source','SF-1041 · Clarify review labels');await choose('link-state','Needs approval');await button('Save connection').click();
+    assert.equal(await page.evaluate(()=>current().deps[0].met),true);assert.equal(await page.evaluate(()=>current().status),'queued');
+    await reset();
     for (const kind of ['Checkpoint is missing','Candidate changed','Host command outcome unknown']) {
       await reset(); await sim(kind);
       assert.deepEqual(await page.evaluate(() => [current().status,current().retries]), ['blocked',0]);
@@ -147,7 +195,9 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     await page.locator('#find').fill('');
     assert.ok(await page.locator('#find').evaluate(el => el.offsetWidth > 100 && el.getBoundingClientRect().right < document.querySelector('#filter').getBoundingClientRect().left));
     await page.locator('[data-pick="1042"]').click(); assert.ok(await page.locator('h1').isVisible());
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await build.locator(':scope > summary').click();await build.getByRole('button',{name:'Open chat: Build worker',exact:true}).click();
+    assert.ok(await page.locator('#conversation').isVisible());
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));await button('Close chat').click();
     await button('Back to list').click(); assert.ok(await page.locator('#rail').isVisible());
     const opaque = await browser.newPage(); opaque.on('pageerror', e => errors.push(e.message));
     await opaque.route('http://factory.test/**', route => route.fulfill({contentType:'text/html', body:route.request().url().endsWith('/preview') ? fs.readFileSync(file,'utf8') : '<iframe sandbox="allow-scripts" src="/preview" style="width:1100px;height:800px"></iframe>'}));
@@ -161,6 +211,6 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     await f.getByRole('button',{name:'Test restart',exact:true}).click();
     await f.getByRole('button',{name:'Run simulation',exact:true}).click(); await f.getByText('Evaluate is running',{exact:true}).waitFor();
     assert.deepEqual(errors, []);
-    console.log('Passed: desktop selection; restart/reconnect, automatic continuation and release consent; retry ceiling and unsafe states; policy persistence; single-screen navigation; Jira drafts, attachment picker/drop, validation, reload, safe text preview, byte-identical download, mobile and opaque preview.');
+    console.log('Passed: worker chat, scoped routing, follow-ups, linked milestones and cycle prevention; desktop selection; restart/reconnect, automatic continuation and release consent; retry ceiling and unsafe states; policy persistence; single-screen navigation; Jira drafts, attachment picker/drop, validation, reload, safe text preview, byte-identical download, mobile and opaque preview.');
   } finally { await browser.close(); }
 })().catch(e => { console.error(e);process.exitCode=1; });
