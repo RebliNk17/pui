@@ -413,7 +413,6 @@ impl Browser {
         self.tabs
             .sort_by_key(|tab| saved.paths.iter().position(|path| path == &tab.path));
         self.urls = saved.urls;
-        self.web.restore_suspended(&self.urls);
         self.selected = saved.selected;
         self.selected_url = saved.selected_url;
         self.expanded_dirs = saved.directories.into_iter().collect();

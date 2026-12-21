@@ -220,10 +220,8 @@ fn restored_http_tabs_are_suspended_without_recreating_groups_or_browser_state()
     browser.restore_suspended(&[KEY.to_owned(), other.clone()]);
     assert!(browser.session_suspended(KEY));
     assert!(browser.session_suspended(&other));
-    assert_ne!(
-        browser.privacy.context(KEY),
-        browser.privacy.context(&other)
-    );
+    assert_eq!(browser.privacy.context(KEY), Some(PERSISTENT_CONTEXT_ID));
+    assert_eq!(browser.privacy.context(&other), Some(PERSISTENT_CONTEXT_ID));
     assert!(browser.privacy.groups.is_empty());
     assert!(!browser.privacy_confirming());
     assert!(browser.state(KEY).location.is_empty());

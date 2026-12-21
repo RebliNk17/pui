@@ -288,8 +288,8 @@ impl Client {
             self.local_session = Some(LocalSession::default());
         }
         if record["type"] != "extension_ui_response" {
+            self.next_id += 1;
             let seq = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
-            self.next_id = seq;
             record["id"] = format!("pui-{seq}").into();
         }
         let id = record["id"].as_str().unwrap_or_default().to_owned();
