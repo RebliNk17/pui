@@ -13,9 +13,11 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(pathToFileURL(file).href);
+    assert.equal(await page.locator('h1').textContent(),'Factory settings');
+    await page.getByRole('button',{name:'Back to tasks',exact:true}).click();
     const button = (name) => page.getByRole('button', { name, exact: true });
     const factorySend = async text => {await page.locator('#chat-input').fill(text);await button('Send').click();};
-    const settings = async name => { await button('Workspace settings').click(); await page.locator(`[data-pick="${name}"]`).click(); };
+    const settings = async name => { await button('Factory settings').click(); await page.locator(`[data-pick="${name}"]`).click(); };
     const back = async () => { if(!await button('Back to tasks').isVisible()) await button('Back to list').click(); await button('Back to tasks').click(); };
     const choose = async (id,name) => { await page.locator('#'+id).click(); await page.getByRole('option',{name,exact:true}).click(); };
     const sim = async (kind) => {
@@ -212,7 +214,7 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#brief .file-row').filter({hasText:'HLD.pdf'}).getByRole('button',{name:'Download',exact:true}).click()]);
     assert.equal(download.suggestedFilename(),'HLD.pdf');assert.deepEqual(fs.readFileSync(await download.path()),pdf);
     await page.locator('#find').fill('Normalize'); assert.equal(await page.locator('[data-pick]').count(), 1);
-    await button('Workspace settings').click();
+    await button('Factory settings').click();
     for (const name of ['Repository context','Stage instructions','Blueprints','Recovery','Approval & limits','Stage permissions','Automatic triggers','Workspace audit']) {
         await page.locator(`[data-pick="${name}"]`).click(); assert.ok(await page.locator('h1').isVisible());
         if (name === 'Repository context') for (const action of ['Add decision', 'Add service']) {
@@ -233,11 +235,12 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     await opaque.route('http://factory.test/**', route => route.fulfill({contentType:'text/html', body:route.request().url().endsWith('/preview') ? fs.readFileSync(file,'utf8') : '<iframe sandbox="allow-scripts" src="/preview" style="width:1100px;height:800px"></iframe>'}));
     await opaque.goto('http://factory.test/');
     const f = opaque.frameLocator('iframe');
+    await f.getByRole('button',{name:'Back to tasks',exact:true}).click();
     await f.getByRole('button',{name:'New task',exact:true}).click();
     await f.getByText(/Session only: this viewer blocks/).waitFor();
     await f.locator('#fileInput').setInputFiles(upload('sample.txt','text/plain',Buffer.from('opaque test')));
     await f.getByRole('button',{name:'Remove sample.txt'}).waitFor();await f.getByRole('button',{name:'Close',exact:true}).click();
-    await f.getByRole('button',{name:'Workspace settings',exact:true}).click();await f.locator('[data-pick="Demo controls"]').click();
+    await f.getByRole('button',{name:'Factory settings',exact:true}).click();await f.locator('[data-pick="Demo controls"]').click();
     await f.getByRole('button',{name:'Test restart',exact:true}).click();
     await f.getByRole('button',{name:'Run simulation',exact:true}).click(); await f.getByText('Evaluate is running',{exact:true}).waitFor();
     assert.deepEqual(errors, []);
