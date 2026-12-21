@@ -50,6 +50,9 @@ pub(super) struct Job {
     deliveries: u64,
     pending: Option<String>,
     dispatching: bool,
+    /// Captured for one firing, never rehydrated from a persisted job or event.
+    #[serde(skip)]
+    factory_origin: Option<Box<agents::FactoryLaunchContext>>,
     error: Option<String>,
 }
 impl Job {
@@ -449,6 +452,7 @@ impl Pui {
             deliveries: 0,
             pending: None,
             dispatching: false,
+            factory_origin: None,
             error: None,
         };
         job.validate()?;
@@ -474,6 +478,7 @@ impl Pui {
             .ok_or("Unknown job")?;
         match operation {
             "pause" => {
+                job.factory_origin = None;
                 job.enabled = false;
             }
             "resume" => {
@@ -481,6 +486,7 @@ impl Pui {
                     return Err("Wait for delivery acknowledgement before resuming.".into());
                 }
                 let next = job.following(now())?;
+                job.factory_origin = None;
                 job.enabled = true;
                 job.completed = false;
                 job.error = None;
@@ -558,7 +564,9 @@ impl Pui {
                     job.enabled = false;
                 } else {
                     cron_factory_signal = Some((
-                        job.creator.id.clone(),
+                        job.factory_origin
+                            .take()
+                            .filter(|c| c.source == job.creator.id),
                         crate::factory::triggers::ScheduledJobSignal {
                             job_id: job.id.clone(),
                             job_name: job.name.clone(),
@@ -577,8 +585,8 @@ impl Pui {
                 );
             }
         }
-        if let Some((owner, signal)) = cron_factory_signal {
-            self.notify_factory_scheduled_signal(&owner, &signal);
+        if let Some((origin, signal)) = cron_factory_signal {
+            self.notify_factory_scheduled_signal(origin.as_deref(), &signal);
         }
         let _ = self.automation.persist();
     }
@@ -686,11 +694,12 @@ impl Pui {
                         fired_at: job.last_run.unwrap_or_else(now).max(0) as u64,
                     });
                 }
+                let origin = job.factory_origin.take().filter(|c| c.source == owner);
                 if self.automation.persist().is_err() {
                     return;
                 }
                 if let Some(signal) = monitor_factory_signal {
-                    self.notify_factory_scheduled_signal(&owner, &signal);
+                    self.notify_factory_scheduled_signal(origin.as_deref(), &signal);
                 }
             }
             let connected = if owner == self.agents.active {
@@ -777,7 +786,21 @@ impl Pui {
             {
                 continue;
             }
+            // A monitor result or cron acknowledgement may arrive after a reconnect.
+            // Capture the exact owned source at firing, never at callback or pending delivery.
+            let job = &self.automation.jobs[index];
+            let origin = self
+                .factory
+                .store
+                .triggers
+                .scheduled_rules
+                .iter()
+                .find(|rule| rule.matches(&job.id, &job.name))
+                .filter(|rule| rule.auto_launch && self.factory_originates_from(&owner, &path))
+                .and_then(|_| self.factory_launch_context(&owner).ok())
+                .map(Box::new);
             let job = &mut self.automation.jobs[index];
+            job.factory_origin = origin;
             match &job.trigger {
                 Trigger::Cron { .. } => {
                     job.pending = Some(format!(

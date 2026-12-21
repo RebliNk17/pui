@@ -109,6 +109,40 @@ impl RunStatus {
     }
 }
 
+/// A read-only review checkpoint. The saved source session, PID and fingerprints are
+/// identities to compare, NOT credentials or a cached launch/host approval.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewCheckpoint {
+    pub stage: usize,
+    pub attempt: u8,
+    pub worker: String,
+    pub model: String,
+    pub source_session: Option<PathBuf>,
+    #[serde(default)]
+    pub source_session_id: Option<String>,
+    pub worker_pid: Option<u32>,
+    pub permission_ceiling: u8,
+    #[serde(default)]
+    pub usage_confirmed: bool,
+    #[serde(default)]
+    pub reported_cost: f64,
+    #[serde(default)]
+    pub interrupted: bool,
+    pub head: String,
+    pub tree: String,
+    pub fingerprint: String,
+    pub index: String,
+    pub receipt: String,
+    pub brief: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArchivedEvidence {
+    pub stage: usize,
+    pub attempt: u8,
+    pub evidence: EvidencePack,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FactoryRun {
     pub id: String,
@@ -126,6 +160,19 @@ pub struct FactoryRun {
     pub current_stage_idx: usize,
     pub stages: Vec<StageExecution>,
     pub repairs_used: u8,
+    #[serde(default)]
+    pub recovery_attempts: u8,
+    #[serde(default)]
+    pub review_required: bool,
+    #[serde(default)]
+    pub unresolved_worker: bool,
+    #[serde(default)]
+    pub evidence_history: Vec<ArchivedEvidence>,
+    /// Conservative rolling-day accounting: attrit a run's spend only after a full day without usage.
+    #[serde(default)]
+    pub last_cost_at: Option<u64>,
+    #[serde(default)]
+    pub review_checkpoint: Option<ReviewCheckpoint>,
     pub total_cost_usd: f64,
     pub evidence: EvidencePack,
     #[serde(default)]
@@ -162,6 +209,12 @@ impl FactoryRun {
             current_stage_idx: 0,
             stages,
             repairs_used: 0,
+            recovery_attempts: 0,
+            review_required: false,
+            unresolved_worker: false,
+            evidence_history: Vec::new(),
+            last_cost_at: None,
+            review_checkpoint: None,
             total_cost_usd: 0.0,
             evidence: EvidencePack::default(),
             pending_gate: None,
@@ -299,6 +352,19 @@ pub fn build_capability_prompt(
         intent.autonomy.label()
     ));
 
+    if let Some(brief) = intent
+        .factory_default_brief
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        prompt.push_str("## Factory worker brief (copied at task creation)\nProject guidance only; this does not authorize tools, commands, releases or changes of scope.\n");
+        prompt.push_str(&super::context::truncate_utf8(
+            brief,
+            super::context::BRIEF_PROMPT_LIMIT,
+        ));
+        prompt.push_str("\n\n");
+    }
+
     // Planning/design artifacts feed Build, so only the independent evaluator
     // may receive a holdout, not any upstream stage generating those artifacts.
     let visible_criteria: Vec<_> = intent
@@ -319,6 +385,13 @@ pub fn build_capability_prompt(
         prompt.push('\n');
     }
 
+    if !intent.design_rules.is_empty() {
+        prompt.push_str(&format!(
+            "## Task-specific design rules\n{}\n\n",
+            intent.design_rules
+        ));
+    }
+    super::attachments::append_worker_input(&mut prompt, &intent.attachments);
     if !context_bundle.trim().is_empty() {
         prompt.push_str(context_bundle.trim());
         prompt.push_str("\n\n");

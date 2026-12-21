@@ -35,6 +35,13 @@ impl PermissionScope {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GovernancePolicy {
+    /// Opt-in replay of a verified read-only review; never permission to replay a host job.
+    #[serde(default)]
+    pub auto_restart_readonly_worker: bool,
+    #[serde(default)]
+    pub recover_on_relaunch: bool,
+    #[serde(default = "default_recovery_limit")]
+    pub recovery_retry_limit: u8,
     #[serde(default = "default_lanes")]
     pub max_concurrent_lanes: usize,
     #[serde(default)]
@@ -57,6 +64,10 @@ pub struct GovernancePolicy {
     pub require_human_on_critical_risk: bool,
     #[serde(default = "default_capability_permissions")]
     pub capability_permissions: BTreeMap<Capability, PermissionScope>,
+}
+
+fn default_recovery_limit() -> u8 {
+    2
 }
 
 fn default_lanes() -> usize {
@@ -102,6 +113,9 @@ pub fn default_capability_permissions() -> BTreeMap<Capability, PermissionScope>
 impl Default for GovernancePolicy {
     fn default() -> Self {
         Self {
+            auto_restart_readonly_worker: false,
+            recover_on_relaunch: false,
+            recovery_retry_limit: default_recovery_limit(),
             max_concurrent_lanes: default_lanes(),
             default_autonomy: AutonomyMode::GateOnRelease,
             default_run_budget_usd: default_run_budget(),

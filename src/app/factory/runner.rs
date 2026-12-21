@@ -12,6 +12,8 @@ use crate::workspace::{
 };
 use std::sync::atomic::AtomicBool;
 
+mod recovery;
+pub(in crate::app) use recovery::RecoveryMode;
 #[cfg(test)]
 mod tests;
 use crate::factory::{
@@ -158,11 +160,12 @@ impl Pui {
             None,
         ) {
             Ok(aid) => {
+                self.factory.draft.refining_agent = Some(aid.clone());
+                self.start_waiting_agents();
                 self.factory.notice = Some(format!(
                     "AI intent refiner: {}",
                     self.factory_worker_live_status(&aid)
                 ));
-                self.factory.draft.refining_agent = Some(aid);
             }
             Err(err) => {
                 self.factory.draft.error = Some(format!("Could not start AI refiner: {err}"));
@@ -248,7 +251,7 @@ impl Pui {
 
     pub(in crate::app) fn notify_factory_pr_signal(
         &mut self,
-        source: &str,
+        origin: Option<&agents::FactoryLaunchContext>,
         signal: &crate::factory::triggers::PrFailureSignal,
     ) {
         if self.demo || self.factory.storage_blocked().is_some() {
@@ -258,13 +261,13 @@ impl Pui {
         if let Some(outcome) =
             crate::factory::triggers::handle_pr_signal(&mut self.factory.store, signal, now)
         {
-            self.record_trigger_intake(source, outcome);
+            self.record_trigger_intake(origin, outcome);
         }
     }
 
     pub(in crate::app) fn notify_factory_scheduled_signal(
         &mut self,
-        source: &str,
+        origin: Option<&agents::FactoryLaunchContext>,
         signal: &crate::factory::triggers::ScheduledJobSignal,
     ) {
         if self.demo || self.factory.storage_blocked().is_some() {
@@ -274,13 +277,13 @@ impl Pui {
         if let Some(outcome) =
             crate::factory::triggers::handle_scheduled_signal(&mut self.factory.store, signal, now)
         {
-            self.record_trigger_intake(source, outcome);
+            self.record_trigger_intake(origin, outcome);
         }
     }
 
     pub(in crate::app) fn notify_factory_jira_signal(
         &mut self,
-        source: &str,
+        origin: Option<&agents::FactoryLaunchContext>,
         signal: &crate::factory::triggers::JiraTicketSignal,
     ) {
         if self.demo || self.factory.storage_blocked().is_some() {
@@ -290,20 +293,29 @@ impl Pui {
         if let Some(outcome) =
             crate::factory::triggers::handle_jira_signal(&mut self.factory.store, signal, now)
         {
-            self.record_trigger_intake(source, outcome);
+            self.record_trigger_intake(origin, outcome);
         }
     }
 
     fn record_trigger_intake(
         &mut self,
-        source: &str,
+        origin: Option<&agents::FactoryLaunchContext>,
         outcome: crate::factory::triggers::TriggerOutcome,
     ) {
-        if outcome.auto_launch
-            && let Err(err) = self.admit_factory_intent(&outcome.intent_id, source)
-        {
-            self.hold_factory_draft(&outcome.intent_id, err);
-            return;
+        if outcome.auto_launch {
+            // The external request carried its own launch ceiling. Completion may
+            // create a reviewable draft, but cannot acquire a fresh authority.
+            let Some(mut context) = origin.cloned() else {
+                self.hold_factory_draft(&outcome.intent_id, "This trigger had no live originating Factory admission. Review the draft before starting work.".into());
+                return;
+            };
+            if let Err(err) = self.narrow_factory_permission(&mut context) {
+                self.hold_factory_draft(&outcome.intent_id, err);
+                return;
+            }
+            self.factory
+                .admissions
+                .insert(outcome.intent_id.clone(), context);
         }
         let status = if outcome.auto_launch {
             "queued for the next available lane"
@@ -342,7 +354,11 @@ impl Pui {
         clauses.push("updated >= -30d".into());
         let jql = format!("{} ORDER BY updated DESC", clauses.join(" AND "));
 
-        let source = self.agents.active.clone();
+        let config = &self.factory.store.triggers.jira;
+        let origin = (config.enabled && config.auto_launch)
+            .then(|| self.factory_launch_context(&self.agents.active).ok())
+            .flatten()
+            .map(Box::new);
         self.factory.jira_poll_in_flight = true;
         self.factory.jira_board_error = None;
         self.factory.last_jira_poll = Some(Instant::now());
@@ -353,7 +369,7 @@ impl Pui {
             let result = crate::jira::search_jira_issues(&jql, &cfg);
             let _ = tx.send(HostJobResult::JiraPollDone {
                 cwd,
-                source,
+                origin,
                 result,
             });
             ctx.request_repaint();
@@ -439,7 +455,7 @@ impl Pui {
             }
         }
         let intent_id = intent.id.clone();
-        self.factory.store.intents.insert(0, intent);
+        self.factory.store.insert_new_intent(intent);
         self.factory.store.record_audit(
             AuditActor::Human,
             "jira_ticket_enqueued",
@@ -495,6 +511,21 @@ impl Pui {
             return;
         }
         if self.factory.storage_blocked().is_some() {
+            return;
+        }
+        if self
+            .factory
+            .store
+            .runs
+            .iter()
+            .any(|r| r.intent_id == intent_id && r.unresolved_worker)
+        {
+            self.factory.error=Some("The previous worker's exit is unverified. Inspect the original process before releasing the task's reserved lane.".into());
+            return;
+        }
+        if intent.waiting_on_tasks() {
+            self.factory.error =
+                Some("This task still has unmet prerequisites. No work started.".into());
             return;
         }
         if !self.factory.admissions.contains_key(intent_id) {
@@ -707,6 +738,7 @@ impl Pui {
                 .iter()
                 .position(|s| s.capability == Capability::Build)
                 .unwrap_or(0);
+            retire_evidence(run);
             for stage in run.stages.iter_mut().skip(target_idx) {
                 reset_for_retry(stage);
             }
@@ -728,8 +760,11 @@ impl Pui {
             intent_id,
             Some(Capability::Build),
         );
-        self.advance_factory_run(run_id, true);
         self.factory.persist();
+        if self.factory.storage_blocked().is_none() {
+            self.advance_factory_run(run_id, false);
+            self.factory.persist();
+        }
     }
 
     pub(in crate::app) fn cancel_factory_run(&mut self, run_id: &str) {
@@ -783,6 +818,7 @@ impl Pui {
         if self.demo || self.factory.storage_blocked().is_some() {
             return;
         }
+        self.capture_factory_conversations();
         // 0. Poll any in-flight "Structure with AI" Intent Refiner worker.
         if let Some(refiner_id) = self.factory.draft.refining_agent.clone() {
             let outcome = self.factory_worker_snapshot(&refiner_id, &FactoryWorkerOwner::Refiner);
@@ -873,7 +909,15 @@ impl Pui {
             .collect();
         for (run_id, stage_idx, agent_id) in running_stages {
             if !self.agents.factory_runs.contains_key(&run_id) {
-                self.interrupt_factory_run(&run_id, "No live owner for this run after restart. Nothing was replayed; review saved evidence before starting a new run.");
+                if self.factory.store.policy.recover_on_relaunch
+                    && self.try_review_recovery(&run_id, RecoveryMode::Relaunch)
+                {
+                    continue;
+                }
+                let reason = "No live owner for this run after restart. Nothing was replayed; review saved evidence before starting a new run.";
+                if !self.hold_eligible_review(&run_id) {
+                    self.block_lost_worker(&run_id, reason);
+                }
                 continue;
             }
             if self.factory.pending_host_runs.contains(&run_id) {
@@ -893,6 +937,7 @@ impl Pui {
                 );
                 continue;
             }
+            self.observe_review_worker_pid(&run_id, &agent_id);
             let (cost, live_summary, outcome) =
                 match self.factory_worker_snapshot(&agent_id, &owner) {
                     WorkerSnapshot::Live(cost) => {
@@ -908,16 +953,32 @@ impl Pui {
             if let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == run_id)
                 && let Some(stage) = run.stages.get_mut(stage_idx)
             {
-                let delta = (cost - stage.cost_usd).max(0.0);
-                stage.cost_usd = cost;
-                run.total_cost_usd += delta;
+                if cost.is_finite() && cost > stage.cost_usd {
+                    run.total_cost_usd += cost - stage.cost_usd;
+                    stage.cost_usd = cost;
+                    run.last_cost_at = Some(crate::factory::now_secs());
+                }
                 if let Some(summary) = live_summary {
                     stage.summary = summary;
                 }
             }
 
+            if self.factory.review_transport_lost.remove(&agent_id) {
+                if self.review_worker_is_gone(&run_id, &agent_id) {
+                    if self.factory.store.policy.auto_restart_readonly_worker
+                        && self.try_review_recovery(&run_id, RecoveryMode::WorkerExit)
+                    {
+                        continue;
+                    }
+                    if self.hold_eligible_review(&run_id) {
+                        continue;
+                    }
+                }
+                self.block_lost_worker(&run_id,"Worker disconnected before a verified settlement. No repair, host action or replacement was dispatched.");
+                continue;
+            }
             if let Some((failure, artifact)) = outcome {
-                if self.agents.nodes[&agent_id].stopped {
+                if failure.is_some() || self.agents.nodes[&agent_id].stopped {
                     self.interrupt_factory_run(
                         &run_id,
                         failure.as_deref().unwrap_or("Worker stopped."),
@@ -967,7 +1028,9 @@ impl Pui {
                 .intents
                 .iter()
                 .filter(|i| {
-                    i.status == IntentStatus::Queued && self.factory.admissions.contains_key(&i.id)
+                    i.status == IntentStatus::Queued
+                        && !i.waiting_on_tasks()
+                        && self.factory.admissions.contains_key(&i.id)
                 })
                 .map(|i| (i.priority, i.created_at, i.id.clone()))
                 .collect();
@@ -1039,11 +1102,22 @@ impl Pui {
 
     // Lost live ownership is terminal, not an instruction to replay a worker or a host action.
     fn interrupt_factory_run(&mut self, id: &str, reason: &str) {
+        self.record_interruption(id, reason, false)
+    }
+    fn record_interruption(&mut self, id: &str, reason: &str, resumable: bool) {
         let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == id) else {
             return;
         };
         let now = crate::factory::now_secs();
         run.status = RunStatus::Failed;
+        run.review_required = true;
+        if resumable {
+            if let Some(cp) = run.review_checkpoint.as_mut() {
+                cp.interrupted = true
+            }
+        } else {
+            run.review_checkpoint = None;
+        }
         run.error = Some(reason.into());
         run.finished_at = Some(now);
         run.pending_gate = None;
@@ -1142,6 +1216,7 @@ impl Pui {
         let sec_passed = passed(Capability::Secure);
 
         let run = &mut self.factory.store.runs[run_idx];
+        run.review_checkpoint = None;
         let stage = &mut run.stages[stage_idx];
         stage.finished_at = Some(now);
         stage.artifact = artifact.clone();
@@ -1199,14 +1274,21 @@ impl Pui {
                 Some(cap),
             );
         }
-        self.advance_factory_run(run_id, false);
+        // Retire the previous review on disk before the next worker or host operation can start.
         self.factory.persist();
+        if self.factory.storage_blocked().is_none() {
+            self.advance_factory_run(run_id, false);
+            self.factory.persist();
+        }
     }
 
     fn handle_factory_host_result(&mut self, job: HostJobResult) {
         let destination = match &job {
             HostJobResult::WorktreeReady { run_id, .. } => Some((run_id, None)),
             HostJobResult::CandidateReady {
+                run_id, stage_idx, ..
+            }
+            | HostJobResult::RecheckReview {
                 run_id, stage_idx, ..
             }
             | HostJobResult::ReviewChecked {
@@ -1243,6 +1325,13 @@ impl Pui {
         }
         let now = crate::factory::now_secs();
         match job {
+            HostJobResult::RecheckReview {
+                run_id,
+                checkpoint,
+                mode,
+                result,
+                ..
+            } => self.finish_review_recovery(&run_id, *checkpoint, mode, result),
             HostJobResult::WorktreeReady { run_id, result } => {
                 let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == run_id) else {
                     return;
@@ -1322,6 +1411,7 @@ impl Pui {
             HostJobResult::ChecksDone {
                 run_id,
                 stage_idx,
+                manifest,
                 result,
             } => {
                 let (checks, diff, findings) = match result {
@@ -1345,6 +1435,16 @@ impl Pui {
                     .map(|i| i.budget_usd)
                     .unwrap_or(8.0);
                 let policy = self.factory.store.policy.clone();
+                if manifest.len() != checks.len()
+                    || !manifest
+                        .iter()
+                        .zip(&checks)
+                        .all(|((id, cmd), ev)| ev.id == *id && ev.command == *cmd)
+                {
+                    self.interrupt_factory_run(&run_id,"Host check receipts are incomplete or do not match the approved manifest. Nothing was replayed.");
+                    return;
+                }
+                self.factory.store.runs[run_idx].evidence.frozen_checks = Some(manifest);
                 let all_passed = checks.iter().all(|c| c.passed);
                 let failed_summary: String = checks
                     .iter()
@@ -1482,7 +1582,7 @@ impl Pui {
             }
             HostJobResult::JiraPollDone {
                 cwd,
-                source,
+                origin,
                 result,
             } => {
                 self.factory.jira_poll_in_flight = false;
@@ -1501,7 +1601,7 @@ impl Pui {
                                 url: st.url.unwrap_or(ticket.url),
                                 cwd: cwd.clone(),
                             };
-                            self.notify_factory_jira_signal(&source, &signal);
+                            self.notify_factory_jira_signal(origin.as_deref(), &signal);
                         }
                     }
                     Err(err) => {
@@ -1628,6 +1728,7 @@ impl Pui {
             }
             NextAction::RepairInBuild { build_idx, reason } => {
                 let run = &mut self.factory.store.runs[run_idx];
+                retire_evidence(run);
                 run.repairs_used = run.repairs_used.saturating_add(1);
                 let attempt = run.repairs_used;
                 run.revision_feedback = Some(reason.clone());
@@ -1643,7 +1744,11 @@ impl Pui {
                     Some(intent_id),
                     Some(Capability::Build),
                 );
-                self.execute_factory_stage(run_id, build_idx, None);
+                // Repairs are new Build work and must pass today's Build policy/gate.
+                self.factory.persist();
+                if self.factory.storage_blocked().is_none() {
+                    self.advance_factory_run(run_id, false);
+                }
             }
             NextAction::RunStage(stage_idx) => {
                 self.execute_factory_stage(run_id, stage_idx, None);
@@ -1771,7 +1876,13 @@ impl Pui {
             let context = self.agents.factory_runs.get_mut(run_id).unwrap();
             context.candidate = None;
             context.release_plan = None;
-            self.factory.store.runs[run_idx].evidence.git_candidate = None;
+            retire_evidence(&mut self.factory.store.runs[run_idx]);
+        }
+        // A durable dispatch fence invalidates old recovery credentials before any side effect.
+        self.factory.store.runs[run_idx].review_checkpoint = None;
+        self.factory.persist();
+        if self.factory.storage_blocked().is_some() {
+            return;
         }
         let needs_worktree = (cap == Capability::Build || cap == Capability::Evaluate)
             && self.factory.store.runs[run_idx].worktree.is_none()
@@ -1782,6 +1893,7 @@ impl Pui {
                 return;
             }
             let repo = self.factory.store.runs[run_idx].repo.clone();
+            let base = factory_lane_base(self.factory.store_dir.as_deref());
             let title = self.factory.store.runs[run_idx].intent_title.clone();
             self.factory.pending_host_runs.insert(run_id.to_owned());
             self.factory.store.runs[run_idx].stages[stage_idx].status = StageStatus::Running;
@@ -1792,7 +1904,7 @@ impl Pui {
             let ctx = self.ctx.clone();
             let run_id = run_id.to_owned();
             std::thread::spawn(move || {
-                let res = provision_factory_worktree(&repo, &run_id, &title);
+                let res = provision_factory_worktree(&base, &repo, &run_id, &title);
                 let _ = tx.send(HostJobResult::WorktreeReady {
                     run_id,
                     result: res,
@@ -1875,6 +1987,7 @@ impl Pui {
                     let _ = tx.send(HostJobResult::ChecksDone {
                         run_id,
                         stage_idx,
+                        manifest: checks,
                         result,
                     });
                     ctx.request_repaint();
@@ -2085,6 +2198,11 @@ impl Pui {
         } else {
             "read-only"
         };
+        self.factory.store.runs[run_idx].review_checkpoint = None;
+        self.factory.persist();
+        if self.factory.storage_blocked().is_some() {
+            return;
+        }
         let worker_name = format!("Factory · {} · {}", cap.label(), intent.title);
         let now = crate::factory::now_secs();
         match self.spawn_factory_worker(
@@ -2106,6 +2224,7 @@ impl Pui {
                 stage.started_at = Some(now);
                 stage.agent_id = Some(agent_id.clone());
                 stage.summary = status.clone();
+                self.capture_review_checkpoint(run_idx, stage_idx, &intent, &agent_id);
                 self.factory.store.record_audit(
                     AuditActor::Agent,
                     "worker_scheduled",
@@ -2117,18 +2236,40 @@ impl Pui {
                     Some(intent.id),
                     Some(cap),
                 );
+                // Persist the exact stage/attempt/worker before any process or prompt.
+                self.factory.persist();
+                self.start_waiting_agents();
             }
             Err(err) => {
-                let stage = &mut self.factory.store.runs[run_idx].stages[stage_idx];
-                stage.status = StageStatus::Failed;
-                stage.error = Some(err.clone());
-                stage.finished_at = Some(now);
-                self.advance_factory_run(run_id, false);
+                self.interrupt_factory_run(
+                    run_id,
+                    &format!("Worker could not be launched: {err}. No repair was started."),
+                );
             }
         }
     }
 }
 
+fn retire_evidence(run: &mut FactoryRun) {
+    let old = std::mem::take(&mut run.evidence);
+    run.review_checkpoint = None;
+    if old.git_candidate.is_some()
+        || old.frozen_checks.is_some()
+        || !old.checks.is_empty()
+        || !old.findings.is_empty()
+        || old.security_summary.is_some()
+        || old.evaluator_summary.is_some()
+    {
+        let idx = run
+            .current_stage_idx
+            .min(run.stages.len().saturating_sub(1));
+        run.evidence_history.push(orchestrator::ArchivedEvidence {
+            stage: idx,
+            attempt: run.stages.get(idx).map_or(0, |s| s.attempt),
+            evidence: old,
+        });
+    }
+}
 fn reset_for_retry(stage: &mut orchestrator::StageExecution) {
     let attempt = stage.attempt;
     *stage = orchestrator::StageExecution::pending(stage.capability);
@@ -2168,17 +2309,26 @@ fn slugify(input: &str) -> String {
     }
 }
 
-fn provision_factory_worktree(repo: &Path, run_id: &str, title: &str) -> Result<Lane, String> {
+fn factory_lane_base(store_dir: Option<&Path>) -> PathBuf {
+    store_dir
+        .and_then(Path::parent)
+        .map(|p| p.join("worktrees"))
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("pui/worktrees")))
+        .unwrap_or_else(|| std::env::temp_dir().join("pui-factory-worktrees"))
+}
+
+fn provision_factory_worktree(
+    base: &Path,
+    repo: &Path,
+    run_id: &str,
+    title: &str,
+) -> Result<Lane, String> {
     let branch = format!(
         "factory/{}-{}",
         slugify(title),
         &run_id[run_id.len().saturating_sub(6)..]
     );
-    let base = dirs::data_local_dir()
-        .map(|d| d.join("pui").join("worktrees"))
-        .unwrap_or_else(|| std::env::temp_dir().join("pui-factory-worktrees"));
-    std::fs::create_dir_all(&base)
-        .map_err(|e| format!("Cannot create worktrees directory: {e}"))?;
+    std::fs::create_dir_all(base).map_err(|e| format!("Cannot create worktrees directory: {e}"))?;
     let wt = base.join(format!("factory-{run_id}"));
     Lane::provision(repo, &wt, &branch)
 }

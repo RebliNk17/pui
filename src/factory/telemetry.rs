@@ -76,7 +76,7 @@ pub fn compute_metrics(intents: &[Intent], runs: &[FactoryRun], now: u64) -> Fac
 
     for run in runs {
         m.total_spend_usd += run.total_cost_usd;
-        if run.started_at >= day_ago {
+        if run.last_cost_at.unwrap_or(run.started_at) >= day_ago {
             m.today_spend_usd += run.total_cost_usd;
         }
         match run.status {
@@ -195,7 +195,14 @@ pub fn export_audit_markdown(
             out.push_str(&format!("- PR: {pr}\n"));
         }
         if let Some(ov) = &run.evidence.scorecard.override_note {
-            out.push_str(&format!("- Human Override: {ov}\n"));
+            if intents
+                .iter()
+                .any(|i| i.id == run.intent_id && !i.attachments.is_empty())
+            {
+                out.push_str("- Human override recorded; see the task’s gate history for the operator note.\n");
+            } else {
+                out.push_str(&format!("- Human Override: {ov}\n"));
+            }
         }
         out.push('\n');
     }

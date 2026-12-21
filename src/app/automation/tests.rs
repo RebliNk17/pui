@@ -300,6 +300,46 @@ fn busy_creator_coalesces_cron_and_quitting_keeps_jobs_enabled() {
     assert!(a.automation.jobs[0].enabled);
 }
 #[test]
+fn scheduled_factory_callback_uses_the_firing_transport_never_its_replacement() {
+    use crate::factory::intent::IntentStatus;
+    for kind in ["cron", "monitor"] {
+        let mut a = app(&egui::Context::default());
+        a.factory = Default::default();
+        a.state.provider = "fixture".into();
+        a.state.model = "chosen".into();
+        let id = create(&mut a, kind);
+        a.factory.store.triggers.scheduled_rules.push(serde_json::from_value(json!({
+            "id":"fixture", "enabled":true,"job_id":id,"blueprint_id":"feature-delivery","auto_launch":true
+        })).unwrap());
+        a.automation.jobs[0].next_run = now() - 1;
+        a.poll_automation();
+        assert!(a.automation.jobs[0].factory_origin.is_some());
+        let saved = serde_json::to_value(&a.automation.jobs[0]).unwrap();
+        assert!(saved.get("factory_origin").is_none());
+        a.client = Some(rpc::Client::stub());
+        if kind == "cron" {
+            a.poll_automation();
+            let key = a.automation.mail.keys().next().unwrap().clone();
+            a.automation_response(&key, &json!({"success":true}));
+        } else {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while a.automation.running.contains_key(&id) {
+                assert!(std::time::Instant::now() < deadline);
+                a.poll_automation();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(
+            a.factory.store.intents[0].status,
+            IntentStatus::Draft,
+            "{kind}"
+        );
+        a.poll_factory();
+        assert!(a.factory.store.runs.is_empty());
+    }
+}
+
+#[test]
 fn background_delivery_never_navigates_or_sends_to_visible_chat() {
     let mut a = app(&egui::Context::default());
     create(&mut a, "cron");

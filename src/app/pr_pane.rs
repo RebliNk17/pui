@@ -317,6 +317,7 @@ enum FetchOutcome {
 }
 
 struct InFlightFetch {
+    factory_origin: Option<Box<agents::FactoryLaunchContext>>,
     /// True when the fetch came from an explicit "Detect branch PR" with no bound PR yet.
     detect_only: bool,
     /// Optional explicit URL fetched (if any).
@@ -326,6 +327,7 @@ struct InFlightFetch {
 }
 
 struct PendingStatusRpc {
+    factory_origin: Option<Box<agents::FactoryLaunchContext>>,
     source: String,
     rpc_id: String,
     /// When Some(url), we are fetching an ad-hoc URL without replacing the chat's binding.
@@ -1198,10 +1200,12 @@ impl Pui {
         if let Some(binding) = self.pr_pane.bindings.get_mut(agent_id) {
             binding.loading = true;
         }
+        let factory_origin = self.factory_pr_request_origin(agent_id);
         let rx = spawn_pr_fetch(&self.ctx, url.clone(), cwd.clone());
         self.pr_pane.in_flight.insert(
             agent_id.to_owned(),
             InFlightFetch {
+                factory_origin,
                 detect_only,
                 requested_url: url,
                 cwd,
@@ -1210,12 +1214,31 @@ impl Pui {
         );
     }
 
+    fn factory_pr_request_origin(&self, id: &str) -> Option<Box<agents::FactoryLaunchContext>> {
+        let config = &self.factory.store.triggers;
+        (config.any_pr_trigger_enabled() && config.pr_auto_launch)
+            .then(|| self.factory_launch_context(id).ok())
+            .flatten()
+            .map(Box::new)
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn apply_pr_detail_update(&mut self, agent_id: &str, detail: PrDetail) {
+        let origin = self.factory_pr_request_origin(agent_id);
+        self.apply_fetched_pr_detail(agent_id, detail, origin.as_deref());
+    }
+
     /// Processes a freshly fetched `PrDetail` for `agent_id`: updates cached detail,
     /// mirrors the status into `self.pulls` so inline chat capsules & inspector rows
     /// update on the same frame, disables Auto-fix when Merged/Closed, auto-archives
     /// the bound chat when opted in, and delivers one structured wake prompt if
     /// Auto-fix is ON and a new actionable fingerprint appeared.
-    pub(in crate::app) fn apply_pr_detail_update(&mut self, agent_id: &str, mut detail: PrDetail) {
+    fn apply_fetched_pr_detail(
+        &mut self,
+        agent_id: &str,
+        mut detail: PrDetail,
+        origin: Option<&agents::FactoryLaunchContext>,
+    ) {
         let external_url = detail.url.clone();
         let external_status = pr_detail_to_pull_status(&detail);
         let pr_trigger_signal = if !detail.state.is_terminal()
@@ -1287,7 +1310,7 @@ impl Pui {
         }
 
         if let Some(signal) = pr_trigger_signal {
-            self.notify_factory_pr_signal(agent_id, &signal);
+            self.notify_factory_pr_signal(origin.filter(|ctx| ctx.source == agent_id), &signal);
         }
 
         if auto_fix_enabled {
@@ -1775,7 +1798,11 @@ impl Pui {
                     if agent_id == self.agents.active {
                         self.pr_pane.input_error = None;
                     }
-                    self.apply_pr_detail_update(&agent_id, detail);
+                    self.apply_fetched_pr_detail(
+                        &agent_id,
+                        detail,
+                        flight.factory_origin.as_deref(),
+                    );
                 }
                 FetchOutcome::Error(err) => {
                     if let Some(binding) = self.pr_pane.bindings.get_mut(&agent_id) {
@@ -1841,7 +1868,11 @@ impl Pui {
                                             },
                                         );
                                     }
-                                    self.apply_pr_detail_update(&rpc.source, detail.clone());
+                                    self.apply_fetched_pr_detail(
+                                        &rpc.source,
+                                        detail.clone(),
+                                        rpc.factory_origin.as_deref(),
+                                    );
                                     self.pr_pane
                                         .bindings
                                         .get(&rpc.source)
@@ -1988,7 +2019,9 @@ impl Pui {
                 .bindings
                 .get(source)
                 .is_some_and(|b| b.url == parsed.url);
+            let factory_origin = self.factory_pr_request_origin(source);
             self.pr_pane.pending_rpcs.push(PendingStatusRpc {
+                factory_origin,
                 source: source.to_owned(),
                 rpc_id: rpc_id.to_owned(),
                 adhoc_url: (!is_bound_same).then_some(parsed.url),
@@ -2004,7 +2037,9 @@ impl Pui {
             .unwrap_or_else(|| self.prefs.cwd.clone());
         let target_url = self.pr_pane.bindings.get(source).map(|b| b.url.clone());
         let rx = spawn_pr_fetch(&self.ctx, target_url, cwd);
+        let factory_origin = self.factory_pr_request_origin(source);
         self.pr_pane.pending_rpcs.push(PendingStatusRpc {
+            factory_origin,
             source: source.to_owned(),
             rpc_id: rpc_id.to_owned(),
             adhoc_url: None,
@@ -3648,6 +3683,55 @@ mod tests {
         app.ultracode_ready = true;
         app.ensure_agent();
         app
+    }
+
+    #[test]
+    fn stale_factory_pr_fetch_and_status_rpc_cannot_borrow_a_replacement_owner() {
+        for rpc_status in [false, true] {
+            let mut app = test_app(&egui::Context::default());
+            app.factory = Default::default();
+            app.state.provider = "fixture".into();
+            app.state.model = "chosen".into();
+            app.factory.store.triggers.pr_ci_failures_enabled = true;
+            app.factory.store.triggers.pr_auto_launch = true;
+            let id = app.agents.active.clone();
+            let factory_origin = Some(app.factory_pr_request_origin(&id).unwrap());
+            let (tx, rx) = mpsc::channel();
+            if rpc_status {
+                app.pr_pane.pending_rpcs.push(PendingStatusRpc {
+                    factory_origin,
+                    source: id.clone(),
+                    rpc_id: "fixture".into(),
+                    adhoc_url: None,
+                    rx: Some(rx),
+                });
+            } else {
+                app.pr_pane.in_flight.insert(
+                    id.clone(),
+                    InFlightFetch {
+                        factory_origin,
+                        detect_only: false,
+                        requested_url: None,
+                        cwd: app.prefs.cwd.clone(),
+                        rx,
+                    },
+                );
+            }
+            app.client = Some(rpc::Client::stub());
+            tx.send(FetchOutcome::Detail(Box::new(parse_pr_detail_json(
+                &sample_pr_json(),
+                None,
+            ))))
+            .unwrap();
+            app.poll_pr_pane();
+            assert!(app.pr_pane.bindings[&id].detail.is_some());
+            assert_eq!(
+                app.factory.store.intents[0].status,
+                crate::factory::intent::IntentStatus::Draft
+            );
+            app.poll_factory();
+            assert!(app.factory.store.runs.is_empty());
+        }
     }
 
     fn sample_pr_json() -> Value {

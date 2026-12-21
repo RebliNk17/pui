@@ -186,6 +186,9 @@ fn index_digest(lane: &Lane) -> Result<String, String> {
     Ok(crate::hex::lower(Sha256::digest(bytes)))
 }
 impl Candidate {
+    pub(crate) fn index_identity(&self) -> &str {
+        &self.index_digest
+    }
     pub fn capture(lane: &Lane) -> Result<Self, String> {
         Self::prepare_index(lane).map(|(candidate, _)| candidate)
     }

@@ -183,6 +183,9 @@ impl AssuranceScorecard {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EvidencePack {
+    /// Set only by a completed host evaluation; Some(empty) means an explicitly empty manifest, not absent evidence.
+    #[serde(default)]
+    pub frozen_checks: Option<Vec<(String, String)>>,
     /// Immutable Git objects used for the diff and independent review. Audit only, not launch authority.
     #[serde(default)]
     pub git_candidate: Option<(String, String)>,

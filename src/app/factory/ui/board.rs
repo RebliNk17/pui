@@ -141,6 +141,14 @@ pub(super) fn recent_audit<'a>(
             q.is_empty()
                 || ev.summary.to_ascii_lowercase().contains(&q)
                 || ev.kind.to_ascii_lowercase().contains(&q)
+                || ev
+                    .intent_id
+                    .as_ref()
+                    .is_some_and(|id| id.to_ascii_lowercase().contains(&q))
+                || ev
+                    .run_id
+                    .as_ref()
+                    .is_some_and(|id| id.to_ascii_lowercase().contains(&q))
                 || ev.actor.label().to_ascii_lowercase().contains(&q)
                 || ev
                     .capability
@@ -165,18 +173,38 @@ pub(super) fn icon_action(
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum FactoryConfirm {
-    RemoveIntent { id: String, title: String },
-    DeleteBlueprint { id: String, name: String },
-    CancelRun { id: String, title: String },
+    RemoveIntent {
+        id: String,
+        title: String,
+    },
+    DeleteBlueprint {
+        id: String,
+        name: String,
+    },
+    CancelRun {
+        id: String,
+        title: String,
+    },
     ScanRepository(PathBuf),
     LoadRepository(PathBuf),
+    Setting {
+        tab: FactoryTab,
+        proposal: super::handbook::Proposal,
+    },
+    ResetDemo,
+    ResolveWorker {
+        run_id: String,
+        task_id: String,
+    },
 }
 
 impl FactoryConfirm {
     fn tab(&self) -> FactoryTab {
         match self {
+            Self::Setting { tab, .. } => *tab,
+            Self::ResetDemo => FactoryTab::DemoTools,
             Self::RemoveIntent { .. } => FactoryTab::Queue,
-            Self::CancelRun { .. } => FactoryTab::Floor,
+            Self::CancelRun { .. } | Self::ResolveWorker { .. } => FactoryTab::Floor,
             Self::ScanRepository(_) | Self::LoadRepository(_) | Self::DeleteBlueprint { .. } => {
                 FactoryTab::Context
             }
@@ -206,7 +234,7 @@ fn clear_confirm(ctx: &egui::Context) {
 impl Pui {
     /// Repository and file exports are disabled in the demo so previews never
     /// write to, or import from, a real checkout.
-    pub(super) fn factory_file_io_blocked(&self) -> Option<&'static str> {
+    pub(in crate::app::factory) fn factory_file_io_blocked(&self) -> Option<&'static str> {
         self.demo
             .then_some("Unavailable in the demo workspace. Open a real workspace to use files.")
     }
@@ -225,6 +253,9 @@ impl Pui {
         }
         ctx.data_mut(|d| d.insert_temp(confirm_id(), (confirm.clone(), frame)));
         let (title, description, cancel, action, note) = match &confirm {
+            FactoryConfirm::Setting {proposal,..} => ("Change this Factory setting?",proposal.summary(),"Cancel",if matches!(proposal.change,super::handbook::Change::Restore(_)) {"Restore default"}else{"Apply setting"},None),
+            FactoryConfirm::ResetDemo => ("Reset the sample Factory?","Discard this sample session’s edits and reload the demonstration records. Live settings are not affected.".into(),"Keep sample","Reset demo",None),
+            FactoryConfirm::ResolveWorker{run_id,..}=>("Release the reserved lane?",format!("Only continue if you independently verified that the previous worker for {run_id} has exited and inspected its worktree. This closes the uncertainty record without replaying work or authorizing a release. Other admitted tasks may use the freed lane."),"Keep lane reserved","I verified exit",None),
             FactoryConfirm::RemoveIntent { title, .. } => (
                 "Remove intent?",
                 format!(
@@ -301,7 +332,59 @@ impl Pui {
 
     pub(super) fn apply_factory_confirm(&mut self, confirm: FactoryConfirm) {
         match confirm {
+            FactoryConfirm::Setting { tab, proposal } => {
+                if self.factory.open && self.factory.tab == tab {
+                    self.apply_setting(proposal);
+                }
+            }
+            FactoryConfirm::ResetDemo => {
+                if self.demo
+                    && self.factory.open
+                    && self.factory.tab == FactoryTab::DemoTools
+                    && self.factory.store_dir.is_none()
+                    && self.factory.host_rx.is_empty()
+                    && self.factory.admissions.is_empty()
+                {
+                    self.factory = Factory::load(true, &self.prefs.cwd);
+                    self.factory.open = true;
+                    self.factory.notice = Some("Sample Factory reset.".into());
+                }
+            }
+            FactoryConfirm::ResolveWorker { run_id, task_id } => {
+                if self.factory.storage_blocked().is_some()
+                    || self.factory.selected_run.as_ref() != Some(&run_id)
+                    || self.factory.desk.selected.as_ref() != Some(&task_id)
+                    || self.factory.pending_host_runs.contains(&run_id)
+                    || self.agents.factory_runs.contains_key(&run_id)
+                {
+                    return;
+                }
+                let Some(run) = self.factory.store.runs.iter_mut().find(|r| {
+                    r.id == run_id
+                        && r.intent_id == task_id
+                        && r.unresolved_worker
+                        && r.status == RunStatus::Failed
+                }) else {
+                    return;
+                };
+                run.unresolved_worker = false;
+                run.review_checkpoint = None;
+                self.factory.store.record_audit(AuditActor::Human,"worker_exit_reviewed",format!("Operator attested to previous worker exit for {run_id}; lane released. No action replayed."),Some(run_id),Some(task_id),None);
+                self.factory.persist();
+            }
             FactoryConfirm::RemoveIntent { id, title } => {
+                if self
+                    .factory
+                    .store
+                    .runs
+                    .iter()
+                    .any(|r| r.intent_id == id && r.unresolved_worker)
+                {
+                    self.factory.error = Some(
+                        "Resolve the previous worker's exit before removing this task.".into(),
+                    );
+                    return;
+                }
                 let Some(intent) = self.factory.store.intents.iter().find(|i| i.id == id) else {
                     return;
                 };
@@ -310,6 +393,17 @@ impl Pui {
                         Some("Cancel this intent's run before removing it.".into());
                     return;
                 }
+                if self
+                    .factory
+                    .store
+                    .intents
+                    .iter()
+                    .any(|t| t.id != id && t.prerequisites.iter().any(|l| l.source == id && !l.met))
+                {
+                    self.factory.error = Some("Another task is waiting for this task. Unlink the pending prerequisite before removing it.".into());
+                    return;
+                }
+                let has_files = !intent.attachments.is_empty();
                 self.factory.admissions.remove(&id);
                 self.factory.store.intents.retain(|i| i.id != id);
                 self.factory.store.record_audit(
@@ -317,11 +411,18 @@ impl Pui {
                     "intent_removed",
                     format!("Removed intent \"{title}\""),
                     None,
-                    Some(id),
+                    Some(id.clone()),
                     None,
                 );
                 self.factory.notice = Some(format!("Removed \u{201c}{title}\u{201d}."));
                 self.factory.persist();
+                if has_files
+                    && self.factory.storage_blocked().is_none()
+                    && let Some(dir) = &self.factory.store_dir
+                    && let Err(e) = crate::factory::attachments::remove_originals(dir, &id)
+                {
+                    self.factory.error = Some(e);
+                }
             }
             FactoryConfirm::DeleteBlueprint { id, name } => {
                 if self.factory.store.delete_custom_blueprint(&id) {

@@ -74,6 +74,221 @@ impl Repo {
     }
 }
 #[test]
+fn review_recovery_verifies_the_original_candidate_and_does_not_replay_checks() {
+    let repo = Repo::new();
+    let mut app = fixture();
+    let id = run(&mut app, Capability::Evaluate);
+    let candidate = repo.candidate();
+    let marker = repo.tmp.join("must-not-run");
+    app.factory.store.intents[0].repo = repo.lane.repo.clone();
+    app.factory.store.intents[0].acceptance_criteria.push(
+        crate::factory::intent::AcceptanceCriterion::new(
+            "CHK-1",
+            "Synthetic saved receipt",
+            Some(format!("touch {}", marker.display())),
+        ),
+    );
+    let r = &mut app.factory.store.runs[0];
+    r.repo = repo.lane.repo.clone();
+    r.worktree = Some(repo.lane.root.clone());
+    r.branch = Some(repo.lane.branch.clone());
+    r.evidence.git_candidate = Some((candidate.lane.head.clone(), candidate.tree.clone()));
+    r.evidence.frozen_checks = Some(vec![(
+        "CHK-1".into(),
+        format!("touch {}", marker.display()),
+    )]);
+    r.evidence.checks.push(CheckEvidence {
+        id: "CHK-1".into(),
+        command: format!("touch {}", marker.display()),
+        passed: true,
+        exit_code: 0,
+        duration_ms: 1,
+        output_excerpt: "fixture receipt".into(),
+        ran_at: 1,
+    });
+    let ctx = app.agents.factory_runs.get_mut(&id).unwrap();
+    ctx.candidate = Some(candidate);
+    ctx.lane = Some(repo.lane.clone());
+    app.launch_capability_agent(&id, 0);
+    let aid = worker(&app, &id);
+    app.factory.store.policy.auto_restart_readonly_worker = true;
+    app.agents.parked.get_mut(&aid).unwrap().client =
+        Some(rpc::Client::process_fixture(app.ctx.clone()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.factory.store.runs[0]
+        .review_checkpoint
+        .as_ref()
+        .unwrap()
+        .worker_pid
+        .is_none()
+    {
+        assert!(Instant::now() < deadline);
+        app.poll_factory();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // This is the supervisor-observed PID of the actual review transport, not an unrelated process.
+    app.agents
+        .parked
+        .get_mut(&aid)
+        .unwrap()
+        .client
+        .as_mut()
+        .unwrap()
+        .send(json!({"type":"fixture_review_exit"}))
+        .unwrap();
+    while !app.factory.review_transport_lost.contains(&aid) {
+        assert!(Instant::now() < deadline);
+        app.poll_other_agents();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.factory.store.runs[0]
+            .review_checkpoint
+            .as_ref()
+            .unwrap()
+            .usage_confirmed
+    );
+    app.poll_factory();
+    assert!(app.factory.pending_host_runs.contains(&id));
+    let (_, receiver) = app.factory.host_rx.pop().unwrap();
+    let result = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+    app.handle_factory_host_result(result);
+    assert_eq!(app.factory.store.runs[0].recovery_attempts, 1);
+    assert_ne!(worker(&app, &id), aid);
+    assert_eq!(app.factory.store.runs[0].total_cost_usd, 0.25);
+    assert_eq!(app.factory.store.runs[0].stages[0].cost_usd, 0.);
+    assert_eq!(app.factory.store.runs[0].stages[0].attempt, 2);
+    assert!(app.factory.host_rx.is_empty());
+    assert!(!marker.exists());
+    let cp = app.factory.store.runs[0].review_checkpoint.clone().unwrap();
+    fs::write(repo.lane.root.join("edit"), "newer work").unwrap();
+    assert!(
+        super::super::recovery::verify_checkpoint(
+            &repo.lane.repo,
+            &repo.lane.root,
+            &repo.lane.branch,
+            &cp
+        )
+        .is_err()
+    );
+}
+#[test]
+fn relaunch_recovery_requires_matching_session_id_and_explicit_check_completion() {
+    let repo = Repo::new();
+    let dir = repo.tmp.join("store");
+    let session = repo.tmp.join("source.jsonl");
+    fs::write(&session, "fixture").unwrap();
+    let mut original = fixture();
+    original.factory.open_store(dir.clone());
+    original.state.session_file = Some(session.display().to_string());
+    original.state.session_id = Some("session-a".into());
+    assert!(original.sync.claim(&session).unwrap());
+    let id = run(&mut original, Capability::Evaluate);
+    let base = factory_lane_base(Some(&dir));
+    let lane = provision_factory_worktree(&base, &repo.lane.repo, &id, "Relaunch fixture").unwrap();
+    let candidate = Candidate::capture(&lane).unwrap();
+    original.factory.store.intents[0].repo = lane.repo.clone();
+    let r = &mut original.factory.store.runs[0];
+    r.repo = lane.repo.clone();
+    r.branch = Some(lane.branch.clone());
+    r.worktree = Some(lane.root.clone());
+    r.evidence.git_candidate = Some((lane.head.clone(), candidate.tree.clone()));
+    let ctx = original.agents.factory_runs.get_mut(&id).unwrap();
+    ctx.candidate = Some(candidate);
+    ctx.lane = Some(lane);
+    original.launch_capability_agent(&id, 0);
+    assert!(
+        original.factory.store.runs[0].review_checkpoint.is_none(),
+        "empty receipts without a completed host manifest cannot recover"
+    );
+    original.factory.store.runs[0].evidence.frozen_checks = Some(vec![]);
+    let aid = worker(&original, &id);
+    let intent = original.factory.store.intents[0].clone();
+    original.capture_review_checkpoint(0, 0, &intent, &aid);
+    original.factory.store.policy.recover_on_relaunch = true;
+    original.agents.parked.get_mut(&aid).unwrap().client =
+        Some(rpc::Client::process_fixture(original.ctx.clone()));
+    let limit = Instant::now() + Duration::from_secs(10);
+    while original.factory.store.runs[0]
+        .review_checkpoint
+        .as_ref()
+        .unwrap()
+        .worker_pid
+        .is_none()
+    {
+        assert!(Instant::now() < limit);
+        original.poll_factory();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Loss of the transient run context is not loss of the RPC worker. A matching
+    // supervised live process is reattached with no new worker, cost or attempt.
+    original.agents.parked.get_mut(&aid).unwrap().connected = true;
+    original.agents.factory_runs.remove(&id);
+    let workers_before = original.agents.nodes.len();
+    original.poll_factory();
+    assert!(original.factory.pending_host_runs.contains(&id));
+    let (_, rx) = original.factory.host_rx.pop().unwrap();
+    original.handle_factory_host_result(rx.recv_timeout(Duration::from_secs(30)).unwrap());
+    assert_eq!(original.factory.store.runs[0].recovery_attempts, 0);
+    assert_eq!(worker(&original, &id), aid);
+    assert_eq!(original.agents.nodes.len(), workers_before);
+    assert!(
+        original
+            .factory
+            .store
+            .audit
+            .iter()
+            .any(|e| e.kind == "worker_reattached")
+    );
+    original
+        .agents
+        .parked
+        .get_mut(&aid)
+        .unwrap()
+        .client
+        .as_mut()
+        .unwrap()
+        .send(json!({"type":"fixture_review_exit"}))
+        .unwrap();
+    while !original.factory.review_transport_lost.contains(&aid) {
+        assert!(Instant::now() < limit);
+        original.poll_other_agents();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    original.factory.persist();
+    drop(original);
+    let raw = fs::read(dir.join("state.json")).unwrap();
+    for (session_id, works) in [("session-b", false), ("session-a", true)] {
+        fs::write(dir.join("state.json"), &raw).unwrap();
+        let mut next = fixture();
+        next.state.session_file = Some(session.display().to_string());
+        next.state.session_id = Some(session_id.into());
+        assert!(next.sync.claim(&session).unwrap());
+        next.factory.open_store(dir.clone());
+        next.poll_factory();
+        if works {
+            assert!(next.factory.pending_host_runs.contains(&id));
+            let (_, rx) = next.factory.host_rx.pop().unwrap();
+            next.handle_factory_host_result(rx.recv_timeout(Duration::from_secs(30)).unwrap());
+            assert_eq!(next.factory.store.runs[0].stages[0].attempt, 2);
+            assert_eq!(next.factory.store.runs[0].status, RunStatus::Running);
+            assert_eq!(next.factory.store.runs[0].total_cost_usd, 0.25);
+        } else {
+            assert!(next.factory.store.runs[0].review_required);
+            assert!(next.factory.store.runs[0].review_checkpoint.is_none());
+            assert!(next.factory.host_rx.is_empty());
+            assert_eq!(next.agents.nodes.len(), 1);
+        }
+    }
+}
+#[test]
+fn recovery_does_not_treat_missing_pid_or_live_pid_as_death() {
+    assert!(!super::super::recovery::old_process_gone(None));
+    assert!(!super::super::recovery::old_process_gone(Some(
+        std::process::id()
+    )));
+}
+#[test]
 fn verified_tree_covers_renames_untracked_binary_and_mode_and_publishes_without_touching_source() {
     let repo = Repo::new();
     let root = &repo.lane.root;

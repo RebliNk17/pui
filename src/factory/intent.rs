@@ -357,12 +357,19 @@ pub struct Intent {
     pub id: String,
     pub title: String,
     pub objective: String,
+    /// None means no snapshot was recorded; Some("") is a deliberately empty brief.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory_default_brief: Option<String>,
     #[serde(default)]
     pub constraints: String,
     #[serde(default)]
     pub non_goals: String,
     #[serde(default)]
     pub acceptance_criteria: Vec<AcceptanceCriterion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<super::attachments::Attachment>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub design_rules: String,
     pub repo: PathBuf,
     #[serde(default)]
     pub environment_id: Option<String>,
@@ -395,6 +402,17 @@ pub struct Intent {
     pub updated_at: u64,
     #[serde(default)]
     pub active_run_id: Option<String>,
+    /// Inert source link for a reviewed Factory follow-up (never a launch dependency).
+    #[serde(default)]
+    pub follow_up_of: Option<String>,
+    /// Chat intake provenance without retaining the session path or copying its transcript.
+    #[serde(default)]
+    pub from_session: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prerequisites: Vec<super::handoffs::TaskLink>,
+    /// A desired start mode, never permission to launch on its own.
+    #[serde(default)]
+    pub auto_handoff: bool,
 }
 
 fn default_priority() -> u8 {
@@ -425,9 +443,12 @@ impl Intent {
             id: format!("intent-{}", &uuid::Uuid::new_v4().to_string()[..8]),
             title: title.into(),
             objective: objective.into(),
+            factory_default_brief: None,
             constraints: String::new(),
             non_goals: String::new(),
             acceptance_criteria: Vec::new(),
+            attachments: Vec::new(),
+            design_rules: String::new(),
             repo,
             environment_id: None,
             blueprint_id: blueprint_id.into(),
@@ -444,7 +465,15 @@ impl Intent {
             created_at: now,
             updated_at: now,
             active_run_id: None,
+            follow_up_of: None,
+            from_session: false,
+            prerequisites: Vec::new(),
+            auto_handoff: false,
         }
+    }
+
+    pub fn waiting_on_tasks(&self) -> bool {
+        self.prerequisites.iter().any(|link| !link.met)
     }
 
     pub fn executable_checks(&self) -> Vec<(String, String)> {

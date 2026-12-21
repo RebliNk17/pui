@@ -308,6 +308,7 @@ fn board_column_configure_button_is_keyboard_operable_and_opens_the_recipe() {
     let mut app = demo_app(&ctx);
     app.open_factory();
     app.factory.tab = FactoryTab::Floor;
+    app.factory.desk.board = true;
     app.factory.floor_kanban = true;
     for _ in 0..2 {
         frame(&ctx, &mut app, vec![]);
@@ -416,6 +417,12 @@ fn context_import_needs_confirmation_for_the_displayed_repository() {
     app.factory.draft.target_repo = Some(repo.clone());
     app.factory.store.context_for_mut(&repo).architecture = "Local edits".into();
     frame(&ctx, &mut app, vec![]);
+    let out = frame(&ctx, &mut app, vec![]);
+    let notes = crate::app::files::tests::text(&out, "Repository notes");
+    click(&ctx, &mut app, notes);
+    for _ in 0..12 {
+        frame(&ctx, &mut app, vec![]);
+    }
     let out = frame(&ctx, &mut app, vec![]);
     let pos = crate::app::files::tests::text(&out, "Load from repo…");
     click(&ctx, &mut app, pos);
