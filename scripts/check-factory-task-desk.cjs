@@ -46,11 +46,27 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     await page.locator('[data-pick="1042"]').click();
     assert.match(await page.locator('[data-pick="1042"]').innerText(),/Interrupted.*Evaluate · 4\/6/s);
     assert.match(await page.locator('[data-pick="1041"]').innerText(),/Needs approval.*Release · 7\/7/s);
+    const build=page.locator('#stage-1042-2');
+    await build.locator(':scope > summary').click();
+    assert.match(await build.locator('.attempt > .worker-record > .reply').innerText(), /regression-test review/);
+    const children=build.locator('.child-worker'); assert.equal(await children.count(),2);
+    for (const [i,reply] of [/affected packages/, /did not run the host checks/].entries()) {
+      await children.nth(i).locator('summary').click(); assert.match(await children.nth(i).locator('.reply').innerText(),reply);
+    }
+    const initialEval=page.locator('#stage-1042-3'); await initialEval.locator('summary').click();
+    assert.match(await initialEval.locator('.no-reply').innerText(),/disconnected before a reply/);
+    assert.equal(await initialEval.locator('.reply').count(),0);
+    await initialEval.locator('summary').click();
+    const pending=page.locator('#stage-1042-4'); await pending.locator('summary').click();
+    assert.match(await pending.locator('.no-reply').innerText(),/Not started/);
+    assert.equal(await page.evaluate(()=>current().retries),0);
     await button('View checkpoint').click(); assert.ok(await page.locator('#evidence').evaluate(el => el.open));
     await page.locator('#brief > summary').click(); await page.locator('#history > summary').click();
     assert.equal(await page.locator('.task-fold[open]').count(), 3);
     await page.locator('[data-pick="1041"]').click(); assert.equal(await page.locator('.task-fold[open]').count(), 0);
     assert.equal(await page.locator('h1').textContent(), 'Clarify review labels');
+    assert.equal(await page.locator('.child-worker').count(),0);
+    assert.equal(await page.locator('.stage[open]').count(),0);
     await sim('App relaunches');
     assert.equal(await page.evaluate(() => current().status), 'gate');
     await page.locator('[data-pick="1042"]').click();
@@ -59,7 +75,13 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     assert.equal(await page.evaluate(() => current().retries), 1);
     await page.clock.install();
     await sim('Worker exits unexpectedly');
+    await button('View worker output').click();
+    assert.equal(await initialEval.locator('.attempt').count(),3);
+    assert.match(await initialEval.locator('.attempt').first().innerText(),/Attempt 3/);
+    const repliesBefore=await initialEval.locator('.reply').count();
     await page.clock.runFor(10500);
+    assert.equal(await initialEval.getAttribute('open'),'');
+    assert.equal(await initialEval.locator('.reply').count(),repliesBefore+1);
     assert.deepEqual(await page.evaluate(() => [current().status,current().at,current().tries[3]]), ['gate',5,3]);
     await button('Review release').click();
     await button('Close').click();
@@ -78,6 +100,7 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     await back(); await sim('Worker exits unexpectedly');
     assert.equal(await page.evaluate(() => current().status), 'interrupted');
     await page.reload(); assert.equal(await page.evaluate(() => current().status), 'interrupted');
+    await build.locator(':scope > summary').click(); assert.equal(await build.locator('.child-worker').count(),2);
     await button('Resume Evaluate').click(); assert.equal(await page.evaluate(() => current().tries[3]), 2);
     assert.equal(await page.locator('#destinations,[role=tablist]').count(),0);
     await button('New task').click();
