@@ -243,6 +243,38 @@ fn card_hover_icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> egui:
         .on_hover_text(tooltip)
 }
 
+/// Single-line, baseline-aligned clickable card title that never inflates row height
+/// (unlike `egui::Button::new(...).frame(false)`, which adds `interact_size.y` padding).
+/// Shows an optional explicit tooltip, or falls back to the full title only when truncated.
+fn card_title_button(
+    ui: &mut egui::Ui,
+    title: &str,
+    size: f32,
+    color: Color32,
+    tooltip: Option<&str>,
+) -> egui::Response {
+    let available = ui.available_width().max(16.0);
+    let full_w = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), FontId::proportional(size), color)
+        .size()
+        .x;
+    let resp = ui
+        .add(
+            egui::Label::new(RichText::new(title).size(size).color(color))
+                .truncate()
+                .sense(Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip)
+    } else if full_w > available + 1.0 {
+        resp.on_hover_text(title)
+    } else {
+        resp
+    }
+}
+
 fn shell_preview_lines(output: &str, max_lines: usize) -> Vec<&str> {
     let mut lines: Vec<&str> = output
         .lines()
@@ -548,18 +580,7 @@ impl Pui {
                                 |ui| {
                                     ui.set_max_width(left_w);
                                     icons::inline(ui, Icon::Agents, colors.accent);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(wf_name)
-                                                    .size(11.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(wf_name)
+                                    if card_title_button(ui, wf_name, 11.5, colors.text, None)
                                         .clicked()
                                     {
                                         action = PanelAction::OpenDynamicWorkflow;
@@ -594,18 +615,7 @@ impl Pui {
                                 |ui| {
                                     ui.set_max_width(left_w);
                                     icons::inline(ui, Icon::Terminal, colors.muted);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(&shell.title)
-                                                    .size(11.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(&shell.title)
+                                    if card_title_button(ui, &shell.title, 11.5, colors.text, None)
                                         .clicked()
                                     {
                                         action = PanelAction::ToggleShell(shell.id.clone());
@@ -640,18 +650,7 @@ impl Pui {
                                 |ui| {
                                     ui.set_max_width(left_w);
                                     icons::inline(ui, Icon::Agents, colors.muted);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(&agent.name)
-                                                    .size(11.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(&agent.name)
+                                    if card_title_button(ui, &agent.name, 11.5, colors.text, None)
                                         .clicked()
                                     {
                                         action = PanelAction::OpenAgent(agent.id.clone());
@@ -680,18 +679,7 @@ impl Pui {
                                 |ui| {
                                     ui.set_max_width(left_w);
                                     icons::inline(ui, Icon::Clock, colors.muted);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(job_name)
-                                                    .size(11.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(job_name)
+                                    if card_title_button(ui, job_name, 11.5, colors.text, None)
                                         .clicked()
                                     {
                                         action = PanelAction::OpenAutomation;
@@ -1275,17 +1263,9 @@ impl Pui {
                                     ui.set_max_width(left_w);
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     icons::inline(ui, Icon::Clock, colors.muted);
-                                    let btn = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(name).size(12.5).color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(name);
-                                    if btn.clicked() {
+                                    if card_title_button(ui, name, 12.5, colors.text, None)
+                                        .clicked()
+                                    {
                                         action = PanelAction::OpenAutomation;
                                     }
                                 },
@@ -1421,18 +1401,16 @@ impl Pui {
                                         colors.muted
                                     };
                                     icons::inline(ui, Icon::Board, icon_color);
-                                    let title_resp = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(&wf.name)
-                                                    .size(12.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(&wf.objective);
+                                    let wf_tip = (!wf.objective.trim().is_empty()
+                                        && wf.objective.trim() != wf.name.trim())
+                                    .then_some(wf.objective.as_str());
+                                    let title_resp = card_title_button(
+                                        ui,
+                                        &wf.name,
+                                        12.5,
+                                        colors.text,
+                                        wf_tip,
+                                    );
                                     if title_resp.double_clicked() {
                                         ui.ctx().data_mut(|d| d.insert_temp(full_id, true));
                                     } else if chev_resp
@@ -1706,16 +1684,8 @@ impl Pui {
                                             colors.muted
                                         },
                                     );
-                                    let title_resp = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(&title).size(12.5).color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(&title);
+                                    let title_resp =
+                                        card_title_button(ui, &title, 12.5, colors.text, None);
                                     if title_resp.double_clicked() {
                                         action = PanelAction::OpenWorkflow(task.id.clone());
                                     } else if chev_resp
@@ -1862,11 +1832,8 @@ impl Pui {
                                         action = PanelAction::StopAgent(agent.id.clone());
                                     }
                                 }
-                                let open_resp = card_hover_icon_button(
-                                    ui,
-                                    Icon::Expand,
-                                    "Open full detail",
-                                );
+                                let open_resp =
+                                    card_hover_icon_button(ui, Icon::Expand, "Open full detail");
                                 any_focused |= open_resp.has_focus();
                                 if open_resp.clicked() {
                                     action = PanelAction::OpenAgent(agent.id.clone());
@@ -1911,21 +1878,8 @@ impl Pui {
                                         colors.muted
                                     };
                                     icons::inline(ui, Icon::Agents, icon_color);
-                                    let title_resp = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(&agent.name)
-                                                    .size(12.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!(
-                                            "{} · Click to toggle preview · Double-click to open full detail",
-                                            agent.name
-                                        ));
+                                    let title_resp =
+                                        card_title_button(ui, &agent.name, 12.5, colors.text, None);
                                     if title_resp.double_clicked() {
                                         action = PanelAction::OpenAgent(agent.id.clone());
                                     } else if chev_resp
@@ -1947,17 +1901,13 @@ impl Pui {
 
                     // Inline expandable live preview drawer: latest assistant/tool snippet + model & cost.
                     if drawer_open {
-                        let has_meta = !agent.model_label.is_empty()
-                            || agent.cost > 0.0
-                            || agent.tokens > 0;
+                        let has_meta =
+                            !agent.model_label.is_empty() || agent.cost > 0.0 || agent.tokens > 0;
                         if agent.latest_snippet.is_some() || has_meta {
                             ui.add_space(5.0);
                             egui::Frame::new()
                                 .fill(if nested { colors.surface } else { colors.bg })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    colors.border.gamma_multiply(0.7),
-                                ))
+                                .stroke(Stroke::new(1.0_f32, colors.border.gamma_multiply(0.7)))
                                 .corner_radius(6.0)
                                 .inner_margin(egui::Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
@@ -2227,21 +2177,16 @@ impl Pui {
                                         }
                                     };
                                     icons::inline(ui, Icon::Terminal, icon_color);
-                                    let title_resp = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(&shell.title)
-                                                    .size(12.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!(
-                                            "{} · Click to toggle preview · Double-click for full output",
-                                            shell.command
-                                        ));
+                                    let cmd_tip = (!shell.command.trim().is_empty()
+                                        && shell.command.trim() != shell.title.trim())
+                                    .then_some(shell.command.as_str());
+                                    let title_resp = card_title_button(
+                                        ui,
+                                        &shell.title,
+                                        12.5,
+                                        colors.text,
+                                        cmd_tip,
+                                    );
                                     if title_resp.double_clicked() {
                                         action = PanelAction::ToggleShell(shell.id.clone());
                                     } else if chev_resp
@@ -2341,10 +2286,7 @@ impl Pui {
                         ui.add_space(5.0);
                         egui::Frame::new()
                             .fill(if nested { colors.surface } else { colors.bg })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                colors.border.gamma_multiply(0.7),
-                            ))
+                            .stroke(Stroke::new(1.0_f32, colors.border.gamma_multiply(0.7)))
                             .corner_radius(6.0)
                             .inner_margin(egui::Margin::symmetric(8, 6))
                             .show(ui, |ui| {
