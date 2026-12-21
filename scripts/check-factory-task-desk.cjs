@@ -17,7 +17,7 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     await page.getByRole('button',{name:'Back to tasks',exact:true}).click();
     const button = (name) => page.getByRole('button', { name, exact: true });
     const factorySend = async text => {await page.locator('#chat-input').fill(text);await button('Send').click();};
-    const settings = async name => { await button('Factory settings').click(); await page.locator(`[data-pick="${name}"]`).click(); };
+    const settings = async name => { await button('Factory settings').click(); const dest=page.locator(`[data-pick="${name}"]`);if(!await dest.isVisible())await page.locator('.hb-tools > summary').click(); await dest.click(); };
     const back = async () => { if(!await button('Back to tasks').isVisible()) await button('Back to list').click(); await button('Back to tasks').click(); };
     const choose = async (id,name) => { await page.locator('#'+id).click(); await page.getByRole('option',{name,exact:true}).click(); };
     const sim = async (kind) => {
@@ -176,7 +176,8 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     await reset(); await sim('Worker exits unexpectedly'); await sim('Worker exits unexpectedly'); await sim('Worker exits unexpectedly');
     assert.deepEqual(await page.evaluate(() => [current().status,current().retries]), ['blocked',2]);
     await reset(); await button('Recovery settings').click();
-    await page.locator('#pa').uncheck(); await page.locator('#pw').uncheck(); await button('Save settings').click();
+    await page.locator('#pa').click(); await page.locator('#pw').click();
+    assert.deepEqual(await page.evaluate(()=>[db.autoApp,db.autoWorker]),[false,false]);
     await back(); await sim('Worker exits unexpectedly');
     assert.equal(await page.evaluate(() => current().status), 'interrupted');
     await page.reload(); assert.equal(await page.evaluate(() => current().status), 'interrupted');
@@ -215,12 +216,8 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     assert.equal(download.suggestedFilename(),'HLD.pdf');assert.deepEqual(fs.readFileSync(await download.path()),pdf);
     await page.locator('#find').fill('Normalize'); assert.equal(await page.locator('[data-pick]').count(), 1);
     await button('Factory settings').click();
-    for (const name of ['Repository context','Stage instructions','Blueprints','Recovery','Approval & limits','Stage permissions','Automatic triggers','Workspace audit']) {
-        await page.locator(`[data-pick="${name}"]`).click(); assert.ok(await page.locator('h1').isVisible());
-        if (name === 'Repository context') for (const action of ['Add decision', 'Add service']) {
-          const gap = await button(action).evaluate(el => el.getBoundingClientRect().top - el.previousElementSibling.getBoundingClientRect().bottom);
-          assert.ok(gap >= 12 && gap < 18, `${action}: expected a 12px divider gap, measured ${gap}`);
-        }
+    for (const name of ['Instructions','Run rules','Automation','Workspace audit']) {
+      const dest=page.locator(`[data-pick="${name}"]`);if(!await dest.isVisible())await page.locator('.hb-tools > summary').click();await dest.click();assert.equal(await page.locator('.set-heading h2').textContent(),name);
     }
     await page.setViewportSize({ width: 390, height: 844 }); await back();
     assert.equal(await page.locator('#find').inputValue(), 'Normalize');
@@ -240,7 +237,7 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     await f.getByText(/Session only: this viewer blocks/).waitFor();
     await f.locator('#fileInput').setInputFiles(upload('sample.txt','text/plain',Buffer.from('opaque test')));
     await f.getByRole('button',{name:'Remove sample.txt'}).waitFor();await f.getByRole('button',{name:'Close',exact:true}).click();
-    await f.getByRole('button',{name:'Factory settings',exact:true}).click();await f.locator('[data-pick="Demo controls"]').click();
+    await f.getByRole('button',{name:'Factory settings',exact:true}).click();await f.locator('.hb-tools > summary').click();await f.locator('[data-pick="Demo controls"]').click();
     await f.getByRole('button',{name:'Test restart',exact:true}).click();
     await f.getByRole('button',{name:'Run simulation',exact:true}).click(); await f.getByText('Evaluate is running',{exact:true}).waitFor();
     assert.deepEqual(errors, []);
