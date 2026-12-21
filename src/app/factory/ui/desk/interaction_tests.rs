@@ -227,6 +227,89 @@ fn unresolved_worker_requires_confirm_and_prior_receipts_stay_historical() {
     assert!(pos(&out, "Archived evidence · step 1 · attempt 1").is_some());
     assert!(pos(&out, "Only a prior verdict").is_none());
 }
+#[test]
+fn approved_desk_keeps_long_request_behind_a_disclosure_and_preserves_geometry_in_chat() {
+    let mut app = crate::app::factory::inspector::tests::fixture();
+    let ctx = app.ctx.clone();
+    theme::install(&ctx);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    crate::app::factory::inspector::tests::stage_run(&mut app);
+    let index = 0;
+    app.factory.store.intents[index].title = "Review keyboard navigation".into();
+    let task_id = app.factory.store.intents[index].id.clone();
+    app.factory.desk.select_linked_task(&task_id);
+    let exact_url = format!(
+        "https://example.invalid/intake?q={}",
+        "%22test%22".repeat(90)
+    );
+    let objective = format!(
+        "Check the follow-up before release.\n{exact_url}\n{}",
+        "Saved project context. ".repeat(20)
+    );
+    app.factory.store.intents[index]
+        .objective
+        .clone_from(&objective);
+    let w = 1060.;
+    let before = frame(&ctx, &mut app, w, vec![]);
+    let title = pos(&before, "Review keyboard navigation").unwrap();
+    assert!(
+        title.x < 685.,
+        "the task rail must not expand to its maximum by default"
+    );
+    assert!(pos(&before, "Run steps").unwrap().y < 400.);
+    assert!(pos(&before, &objective).is_none());
+    click(&ctx, &mut app, w, "Chat with Factory");
+    assert!(app.factory.conversation.workspace);
+    frame(&ctx, &mut app, w, vec![]);
+    let chat = frame(&ctx, &mut app, w, vec![]);
+    assert!(pos(&chat, "Factory orchestrator").is_some());
+    assert!(pos(&chat, "Message Factory…").is_some());
+    assert_eq!(pos(&chat, "Review keyboard navigation"), Some(title));
+    let selected = app.factory.desk.selected.clone();
+    click(&ctx, &mut app, w, "Draft new work");
+    let drafting = frame(&ctx, &mut app, w, vec![]);
+    assert!(pos(&drafting, "Create a task: ").is_some());
+    let mut send = ui_key(egui::Key::Enter);
+    if let egui::Event::Key { modifiers, .. } = &mut send {
+        *modifiers = egui::Modifiers::COMMAND;
+    }
+    frame(
+        &ctx,
+        &mut app,
+        w,
+        vec![egui::Event::Text("Review the intake copy".into())],
+    );
+    let typed = frame(&ctx, &mut app, w, vec![]);
+    assert!(
+        pos(&typed, "Create a task: Review the intake copy").is_some(),
+        "text should be in the focused composer before send"
+    );
+    frame(&ctx, &mut app, w, vec![send]);
+    let sent = frame(&ctx, &mut app, w, vec![]);
+    assert_eq!(
+        app.factory
+            .store
+            .conversations
+            .turns
+            .last()
+            .map(|turn| turn.question.as_str()),
+        Some("Create a task: Review the intake copy")
+    );
+    assert!(
+        pos(&sent, "Message Factory…").is_some(),
+        "a sent draft clears the composer"
+    );
+    frame(&ctx, &mut app, w, vec![ui_key(egui::Key::Escape)]);
+    assert!(!app.factory.conversation.workspace);
+    assert_eq!(app.factory.desk.selected, selected);
+    click(&ctx, &mut app, w, "Original request");
+    let expanded = frame(&ctx, &mut app, w, vec![]);
+    assert!(
+        pos(&expanded, &objective).is_some(),
+        "the complete text remains selectable in Original request"
+    );
+    assert_eq!(app.factory.store.intents[index].objective, objective);
+}
 fn ui_key(key: egui::Key) -> egui::Event {
     egui::Event::Key {
         key,

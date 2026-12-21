@@ -401,7 +401,13 @@ pub fn detect_atlassian_config(cwd: Option<&Path>) -> Option<AtlassianConfig> {
         paths.push(home.join(".claude.json"));
     }
 
-    let oauth_lookup = load_atlassian_oauth_token();
+    detect_atlassian_in(paths, load_atlassian_oauth_token().map(|(token, _)| token))
+}
+
+fn detect_atlassian_in(
+    paths: Vec<std::path::PathBuf>,
+    oauth_token: Option<String>,
+) -> Option<AtlassianConfig> {
     let mut fallback_base_url: Option<String> = None;
     let mut fallback_cfg: Option<AtlassianConfig> = None;
 
@@ -464,7 +470,6 @@ pub fn detect_atlassian_config(cwd: Option<&Path>) -> Option<AtlassianConfig> {
                 base_url = fallback_base_url.clone();
             }
             let mcp_url = (!url_str.trim().is_empty()).then(|| url_str.trim().to_owned());
-            let oauth_token = oauth_lookup.as_ref().map(|(tok, _)| tok.clone());
             let username = env
                 .and_then(|e| {
                     e.get("JIRA_USERNAME")
@@ -507,7 +512,7 @@ pub fn detect_atlassian_config(cwd: Option<&Path>) -> Option<AtlassianConfig> {
                 server_name: name.clone(),
                 base_url,
                 mcp_url,
-                oauth_token,
+                oauth_token: oauth_token.clone(),
                 username,
                 api_token,
                 ca_bundle,
@@ -1715,20 +1720,109 @@ mod tests {
     }
 
     #[test]
-    fn live_atlassian_mcp_or_config_detection_prefers_enabled_server() {
-        let cfg = detect_atlassian_config(None);
-        if let Some(c) = cfg {
-            assert!(!c.server_name.is_empty());
-            if c.mcp_url.is_some() && c.oauth_token.is_some() {
-                let st = fetch_from_jira_rest("ALTM-14666", &c);
-                assert!(
-                    !st.summary.is_empty(),
-                    "expected live Atlassian MCP summary, got: {st:?}"
+    fn atlassian_mcp_prefers_enabled_server_and_fetches_issue_without_live_credentials() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            for step in 0..2 {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(err) => panic!("MCP client did not connect: {err}"),
+                    }
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                socket
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                assert!(line.starts_with("POST /mcp HTTP/1."));
+                let mut headers = BTreeMap::new();
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+                }
+                assert_eq!(
+                    headers.get("authorization").map(String::as_str),
+                    Some("Bearer fixture-token")
                 );
-                assert!(!st.status.is_empty());
-                assert!(st.error.is_none());
+                let mut bytes = vec![0; headers["content-length"].parse().unwrap()];
+                reader.read_exact(&mut bytes).unwrap();
+                let packet: Value = serde_json::from_slice(&bytes).unwrap();
+                let (extra, mime, payload) = if step == 0 {
+                    assert_eq!(packet["method"], "initialize");
+                    (
+                        "Mcp-Session-Id: fixture-session\r\n",
+                        "application/json",
+                        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}".to_owned(),
+                    )
+                } else {
+                    assert_eq!(
+                        headers.get("mcp-session-id").map(String::as_str),
+                        Some("fixture-session")
+                    );
+                    assert_eq!(packet["method"], "tools/call");
+                    assert_eq!(packet["params"]["name"], "getJiraIssue");
+                    assert_eq!(
+                        packet["params"]["arguments"]["cloudId"],
+                        "fixture.atlassian.net"
+                    );
+                    assert_eq!(packet["params"]["arguments"]["issueIdOrKey"], "FIX-42");
+                    (
+                        "",
+                        "text/event-stream",
+                        format!(
+                            "data: {}\n\n",
+                            json!({"result":{"key":"FIX-42","fields":{"summary":"Fixture issue","status":{"name":"In Progress"}}}})
+                        ),
+                    )
+                };
+                write!(socket, "HTTP/1.1 200 OK\r\n{extra}Content-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
             }
-        }
+        });
+        let dir = std::env::temp_dir().join(format!("pui-jira-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("mcp.json");
+        let config = json!({"mcpServers": {
+            "a_disabled_jira": {"enabled": false, "env": {"JIRA_URL": "https://fixture.atlassian.net/"}},
+            "b_enabled_atlassian": {"enabled": true, "url": url}
+        }});
+        fs::write(&path, config.to_string()).unwrap();
+        let chosen = detect_atlassian_in(vec![path.clone()], Some("fixture-token".into())).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(chosen.server_name, "b_enabled_atlassian");
+        assert_eq!(
+            chosen.base_url.as_deref(),
+            Some("https://fixture.atlassian.net")
+        );
+        // No REST credentials: this can only pass if the real MCP client succeeds.
+        let issue = fetch_from_jira_rest("FIX-42", &chosen);
+        server.join().unwrap();
+        assert_eq!(issue.summary, "Fixture issue");
+        assert_eq!(issue.status, "In Progress");
+        assert!(issue.error.is_none());
     }
 
     #[test]

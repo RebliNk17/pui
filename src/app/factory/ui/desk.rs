@@ -146,46 +146,66 @@ fn rows(factory: &Factory) -> Vec<Row> {
         })
         .collect()
 }
+// A stored objective can be a pasted conversation, a link or several pages.
+// The masthead is only a preview; the exact original remains in its disclosure.
+fn objective_preview(objective: &str) -> String {
+    let mut text = String::new();
+    for word in objective
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .split_whitespace()
+    {
+        if word.contains("https://") || word.contains("http://") {
+            continue;
+        }
+        if text.chars().count() + word.chars().count() + usize::from(!text.is_empty()) > 145 {
+            if text.is_empty() {
+                text.extend(word.chars().take(140));
+            }
+            text.push('…');
+            break;
+        }
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(word);
+    }
+    if text.is_empty() {
+        "See the original request for details.".into()
+    } else {
+        text
+    }
+}
 fn choose(factory: &mut Factory, row: Option<&Row>) {
     factory.desk.selected = row.map(|r| r.id.clone());
     factory.selected_run = row.and_then(|r| r.run.clone());
 }
 impl Pui {
     pub(super) fn task_desk(&mut self, ui: &mut egui::Ui) {
-        let wide = ui.available_width() >= 720.;
+        let wide = ui.available_width() > 760.;
         if wide {
             let width = ui.available_width();
-            egui::SidePanel::left("factory-task-rail")
+            egui::SidePanel::left("factory-approved-task-rail")
                 .resizable(true)
-                .default_width(316.)
-                .width_range(224. ..=width * 0.47)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(theme::palette(ui.ctx()).sidebar)
-                        .inner_margin(egui::Margin::symmetric(12, 12)),
-                )
+                .default_width(340.)
+                .width_range(235. ..=width * 0.42)
+                .frame(egui::Frame::NONE.fill(theme::palette(ui.ctx()).surface))
                 .show_inside(ui, |ui| self.task_list(ui));
-            egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(18, 12))
-                .show(ui, |ui| self.task_detail(ui));
+            self.task_detail(ui, (width * 0.03).clamp(20., 48.) as i8, false);
         } else if self.factory.desk.detail_open {
-            let back = ui.button("‹ Task list");
-            if std::mem::take(&mut self.factory.desk.focus_back) {
-                back.request_focus();
-            }
-            if back.clicked() {
-                self.factory.desk.detail_open = false;
-                self.factory.desk.focus_row = true;
-            }
-            ui.add_space(6.);
-            self.task_detail(ui);
+            self.task_detail(ui, 16, true);
         } else {
-            self.task_list(ui);
+            egui::Frame::NONE
+                .fill(theme::palette(ui.ctx()).surface)
+                .show(ui, |ui| self.task_list(ui));
         }
-        self.task_link_editor(ui.ctx());
-        self.render_factory_confirm(ui.ctx());
+        if ui.is_enabled() {
+            self.task_link_editor(ui.ctx());
+            self.render_factory_confirm(ui.ctx());
+        }
     }
-    fn task_detail(&mut self, ui: &mut egui::Ui) {
+    fn task_detail(&mut self, ui: &mut egui::Ui, inset: i8, narrow: bool) {
         let c = theme::palette(ui.ctx());
         let Some(intent) = self
             .factory
@@ -195,7 +215,13 @@ impl Pui {
             .find(|i| Some(&i.id) == self.factory.desk.selected.as_ref())
             .cloned()
         else {
-            ui.label("Select a task to inspect its progress.");
+            egui::Frame::NONE.inner_margin(inset).show(ui, |ui| {
+                if narrow && ui.button("‹ Task list").clicked() {
+                    self.factory.desk.detail_open = false;
+                    self.factory.desk.focus_row = true;
+                }
+                ui.label("Select a task to inspect its progress.");
+            });
             return;
         };
         // The task's run pointer alone is not enough: never display another intent's evidence or actions.
@@ -212,7 +238,22 @@ impl Pui {
             .id_salt(("factory-task-detail", &intent.id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let width = (ui.available_width() - 2. * f32::from(inset)).clamp(1., 1210.);
+                let rect = ui.available_rect_before_wrap();
+                let x = rect.center().x - width * 0.5;
+                let content = egui::Rect::from_min_max(egui::pos2(x, rect.top() + f32::from(inset)), egui::pos2(x + width, rect.bottom()));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
                 ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = Vec2::new(8., 4.);
+                if narrow {
+                    let back = ui.button("‹ Task list");
+                    if std::mem::take(&mut self.factory.desk.focus_back) { back.request_focus(); }
+                    if back.clicked() {
+                        self.factory.desk.detail_open = false;
+                        self.factory.desk.focus_row = true;
+                    }
+                    ui.add_space(9.);
+                }
                 let state = TaskState::of(intent.status, run.as_ref());
                 let cap = run.as_ref().and_then(FactoryRun::current_capability);
                 ui.label(theme::caption(
@@ -223,46 +264,41 @@ impl Pui {
                         intent.id
                     ),
                 ));
-                ui.add_space(3.);
-                ui.label(
-                    RichText::new(&intent.title)
-                        .size(25.)
-                        .strong()
-                        .color(c.text),
-                );
-                ui.label(RichText::new(&intent.objective).size(14.).color(c.muted));
-                ui.add_space(5.);
+                ui.add_space(7.);
+                let title_size = (ui.ctx().screen_rect().width() * 0.023).clamp(24., 38.);
+                ui.add(egui::Label::new(RichText::new(&intent.title).size(title_size).strong().color(c.text)).wrap());
+                ui.add_space(4.);
+                let preview = objective_preview(&intent.objective);
+                let mut text = egui::text::LayoutJob::simple(preview, FontId::proportional(14.), c.muted, ui.available_width().min(610.));
+                text.wrap.max_rows = 2;
+                ui.label(ui.fonts(|fonts| fonts.layout_job(text)));
+                ui.add_space(8.);
                 ui.horizontal_wrapped(|ui| {
                     status_pill(ui, state.label(), rail::tone(state, c));
                     if let (Some(r), Some(cap)) = (&run, cap) {
-                        ui.strong(format!(
-                            "{} · {}/{}",
-                            cap.label(),
-                            r.current_stage_idx + 1,
-                            r.stages.len()
-                        ));
+                        ui.label(RichText::new(format!(
+                            "{} · {}/{}", cap.label(), r.current_stage_idx + 1, r.stages.len()
+                        )).monospace().size(11.).color(c.muted));
                     }
-                    ui.label(theme::small(
-                        ui,
-                        self.factory
-                            .store
-                            .blueprint(&intent.blueprint_id)
-                            .map_or(intent.blueprint_id.as_str(), |b| b.name.as_str()),
-                    ));
-                    ui.label(theme::small(ui, intent.autonomy.label()));
+                    desk_metadata(ui, Icon::Details, self.factory.store.blueprint(&intent.blueprint_id)
+                        .map_or(intent.blueprint_id.as_str(), |b| b.name.as_str()));
+                    desk_metadata(ui, Icon::Shield, intent.autonomy.label());
+                    if !intent.attachments.is_empty() && ui.small_button(format!("{} attached {}", intent.attachments.len(), if intent.attachments.len() == 1 { "file" } else { "files" })).clicked() {
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new(("desk-reveal-brief", &intent.id)), true));
+                    }
                 });
-                ui.add_space(9.);
+                ui.add_space(18.);
                 self.desk_actions(ui, &intent, run.as_ref(), state);
-                ui.add_space(9.);
+                ui.add_space(19.);
                 if let Some(r) = &run {
                     self.desk_run_record(ui, r, &intent);
                 } else {
                     ui.label(theme::small(ui, "No run evidence for this task yet."));
-                    self.task_links(ui, &intent);
+                    self.desk_task_links(ui, &intent);
                 }
                 ui.push_id(&intent.id, |ui| {
-                    ui.separator();
-                    ui.collapsing("Original request", |ui| {
+                    let reveal = ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(("desk-reveal-brief", &intent.id))));
+                    let brief = desk_fold(ui, "Original request", "original-request", reveal, |ui| {
                         task_brief(
                             ui,
                             &intent,
@@ -289,6 +325,10 @@ impl Pui {
                             self.factory.error = Some(err);
                         }
                     });
+                    if reveal == Some(true) {
+                        brief.request_focus();
+                        brief.scroll_to_me(Some(Align::Min));
+                    }
                     if let Some(source) = intent.follow_up_of.as_ref() {
                         let exists = self.factory.store.intents.iter().any(|i| &i.id == source);
                         if ui
@@ -302,7 +342,7 @@ impl Pui {
                         }
                     }
                     self.previous_run_conversations(ui, &intent);
-                    ui.collapsing("Run history", |ui| {
+                    desk_fold(ui, "Run history", "run-history", None, |ui| {
                         let mut has = false;
                         for prior in self.factory.store.runs.iter().rev().filter(|r|r.intent_id==intent.id && Some(&r.id)!=intent.active_run_id.as_ref()) {
                             has=true;
@@ -342,8 +382,100 @@ impl Pui {
                         }
                     });
                 });
+                ui.add_space(60.);
+                });
             });
     }
+}
+fn desk_metadata(ui: &mut egui::Ui, icon: Icon, text: &str) {
+    let c = theme::palette(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(13.), Sense::hover());
+        icons::draw(ui, rect, icon, c.muted);
+        ui.label(RichText::new(text).size(12.).color(c.muted));
+    });
+}
+fn desk_fold(
+    ui: &mut egui::Ui,
+    title: &str,
+    salt: &str,
+    open: Option<bool>,
+    body: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let c = theme::palette(ui.ctx());
+    let id = ui.make_persistent_id(salt);
+    let mut fold =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    if let Some(open) = open {
+        fold.set_open(open);
+    }
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 43.), Sense::hover());
+    let response = ui.interact(rect, id.with("header"), Sense::click());
+    if response.clicked() {
+        fold.toggle(ui);
+    }
+    let painter = ui.painter_at(rect);
+    painter.hline(rect.x_range(), rect.top(), Stroke::new(1., c.border));
+    if response.hovered() || response.has_focus() {
+        painter.rect_stroke(
+            rect.shrink(1.),
+            5.,
+            Stroke::new(
+                1.,
+                if response.has_focus() {
+                    c.accent
+                } else {
+                    c.border
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.text(
+        egui::pos2(rect.left() + 4., rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(13.),
+        c.text,
+    );
+    let button = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 13., rect.center().y),
+        Vec2::splat(16.),
+    );
+    painter.rect_stroke(
+        button,
+        5.,
+        Stroke::new(1., c.border),
+        egui::StrokeKind::Inside,
+    );
+    let mark = if fold.is_open() { c.accent } else { c.muted };
+    painter.hline(
+        button.center().x - 4. ..=button.center().x + 4.,
+        button.center().y,
+        Stroke::new(1., mark),
+    );
+    if !fold.is_open() {
+        painter.vline(
+            button.center().x,
+            button.center().y - 4. ..=button.center().y + 4.,
+            Stroke::new(1., mark),
+        );
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, fold.is_open(), title)
+    });
+    fold.show_body_unindented(ui, |ui| {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 4,
+                right: 4,
+                top: 0,
+                bottom: 16,
+            })
+            .show(ui, body);
+    });
+    response
 }
 fn task_brief(
     ui: &mut egui::Ui,
@@ -351,6 +483,8 @@ fn task_brief(
     store_dir: Option<&std::path::Path>,
     io_blocked: Option<&str>,
 ) {
+    ui.strong("Intent");
+    ui.add(egui::Label::new(&i.objective).wrap().selectable(true));
     ui.label(format!(
         "Source: {} · Risk: {}",
         if i.from_session {

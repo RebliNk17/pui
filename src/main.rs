@@ -378,6 +378,7 @@ fn main() -> eframe::Result {
             | "--demo-factory=chat"
             | "--demo-factory=narrow"
             | "--demo-factory=narrow-list"
+            | "--demo-factory=long-request"
             | "--demo-factory=queue"
             | "--demo-factory=context"
             | "--demo-factory=governance"

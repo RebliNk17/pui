@@ -7,7 +7,12 @@ use crate::factory::{
 
 impl Pui {
     pub(in crate::app) fn open_factory_desk_sample(&mut self, view: &str) {
-        if !self.demo || !matches!(view, "interrupted" | "chat" | "narrow" | "narrow-list") {
+        if !self.demo
+            || !matches!(
+                view,
+                "interrupted" | "chat" | "narrow" | "narrow-list" | "long-request"
+            )
+        {
             return;
         }
         let now = crate::factory::now_secs();
@@ -18,6 +23,15 @@ impl Pui {
             "feature-delivery",
             now.saturating_sub(900),
         );
+        if view == "long-request" {
+            task.title = "Review dependency updates".into();
+            task.objective = format!(
+                "Review the dependency update records and verify the change before release.\nhttps://example.invalid/review?filter={}\n{}",
+                "%22example%22".repeat(48),
+                "Keep context and links in the original request, not above the run steps. "
+                    .repeat(12),
+            );
+        }
         task.id = "sample-keyboard-review".into();
         task.status = IntentStatus::Failed;
         task.constraints = "Keep the existing pointer interactions intact.".into();
@@ -90,9 +104,11 @@ impl Pui {
         self.factory.selected_run = Some(run.id.clone());
         self.factory.store.runs.push(run);
         self.factory.store.intents.push(task);
-        if view == "chat" {
+        if matches!(view, "chat" | "long-request") {
             self.open_factory_chat();
-            self.factory_query("What’s blocked?");
+            if view == "chat" {
+                self.factory_query("What’s blocked?");
+            }
         }
     }
 }

@@ -57,8 +57,23 @@ fn picker<T: PartialEq + Clone>(
         });
 }
 impl Pui {
-    pub(super) fn task_links(&mut self, ui: &mut egui::Ui, task: &Intent) {
-        ui.strong("Task links");
+    pub(super) fn desk_task_links(&mut self, ui: &mut egui::Ui, task: &Intent) {
+        let count = task.prerequisites.len()
+            + self
+                .factory
+                .store
+                .intents
+                .iter()
+                .flat_map(|t| &t.prerequisites)
+                .filter(|l| l.source == task.id)
+                .count();
+        super::record::section(ui, "Task links", count.to_string());
+        super::record::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.task_links(ui, task);
+        });
+    }
+    fn task_links(&mut self, ui: &mut egui::Ui, task: &Intent) {
         let mut jump = None;
         let store = &self.factory.store;
         let targets: Vec<_> = store

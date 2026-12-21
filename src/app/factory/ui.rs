@@ -560,23 +560,51 @@ impl Pui {
             });
             return;
         }
-        if self.factory_conversation_panel(ctx) {
+        self.prepare_factory_conversation(ctx);
+        let overlay = self.factory_conversation_is_overlay(ctx);
+        let width = ctx.available_rect().width();
+        if !self.factory_conversation_full_width(ctx) {
+            egui::TopBottomPanel::top("factory-masthead")
+                .exact_height(54.)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(colors.bg)
+                        .inner_margin(egui::Margin::symmetric(24, 0)),
+                )
+                .show(ctx, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    if overlay {
+                        ui.disable();
+                        ui.set_opacity(1.);
+                    }
+                    self.factory_header(ui);
+                    let edge = rect.bottom() - 1.;
+                    let span = ui.max_rect().expand2(Vec2::new(24., 0.));
+                    ui.painter()
+                        .hline(span.x_range(), edge, Stroke::new(1., colors.border));
+                });
+        }
+        if self.factory_conversation_panel(ctx, width) {
             return;
         }
+        let desk_rect = ctx.available_rect();
         let now = crate::factory::now_secs();
         let metrics =
             telemetry::compute_metrics(&self.factory.store.intents, &self.factory.store.runs, now);
 
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(colors.bg)
-                    .inner_margin(egui::Margin::symmetric(24, 16)),
-            )
+            .frame(egui::Frame::new().fill(colors.bg).inner_margin(
+                if self.factory.tab == FactoryTab::Floor && !self.factory.desk.board {
+                    egui::Margin::ZERO
+                } else {
+                    egui::Margin::symmetric(24, 16)
+                },
+            ))
             .show(ctx, |ui| {
-                self.factory_header(ui);
-                ui.separator();
-
+                if overlay {
+                    ui.disable();
+                    ui.set_opacity(1.);
+                }
                 // Notice / Error banner
                 if let Some(err) = self.factory.error.clone() {
                     egui::Frame::new()
@@ -638,6 +666,9 @@ impl Pui {
                         ui.add_space(20.0);
                     });
             });
+        if overlay {
+            self.factory_conversation_overlay(ctx, desk_rect);
+        }
     }
 
     fn render_factory_floor(&mut self, ui: &mut egui::Ui, metrics: &telemetry::FactoryMetrics) {

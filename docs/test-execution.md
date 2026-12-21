@@ -46,6 +46,10 @@ The unified release run recorded a3s Git preview deadline in the index-action Es
 
 The History→branch validation run recorded two existing Git fixture 3-second deadline failures and two SVG Python helper protocol-start failures during four-thread bulk execution. The commit-dialog, Git full-review-mode and SVG loader test groups now run once serially, excluded from bulk, before ownership-lock groups. Assertions, deadlines, Python child protocol and real reaping checks are unchanged. This is a conservative scheduling mitigation, not established root-cause attribution or a production timeout/helper repair. No failed test is automatically retried.
 
+### Jira MCP fixture
+
+The Jira issue lookup test previously read personal MCP configuration and could contact a live ticket with those credentials. The default suite now requires a successful real client exchange against a loopback HTTP fixture with disposable configuration: enabled-server selection, OAuth header, MCP initialization/session ID, exact issue request and parsed issue status. It does not fall back to REST credentials or silently pass when a live account is unavailable. This is protocol coverage, not a live Atlassian health check.
+
 ### Measured on current dirty checkout
 
 - Previous serial full run: **1,658 Rust + 3 prompt passed**, 2 ignored, **492.97s** Rust-body time (`/tmp/pui-chat-resource-full.log`).

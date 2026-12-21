@@ -81,7 +81,15 @@ fn label(i: usize) -> &'static str {
 }
 fn filter_field(ui: &mut egui::Ui, desk: &mut DeskState) {
     let response = ui
-        .button(desk.filter.map_or("All states", TaskState::label))
+        .add(
+            egui::Button::new(
+                RichText::new(desk.filter.map_or("All states", TaskState::label)).size(12.),
+            )
+            .fill(theme::palette(ui.ctx()).bg)
+            .stroke(Stroke::new(1., theme::palette(ui.ctx()).border))
+            .corner_radius(7)
+            .min_size(Vec2::new(0., 34.)),
+        )
         .on_hover_text("Filter tasks by status");
     let id = response.id.with("options");
     let open = egui::Popup::is_id_open(ui.ctx(), id);
@@ -174,47 +182,109 @@ fn filter_field(ui: &mut egui::Ui, desk: &mut DeskState) {
 }
 impl Pui {
     pub(super) fn task_list(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Tasks").size(18.).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.new_factory_draft_action(ui)
+        let search_id = egui::Id::new("factory-task-search");
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 18,
+                right: 18,
+                top: 24,
+                bottom: 15,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Tasks").size(23.).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.new_factory_draft_action(ui)
+                    });
+                });
+                ui.add_space(9.);
+                let editing = ui
+                    .memory(|m| m.focused())
+                    .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+                if ui.is_enabled()
+                    && !editing
+                    && !egui::Popup::is_any_open(ui.ctx())
+                    && ui.memory(|m| m.top_modal_layer().is_none())
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash))
+                {
+                    self.factory.desk.focus_row = false;
+                    ui.memory_mut(|m| m.request_focus(search_id));
+                    ui.input_mut(|i| {
+                        i.events
+                            .retain(|e| !matches!(e,egui::Event::Text(t) if t=="/"))
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    let filter = self
+                        .factory
+                        .desk
+                        .filter
+                        .map_or("All states", TaskState::label);
+                    let filter_width = ui.fonts(|f| {
+                        f.layout_no_wrap(filter.into(), FontId::proportional(12.), Color32::WHITE)
+                            .size()
+                            .x
+                    });
+                    let w = (ui.available_width() - filter_width - 51.).max(60.);
+                    let escape = ui.is_enabled()
+                        && (ui.memory(|m| {
+                            m.has_focus(search_id) || m.focus_lost_by_escape(search_id)
+                        }))
+                        && ui
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    let search = ui
+                        .add_sized(
+                            [w, 34.],
+                            theme::text_field(&mut self.factory.desk.search, "Find a task…")
+                                .id(search_id)
+                                .desired_width(w)
+                                .margin(egui::Margin {
+                                    left: 27,
+                                    right: 27,
+                                    top: 7,
+                                    bottom: 7,
+                                }),
+                        )
+                        .on_hover_text("Find by task, state or step ( / )");
+                    let c = theme::palette(ui.ctx());
+                    let center = search.rect.center();
+                    icons::draw(
+                        ui,
+                        egui::Rect::from_center_size(
+                            egui::pos2(search.rect.left() + 13., center.y),
+                            Vec2::splat(13.),
+                        ),
+                        Icon::Search,
+                        c.muted,
+                    );
+                    if w > 100. {
+                        let shortcut = egui::Rect::from_center_size(
+                            egui::pos2(search.rect.right() - 14., center.y),
+                            Vec2::splat(16.),
+                        );
+                        ui.painter().rect_stroke(
+                            shortcut,
+                            4.,
+                            Stroke::new(1., c.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            shortcut.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "/",
+                            FontId::monospace(10.),
+                            c.muted,
+                        );
+                    }
+                    if escape {
+                        self.factory.desk.search.clear();
+                        search.request_focus();
+                    }
+                    filter_field(ui, &mut self.factory.desk);
+                });
             });
-        });
-        ui.add_space(5.);
-        let search_id = ui.make_persistent_id("factory-task-search");
-        let editing = ui
-            .memory(|m| m.focused())
-            .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
-        if !editing
-            && !egui::Popup::is_any_open(ui.ctx())
-            && ui.memory(|m| m.top_modal_layer().is_none())
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash))
-        {
-            self.factory.desk.focus_row = false;
-            ui.memory_mut(|m| m.request_focus(search_id));
-            ui.input_mut(|i| {
-                i.events
-                    .retain(|e| !matches!(e,egui::Event::Text(t) if t=="/"))
-            });
-        }
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 104.).max(75.);
-            let escape = (ui
-                .memory(|m| m.has_focus(search_id) || m.focus_lost_by_escape(search_id)))
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            let search = ui
-                .add(
-                    theme::text_field(&mut self.factory.desk.search, "Find a task…")
-                        .id(search_id)
-                        .desired_width(w),
-                )
-                .on_hover_text("Find by task, state or step ( / )");
-            if escape {
-                self.factory.desk.search.clear();
-                search.request_focus();
-            }
-            filter_field(ui, &mut self.factory.desk);
-        });
         let rows = rows(&self.factory);
         let preferred = rows
             .iter()
@@ -226,49 +296,107 @@ impl Pui {
             .or_else(|| rows.first());
         choose(&mut self.factory, preferred);
         let motion = allow_motion(ui);
-        egui::ScrollArea::vertical()
-            .id_salt("factory-task-list")
-            .auto_shrink([false, false])
+        egui::TopBottomPanel::bottom("factory-task-count")
+            .exact_height(35.)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 0)))
+            .show_inside(ui, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                ui.painter().hline(
+                    rect.expand2(Vec2::new(18., 0.)).x_range(),
+                    rect.top(),
+                    Stroke::new(1., theme::palette(ui.ctx()).border),
+                );
+                ui.allocate_ui_with_layout(
+                    rect.size(),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(theme::small(
+                                ui,
+                                format!(
+                                    "{} tasks · grouped by pipeline stage",
+                                    self.factory.store.intents.len()
+                                ),
+                            ))
+                            .truncate(),
+                        );
+                    },
+                );
+            });
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(8, 0))
             .show(ui, |ui| {
-                if rows.is_empty() {
-                    ui.add_space(12.);
-                    ui.label("No matching tasks.");
-                    if ui.button("Clear filters").clicked() {
-                        self.factory.desk.search.clear();
-                        self.factory.desk.filter = None;
-                        ui.memory_mut(|m| m.request_focus(search_id));
-                    }
-                    return;
-                }
-                for (i, name) in PHASES.iter().enumerate() {
-                    let count = rows.iter().filter(|r| r.phase == i).count();
-                    if count == 0
-                        && (!self.factory.desk.search.is_empty()
-                            || self.factory.desk.filter.is_some())
-                    {
-                        continue;
-                    }
-                    ui.add_space(9.);
-                    ui.label(theme::caption(
-                        ui,
-                        format!("{}  ·  {count}", name.to_uppercase()),
-                    ));
-                    for r in rows.iter().filter(|r| r.phase == i) {
-                        let selected = self.factory.desk.selected.as_ref() == Some(&r.id);
-                        let response = ui
-                            .push_id(&r.id, |ui| task_row(ui, r, selected, motion))
-                            .inner;
-                        if selected && std::mem::take(&mut self.factory.desk.focus_row) {
-                            response.request_focus();
-                            response.scroll_to_me(None);
+                egui::ScrollArea::vertical()
+                    .id_salt("factory-task-list")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if rows.is_empty() {
+                            ui.add_space(12.);
+                            ui.label("No matching tasks.");
+                            if ui.button("Clear filters").clicked() {
+                                self.factory.desk.search.clear();
+                                self.factory.desk.filter = None;
+                                ui.memory_mut(|m| m.request_focus(search_id));
+                            }
+                            return;
                         }
-                        if response.clicked() {
-                            choose(&mut self.factory, Some(r));
-                            self.factory.desk.detail_open = true;
-                            self.factory.desk.focus_back = true;
+                        for (i, name) in PHASES.iter().enumerate() {
+                            let count = rows.iter().filter(|r| r.phase == i).count();
+                            if count == 0
+                                && (!self.factory.desk.search.is_empty()
+                                    || self.factory.desk.filter.is_some())
+                            {
+                                continue;
+                            }
+                            if i != 0 {
+                                ui.add_space(5.);
+                            }
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(10, 0))
+                                .show(ui, |ui| {
+                                    let c = theme::palette(ui.ctx());
+                                    ui.spacing_mut().interact_size.y = 15.;
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(name.to_uppercase())
+                                                .size(10.)
+                                                .strong()
+                                                .color(if count == 0 { c.dim } else { c.muted }),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(if count == 0 {
+                                                        "0 tasks".into()
+                                                    } else {
+                                                        format!("{count:02}")
+                                                    })
+                                                    .monospace()
+                                                    .size(10.)
+                                                    .color(c.dim),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                            for r in rows.iter().filter(|r| r.phase == i) {
+                                let selected = self.factory.desk.selected.as_ref() == Some(&r.id);
+                                let response = ui
+                                    .push_id(&r.id, |ui| task_row(ui, r, selected, motion))
+                                    .inner;
+                                if selected && std::mem::take(&mut self.factory.desk.focus_row) {
+                                    response.request_focus();
+                                    response.scroll_to_me(None);
+                                }
+                                if response.clicked() {
+                                    choose(&mut self.factory, Some(r));
+                                    self.factory.desk.detail_open = true;
+                                    self.factory.desk.focus_back = true;
+                                }
+                            }
                         }
-                    }
-                }
+                    });
             });
     }
 }
@@ -276,23 +404,30 @@ fn task_row(ui: &mut egui::Ui, row: &Row, selected: bool, motion: bool) -> egui:
     let c = theme::palette(ui.ctx());
     let width = ui.available_width().max(90.);
     let color = tone(row.status, c);
+    let meta = egui::WidgetText::from(
+        RichText::new(&row.location)
+            .monospace()
+            .size(10.)
+            .color(c.muted),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (width * 0.42).max(44.),
+        egui::TextStyle::Body,
+    );
+    let title_width = width - 46. - meta.size().x;
+    let stacked = title_width < 115.;
     let title = egui::WidgetText::from(RichText::new(&row.title).size(13.).strong().color(c.text))
         .into_galley(
             ui,
             Some(egui::TextWrapMode::Wrap),
-            width - 44.,
+            if stacked { width - 44. } else { title_width },
             egui::TextStyle::Body,
         );
-    let meta = egui::WidgetText::from(theme::small(ui, &row.location)).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        width - 44.,
-        egui::TextStyle::Body,
-    );
-    let (rect, res) = ui.allocate_exact_size(
-        Vec2::new(width, title.size().y + meta.size().y + 14.),
-        Sense::click(),
-    );
+    let height = title.size().y + if stacked { meta.size().y + 2. } else { 0. };
+    let (rect, res) =
+        ui.allocate_exact_size(Vec2::new(width, (height + 12.).max(38.)), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let fill = if selected {
@@ -318,19 +453,38 @@ fn task_row(ui: &mut egui::Ui, row: &Row, selected: bool, motion: bool) -> egui:
                 egui::StrokeKind::Inside,
             );
         }
+        if selected {
+            p.rect_filled(
+                egui::Rect::from_min_max(
+                    rect.min + Vec2::new(1., 4.),
+                    egui::pos2(rect.left() + 4., rect.bottom() - 4.),
+                ),
+                2.,
+                c.accent,
+            );
+        }
         status_icon(
             ui,
             egui::Rect::from_center_size(
-                egui::pos2(rect.left() + 16., rect.top() + 15.),
+                egui::pos2(rect.left() + 18., rect.center().y),
                 Vec2::splat(15.),
             ),
             row.status,
             color,
             motion,
         );
-        let origin = rect.min + egui::vec2(32., 6.);
-        p.galley(origin + egui::vec2(0., title.size().y + 2.), meta, c.muted);
-        p.galley(origin, title, c.text);
+        let left = rect.left() + 34.;
+        let top = rect.center().y - height * 0.5;
+        let meta_pos = if stacked {
+            egui::pos2(left, top + title.size().y + 2.)
+        } else {
+            egui::pos2(
+                rect.right() - 10. - meta.size().x,
+                rect.center().y - meta.size().y * 0.5,
+            )
+        };
+        p.galley(meta_pos, meta, c.muted);
+        p.galley(egui::pos2(left, top), title, c.text);
     }
     res.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -340,7 +494,7 @@ fn task_row(ui: &mut egui::Ui, row: &Row, selected: bool, motion: bool) -> egui:
             format!("{}, {}, {}", row.title, row.status.label(), row.location),
         )
     });
-    if res.has_focus() && !res.hovered() {
+    if res.enabled() && res.has_focus() && !res.hovered() {
         res.show_tooltip_text(row.status.label());
     }
     res.on_hover_text(format!("{} · {}", row.status.label(), row.id))

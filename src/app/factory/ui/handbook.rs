@@ -138,58 +138,126 @@ impl Pui {
         let colors = theme::palette(ui.ctx());
         let tasks = matches!(self.factory.tab, FactoryTab::Floor | FactoryTab::Queue);
         let desk = self.factory.tab == FactoryTab::Floor && !self.factory.desk.board;
-        let list_visible = desk && (ui.available_width() >= 720. || !self.factory.desk.detail_open);
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Software Factory");
-            if self.demo {
-                status_pill(ui, "Sample workspace", colors.muted);
-            }
-            if !desk && action_pill(ui, "Back to tasks", colors.accent, tasks, true).clicked() {
-                self.factory.tab = FactoryTab::Floor;
-                self.factory.desk.board = false;
-            }
-            if action_pill(ui, "Chat with Factory", colors.accent, false, true).clicked() {
-                self.open_factory_chat();
-            }
-            if action_pill(ui, "Factory settings", colors.accent, !tasks, true).clicked() && tasks {
-                self.factory.tab = FactoryTab::Context;
-            }
-            if tasks {
-                if !list_visible {
-                    self.new_factory_draft_action(ui);
+        let list_visible =
+            desk && (ui.ctx().screen_rect().width() > 760. || !self.factory.desk.detail_open);
+        let compact = ui.available_width() < 475.;
+        let size = if compact { 23. } else { 29. };
+        ui.allocate_ui_with_layout(
+            ui.available_size(),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = if compact { 5. } else { 10. };
+                let (logo, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+                ui.painter().rect(
+                    logo,
+                    8.,
+                    colors.accent_bg,
+                    Stroke::new(1., colors.selection_bg),
+                    egui::StrokeKind::Inside,
+                );
+                let center = logo.center();
+                let p = |x, y| center + egui::vec2(x, y);
+                let stroke = Stroke::new(1.4, colors.accent);
+                ui.painter().add(egui::Shape::closed_line(
+                    vec![
+                        p(0., -8.),
+                        p(7., -4.),
+                        p(7., 4.),
+                        p(0., 8.),
+                        p(-7., 4.),
+                        p(-7., -4.),
+                    ],
+                    stroke,
+                ));
+                for (a, b) in [
+                    (p(-7., -4.), p(0., 0.)),
+                    (p(7., -4.), p(0., 0.)),
+                    (p(0., 0.), p(0., 8.)),
+                ] {
+                    ui.painter().line_segment([a, b], stroke);
                 }
-                ui.menu_button("Task tools", |ui| {
-                    if ui.button("Stage board").clicked() {
-                        self.factory.tab = FactoryTab::Floor;
-                        self.factory.desk.board = true;
-                        ui.close();
+                ui.label(
+                    RichText::new("Software Factory")
+                        .size(if compact { 13. } else { 15. })
+                        .strong(),
+                );
+                if tasks
+                    && !desk
+                    && !compact
+                    && action_pill(ui, "Back to tasks", colors.accent, false, true).clicked()
+                {
+                    self.factory.tab = FactoryTab::Floor;
+                    self.factory.desk.board = false;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_pill(ui, "Factory settings", colors.accent, !tasks, true).clicked()
+                        && tasks
+                    {
+                        self.factory.tab = FactoryTab::Context;
                     }
-                    if ui.button("Queue and Jira intake").clicked() {
-                        self.factory.tab = FactoryTab::Queue;
-                        ui.close();
+                    let chat = ui.add(
+                        egui::Button::new(RichText::new("Chat with Factory").size(11.5).strong())
+                            .fill(colors.accent_bg)
+                            .stroke(Stroke::new(1., colors.selection_bg))
+                            .corner_radius(7)
+                            .min_size(Vec2::new(0., 27.)),
+                    );
+                    if chat.clicked() {
+                        chat.request_focus();
+                        self.open_factory_chat();
+                    }
+                    ui.menu_button("⋯", |ui| {
+                        if tasks && !desk && compact && ui.button("Back to tasks").clicked() {
+                            self.factory.tab = FactoryTab::Floor;
+                            self.factory.desk.board = false;
+                            ui.close();
+                        }
+                        if tasks && !list_visible {
+                            self.new_factory_draft_action(ui);
+                        }
+                        if ui.button("Stage board").clicked() {
+                            self.factory.tab = FactoryTab::Floor;
+                            self.factory.desk.board = true;
+                            ui.close();
+                        }
+                        if ui.button("Queue and Jira intake").clicked() {
+                            self.factory.tab = FactoryTab::Queue;
+                            ui.close();
+                        }
+                        if ui.button("Back to chat").clicked() {
+                            self.factory.open = false;
+                            ui.close();
+                        }
+                    })
+                    .response
+                    .on_hover_text("Task tools");
+                    if self.demo && ui.available_width() > 130. {
+                        ui.label(theme::small(ui, "Sample workspace"));
                     }
                 });
-            }
-            if action_pill(ui, "Back to chat", colors.muted, false, true).clicked() {
-                self.factory.open = false;
-            }
-        });
+            },
+        );
     }
     pub(super) fn new_factory_draft_action(&mut self, ui: &mut egui::Ui) {
         let colors = theme::palette(ui.ctx());
         let editing = self.factory.draft.open || self.factory.draft.refining_agent.is_some();
-        if action_pill(
-            ui,
-            if editing {
-                "Continue draft"
-            } else {
-                "New task"
-            },
-            colors.accent,
-            true,
-            true,
-        )
-        .clicked()
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(if editing {
+                        "Continue draft"
+                    } else {
+                        "+  New task"
+                    })
+                    .size(12.)
+                    .strong(),
+                )
+                .fill(colors.accent_bg)
+                .stroke(Stroke::new(1., colors.selection_bg))
+                .corner_radius(7)
+                .min_size(Vec2::new(0., 32.)),
+            )
+            .clicked()
         {
             if editing {
                 self.factory.draft.open = true;
@@ -240,6 +308,12 @@ impl Pui {
         now: u64,
     ) {
         let colors = theme::palette(ui.ctx());
+        if action_pill(ui, "Back to tasks", colors.accent, false, true).clicked() {
+            self.factory.tab = FactoryTab::Floor;
+            self.factory.desk.board = false;
+            return;
+        }
+        ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
             ui.heading("Factory settings");
             status_pill(ui, "Factory only", colors.accent);

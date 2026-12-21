@@ -1,5 +1,7 @@
 # Native task desk: visual and interaction exhibit
 
+This is the original native exhibit. See [approved desk fidelity](software-factory-approved-desk.md) for the later layout correction and long-request/conversation fixture.
+
 **Result:** the native desk presents one selected intent, its matching run (if any), and its recorded evidence. Desktop, narrow list/detail, and Factory chat were reviewed from real Pui windows. These captures show **sample data**, not a recovered worker, a passed host check, a provider reply, or a release. This is desk evidence, not sign-off on every row in the [native acceptance ledger](software-factory-native-parity.md).
 
 ## Compare the two interrupted-task views
