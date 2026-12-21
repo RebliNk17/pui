@@ -692,16 +692,23 @@ impl Engine {
                 javascript: State::DEFAULT,
                 ..Default::default()
             };
-            // Only explicit owner-scoped context identities may share storage.
-            // Never use CEF's global context or a cache/profile path.
-            let mut request_context = self.contexts.get_or_create(context, || {
-                let mut handler = crate::chromium::context_handler();
-                cef::request_context_create_context(
-                    Some(&crate::chromium::context_settings()),
-                    Some(&mut handler),
-                )
-                .ok_or_else(|| "Cannot create private browser context".into())
-            })?;
+            // Standard HTTP/HTTPS web tabs use Pui's persistent browser profile
+            // (`browser-profile-v1`, cookies & storage survive restarts); local HTML previews
+            // and explicit Private/Named groups get isolated ephemeral contexts.
+            let mut request_context =
+                if url.is_some() && context == super::privacy::PERSISTENT_CONTEXT_ID {
+                    cef::request_context_get_global_context()
+                        .ok_or_else(|| "Cannot access persistent browser context".to_owned())?
+                } else {
+                    self.contexts.get_or_create(context, || {
+                        let mut handler = crate::chromium::context_handler();
+                        cef::request_context_create_context(
+                            Some(&crate::chromium::context_settings()),
+                            Some(&mut handler),
+                        )
+                        .ok_or_else(|| "Cannot create private browser context".into())
+                    })?
+                };
             let mtm = MainThreadMarker::new().ok_or("Browser must run on the main thread")?;
             let container = mask::Container::new(
                 mtm,
