@@ -14,6 +14,7 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(pathToFileURL(file).href);
     const button = (name) => page.getByRole('button', { name, exact: true });
+    const factorySend = async text => {await page.locator('#chat-input').fill(text);await button('Send').click();};
     const settings = async name => { await button('Workspace settings').click(); await page.locator(`[data-pick="${name}"]`).click(); };
     const back = async () => { if(!await button('Back to tasks').isVisible()) await button('Back to list').click(); await button('Back to tasks').click(); };
     const choose = async (id,name) => { await page.locator('#'+id).click(); await page.getByRole('option',{name,exact:true}).click(); };
@@ -29,6 +30,20 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     assert.equal(await page.locator('h1').textContent(), 'Vulnerabilities Fixer');
     assert.ok((await page.locator('#rail').boundingBox()).x < (await page.locator('#detail').boundingBox()).x);
     assert.equal(await page.locator('.workspacebar,.tabs,[role=tablist]').count(), 0);
+    await button('Chat with Factory').click();
+    await factorySend('What is blocked?');const stream=page.locator('#chat-stream');
+    assert.match(await stream.innerText(), /SF-1042.*Interrupted/);assert.match(await stream.innerText(),/SF-1041.*Needs approval/);
+    await page.locator('[data-pick="1041"]').click();assert.ok(await page.getByRole('heading',{name:'Factory orchestrator'}).isVisible());
+    await factorySend('Ask the worker on SF-1041 for an update');assert.match(await stream.innerText(),/No live worker for SF-1041/);
+    await factorySend('Ask the worker on SF-1040 for an update');assert.match(await stream.innerText(),/Factory → SF-1040 · Plan worker · attempt 1 → you/);
+    await button('See worker conversation').click();assert.match(await stream.innerText(),/Ask the worker on SF-1040/);
+    await button('Factory chat').click();assert.match(await stream.innerText(),/No live worker for SF-1041/);
+    await factorySend('Create a task: Review Collection navigation');
+    assert.equal(await page.evaluate(()=>db.tasks.length),5);await button('Review task draft').click();assert.equal(await page.locator('#no').inputValue(),'Review Collection navigation');
+    await page.locator('#nc').fill('Navigation reviewed');await button('Add to queue').click();assert.equal(await page.evaluate(()=>current().status),'queued');
+    const created=await page.evaluate(()=>current().id);await page.reload();await button('Chat with Factory').click();await button('Open task SF-'+created).click();assert.equal(await page.evaluate(()=>current().id),created);
+    await page.setViewportSize({width:390,height:844});await button('Open task SF-'+created).click();assert.ok(await page.locator('#conversation').isHidden());
+    await page.setViewportSize({width:1440,height:920});await reset();
     await page.keyboard.press('/');
     assert.ok(await page.locator('#find').evaluate(el => el === document.activeElement && getComputedStyle(el).outlineStyle === 'none' && getComputedStyle(el).borderTopWidth === '0px' && getComputedStyle(el.closest('.search')).outlineStyle === 'solid'));
     await page.keyboard.type('Normalize'); assert.equal(await page.locator('[data-pick]').count(), 1);
