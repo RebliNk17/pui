@@ -86,14 +86,15 @@ fn inline_questions_and_permissions_keep_html_and_web_previews_visible() {
                     assert_eq!(app.state.dialogs.len(), 1);
                     app.pending_dialog = None;
                     let output = draw(&ctx, &mut app, width);
-                    let cancel = text(
-                        &output,
-                        if heading == "Allow bash?" {
-                            "Deny"
-                        } else {
-                            "Cancel"
-                        },
-                    );
+                    let cancel = if heading == "Allow bash?" {
+                        text(&output, "Deny")
+                    } else {
+                        ctx.data(|d| {
+                            d.get_temp::<egui::Rect>(egui::Id::new("question-cancel-rect"))
+                        })
+                        .expect("question close button")
+                        .center()
+                    };
                     for pressed in [true, false] {
                         draw_events(
                             &ctx,

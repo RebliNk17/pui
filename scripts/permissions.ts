@@ -222,7 +222,39 @@ function isSafeGrep(rest: string[]): boolean {
   }
   return true;
 }
+// Guard against broad recursive scans of $HOME or macOS personal TCC libraries
+// (Pictures/Photos, Music, Movies, Mail, Contacts, Calendars, Messages) which
+// cause macOS to display Photos/Apple Music/Contacts permission dialogs for Pui.
+const MACOS_TCC_SCAN_REASON =
+  "Scanning $HOME or macOS personal libraries (Pictures/Photos, Music, Movies, Mail, Contacts, Calendars, Messages) triggers macOS privacy dialogs for Pui. Search specific developer paths (e.g. /opt/homebrew, ~/.local, or the workspace) instead.";
+export function macosPersonalHomeScan(name: string, args: any): boolean {
+  if (process.platform !== "darwin") return false;
+  const home = process.env.HOME;
+  if (["read", "grep", "find", "ls"].includes(name)) {
+    const raw = typeof args?.path === "string" ? args.path.trim() : typeof args?.file === "string" ? args.file.trim() : "";
+    if (!raw) return false;
+    const expanded = raw === "~" ? (home ?? "~") : raw.startsWith("~/") && home ? `${home}${raw.slice(1)}` : raw;
+    if (name === "find" && home && (expanded === home || expanded === `${home}/`)) return true;
+    return /(?:^|\/)(?:Pictures|Music|Movies|Photos Library\.photoslibrary|Music Library\.musiclibrary|Library\/(?:Calendars|Contacts|Mail|Messages))(?:\/|$)/i.test(expanded);
+  }
+  if (!["bash", "pui_background_bash", "pui_create_monitor"].includes(name) || typeof args?.command !== "string") return false;
+  const cmd = args.command;
+  // Direct reference to macOS TCC-protected personal media/PIM folders in any shell command.
+  if (/(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s"']+)\/(?:Pictures|Music|Movies|Library\/(?:Calendars|Contacts|Mail|Messages))\b/i.test(cmd)) {
+    return true;
+  }
+  // Recursive filesystem walkers (`find`, `fd`, `rg`, `grep -r`, `du`, `ls -R`) targeting $HOME / ~ / /Users/<name> root.
+  const recursiveWalk = /\b(?:find|fd|rg|du|tree|mdfind)\b|\bgrep\s+[^\n;|&]*-[^\s]*[rR]|\bls\s+[^\n;|&]*-[^\s]*R/;
+  if (!recursiveWalk.test(cmd)) return false;
+  if (/(?:^|\s)["']?(?:~|\$HOME|\$\{HOME\})\/?["']?(?=\s|$|[;|&])/.test(cmd)) return true;
+  if (home) {
+    const esc = home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`(?:^|\\s)["']?${esc}\\/?["']?(?=\\s|$|[;|&])`).test(cmd)) return true;
+  }
+  return false;
+}
 function isSafeFind(rest: string[]): boolean {
+  const home = process.env.HOME;
   for (const tok of rest) {
     if (
       tok === "-delete" || tok === "-exec" || tok === "-execdir" ||
@@ -232,6 +264,7 @@ function isSafeFind(rest: string[]): boolean {
       return false;
     }
     if (tok === "~" || tok.startsWith("~/")) return false;
+    if (home && (tok === home || tok === `${home}/`)) return false;
   }
   return true;
 }
@@ -712,6 +745,7 @@ export function installPermissions(pi: any, initial: any = {}) {
     // This is an application invariant, not an approval preference. Bypass,
     // classifier decisions and remembered grants cannot create invisible agents.
     if (unmanagedAgentLaunch(name, args) || (name === "pui_create_monitor" && unmanagedAgentLaunch("bash", args))) return block(MANAGED_AGENTS_ONLY);
+    if (macosPersonalHomeScan(name, args)) return autoBlock(name, "macOS privacy guard", MACOS_TCC_SCAN_REASON);
     if (name === "pui_ask_questions") return; // User decisions, never a permission grant.
     if (name === "pui_update_plan" || name === "pui_wrap_up") return; // UI-only turn progress/recap; zero side effects.
     if (name === "pui_pr_status") return; // Read-only GitHub PR inspection; allowed in all modes including Plan and read-only.

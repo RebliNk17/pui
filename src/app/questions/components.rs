@@ -62,36 +62,35 @@ pub(super) fn choice(
     let height = row_height(ui, label, description, width);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let active = checked || focused || response.has_focus();
-    ui.painter().rect(
-        rect,
-        10,
-        if active || response.hovered() {
-            colors.accent_bg
+    // Borderless hover-highlighted list row with subtle violet left accent rail (Option 1).
+    if active {
+        ui.painter().rect_filled(rect, 8, colors.accent_bg);
+        let rail = egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(0.0, 4.0),
+            Vec2::new(2.5, (rect.height() - 8.0).max(8.0)),
+        );
+        ui.painter().rect_filled(rail, 2, colors.accent);
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, 8, colors.hover);
+    }
+    let badge = egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 8.0), Vec2::splat(20.0));
+    ui.painter().rect_filled(
+        badge,
+        5,
+        if active {
+            colors.accent.linear_multiply(0.24)
         } else {
-            prompt_ui::background(ui.ctx())
+            prompt_ui::subtle(ui.ctx())
         },
-        Stroke::new(
-            1.0,
-            if active {
-                colors.accent
-            } else {
-                prompt_ui::border(ui.ctx())
-            },
-        ),
-        egui::StrokeKind::Inside,
     );
-    let badge = egui::Rect::from_min_size(rect.min + egui::vec2(9.0, 8.0), Vec2::splat(20.0));
-    ui.painter()
-        .rect_filled(badge, 5, prompt_ui::subtle(ui.ctx()));
-    // Keep the shortcut visible even when selected. Selection has its own check.
     ui.painter().text(
         badge.center(),
         egui::Align2::CENTER_CENTER,
         number.to_string(),
-        FontId::proportional(10.0),
+        FontId::proportional(10.5),
         if active { colors.accent } else { colors.muted },
     );
-    let pos = rect.min + egui::vec2(38.0, 8.0);
+    let pos = rect.min + egui::vec2(39.0, 8.0);
     let detail_pos = pos + egui::vec2(0.0, title.size().y + 3.0);
     ui.painter().galley(pos, title, colors.text);
     if !description.is_empty() {
@@ -105,7 +104,7 @@ pub(super) fn choice(
                 c + egui::vec2(-1.0, 3.0),
                 c + egui::vec2(4.0, -3.0),
             ],
-            Stroke::new(1.5, colors.accent),
+            Stroke::new(1.5, colors.green),
         ));
     }
     response.widget_info(|| {
@@ -114,10 +113,11 @@ pub(super) fn choice(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-pub(super) fn editor(
+pub(super) fn inline_custom_input(
     ui: &mut egui::Ui,
     draft: &mut String,
     id: egui::Id,
+    width: f32,
     focus: bool,
 ) -> egui::Response {
     let colors = theme::palette(ui.ctx());
@@ -132,26 +132,20 @@ pub(super) fn editor(
                 colors.border
             },
         ))
-        .corner_radius(12)
-        .inner_margin(10)
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width((width - 20.0).max(60.0));
             let response = ui.add(
-                egui::TextEdit::multiline(draft)
+                egui::TextEdit::singleline(draft)
                     .id(id)
                     .frame(false)
                     .desired_width(f32::INFINITY)
-                    .desired_rows(2)
-                    .font(FontId::proportional(13.0))
+                    .font(FontId::proportional(12.5))
                     .char_limit(4000)
                     .hint_text(
-                        RichText::new("Share your preference, details or constraints…")
-                            .color(colors.dim),
-                    )
-                    .return_key(egui::KeyboardShortcut::new(
-                        egui::Modifiers::SHIFT,
-                        egui::Key::Enter,
-                    )),
+                        RichText::new("Or type your own answer and press Enter…").color(colors.dim),
+                    ),
             );
             if focus {
                 response.request_focus();
@@ -164,11 +158,7 @@ pub(super) fn editor(
 pub(super) fn submit(ui: &mut egui::Ui, enabled: bool, last: bool) -> egui::Response {
     prompt_ui::button(
         ui,
-        if last {
-            "Submit & continue"
-        } else {
-            "Next question"
-        },
+        if last { "Submit" } else { "Next" },
         prompt_ui::Button::Primary,
         enabled,
     )

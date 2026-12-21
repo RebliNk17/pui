@@ -147,12 +147,23 @@ impl PageState {
     }
 }
 #[derive(Clone, Copy)]
+pub(in crate::app) enum EditAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+#[derive(Clone, Copy)]
 enum Action {
     Back,
     Forward,
     Reload,
     Stop,
     DevTools,
+    Edit(EditAction),
 }
 
 #[derive(Default)]
@@ -240,6 +251,7 @@ impl BrowserView {
     pub(super) fn show_dev_logs(&mut self, ui: &mut egui::Ui) {
         dev_server::show_logs_drawer(ui, &mut self.dev_server);
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn dev_header(&mut self, ui: &mut egui::Ui) -> Option<String> {
         let colors = theme::palette(ui.ctx());
         let ctx = ui.ctx().clone();
@@ -448,6 +460,23 @@ impl BrowserView {
         self.engine.set_snapshots(snapshots);
         #[cfg(not(target_os = "macos"))]
         let _ = snapshots;
+    }
+    pub(super) fn native_page_focused(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.viewport_editor.is_none()
+                && self.inspection.is_none()
+                && !self.privacy.confirming()
+                && self.screenshot.is_none()
+                && self.engine.focused()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+    pub(super) fn edit_action(&mut self, edit: EditAction) {
+        self.action(Action::Edit(edit));
     }
     pub(super) fn focused(&self) -> bool {
         // App-level Escape handling runs before browser UI: an open dimension
@@ -670,75 +699,334 @@ impl BrowserView {
             });
         }
     }
+    pub(super) fn nav_tools_width(
+        &self,
+        key: Option<&str>,
+        html_source: bool,
+        row_width: f32,
+    ) -> f32 {
+        let can_inspect = key.is_some() && !html_source;
+        let has_dot = self.dev_server.is_running() || self.auto_verify.enabled;
+        let compact = row_width < 230.0;
+        let inspect_w = if can_inspect { 32.0 } else { 0.0 };
+        inspect_w + chrome::tools_button_width(has_dot, compact) + 14.0
+    }
+
+    #[cfg(test)]
     pub(super) fn tools(&mut self, ui: &mut egui::Ui, key: &str) {
-        self.active = key.into();
-        let inspecting = self
-            .inspection
-            .as_ref()
-            .is_some_and(|editor| editor.key == key);
-        if chrome::icon_button(ui, Icon::Inspect, "Inspect an element", inspecting).clicked() {
-            self.cancel_screenshot();
-            self.viewport_editor = None;
-            #[cfg(target_os = "macos")]
-            self.engine.cancel_inspection(key);
-            #[cfg(target_os = "macos")]
-            if !inspecting {
-                self.engine.prepare_inspection(key);
-            }
-            self.inspection = if inspecting {
-                None
-            } else {
-                Some(inspection::Editor::new(
-                    key,
-                    self.state(key).inspection.epoch,
-                ))
-            };
+        let _ = self.nav_tools(ui, Some(key), None);
+    }
+
+    pub(super) fn nav_tools(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: Option<&str>,
+        html_source: Option<&mut bool>,
+    ) -> Option<String> {
+        let colors = theme::palette(ui.ctx());
+        let ctx = ui.ctx().clone();
+        let mut error_out = None;
+        if let Some(k) = key {
+            self.active = k.into();
         }
-        let more = chrome::icon_button(ui, Icon::Details, "More browser tools", false);
-        egui::Popup::from_toggle_button_response(&more)
+        let in_html_source = html_source.as_deref().copied().unwrap_or(false);
+        let can_inspect = key.is_some() && !in_html_source;
+        if let Some(k) = key
+            && can_inspect
+        {
+            let inspecting = self
+                .inspection
+                .as_ref()
+                .is_some_and(|editor| editor.key == k);
+            if chrome::icon_button(ui, Icon::Inspect, "Inspect an element", inspecting).clicked() {
+                self.cancel_screenshot();
+                self.viewport_editor = None;
+                #[cfg(target_os = "macos")]
+                self.engine.cancel_inspection(k);
+                #[cfg(target_os = "macos")]
+                if !inspecting {
+                    self.engine.prepare_inspection(k);
+                }
+                self.inspection = if inspecting {
+                    None
+                } else {
+                    Some(inspection::Editor::new(k, self.state(k).inspection.epoch))
+                };
+            }
+        }
+        let has_dot = self.dev_server.is_running() || self.auto_verify.enabled;
+        let accent_dot = has_dot.then_some(colors.accent);
+        let compact = ui.available_width() < chrome::tools_button_width(has_dot, false);
+        let open_state_id = egui::Id::new("browser-tools-popover-open");
+        let was_open = ctx
+            .data(|data| data.get_temp::<bool>(open_state_id))
+            .unwrap_or(false);
+        let more = chrome::tools_button(ui, "More browser tools", was_open, accent_dot, compact);
+        #[cfg(test)]
+        if let Some(k) = key
+            && !in_html_source
+        {
+            let dimensions = self
+                .options
+                .get(k)
+                .and_then(Options::dimensions)
+                .map(|(w, h)| format!("{w} × {h}"))
+                .unwrap_or_else(|| "Responsive".into());
+            ctx.data_mut(|data| {
+                data.insert_temp(
+                    egui::Id::new(("browser-control", dimensions.as_str())),
+                    more.rect,
+                );
+            });
+        }
+        if self
+            .viewport_editor
+            .as_ref()
+            .is_some_and(|editor| Some(editor.key.as_str()) != key)
+        {
+            self.viewport_editor = None;
+        }
+        let popup_id = egui::Popup::default_response_id(&more);
+        let available = cfg!(target_os = "macos") && !self.unavailable;
+        let popup = egui::Popup::from_toggle_button_response(&more)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .frame(prompt_ui::popup(ui.ctx()))
-            .width((ui.ctx().screen_rect().width() - 40.0).clamp(120.0, 270.0))
+            .frame(prompt_ui::popup(&ctx))
+            .width((ctx.screen_rect().width() - 40.0).clamp(200.0, 300.0))
             .show(|ui| {
+                if self.viewport_editor.is_some()
+                    && let Some(k) = key
+                {
+                    let options = self.options.entry(k.into()).or_default();
+                    viewport::settings(ui, k, options, &mut self.viewport_editor, available);
+                    return;
+                }
+                let max_h = (ctx.screen_rect().height() - 80.0).max(160.0);
                 egui::ScrollArea::vertical()
-                    .id_salt(("browser-tools-scroll", key))
-                    .max_height((ui.ctx().screen_rect().height() - 100.0).max(80.0))
+                    .id_salt(("browser-tools-scroll", key.unwrap_or("")))
+                    .min_scrolled_height(max_h.min(680.0))
+                    .max_height(max_h)
                     .show(ui, |ui| {
                         theme::menu_controls(ui);
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         privacy::guard_keys(ui.ctx());
-                        prompt_ui::compact_heading(ui, "Browser tools");
-                        let shot = prompt_ui::button(
-                            ui,
-                            "Screenshot & annotate…",
-                            prompt_ui::Button::Secondary,
-                            !self.unavailable && !self.state(key).loading,
-                        );
-                        context_capture::browser::register(&shot);
-                        if shot.clicked() {
-                            if let Some(token) = context_capture::browser::freeze(ui.ctx()) {
-                                if let Err(error) = self.begin_screenshot(ui.ctx(), key, token) {
-                                    context_capture::browser::failed(ui.ctx(), token, error);
+                        let mut toggled_to_source = false;
+                        if let Some(source) = html_source {
+                            prompt_ui::compact_heading(ui, "Local HTML");
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                chrome::preview_toggle(ui, source);
+                                ui.label(
+                                    RichText::new(if *source {
+                                        "Viewing HTML source"
+                                    } else {
+                                        "Viewing isolated preview"
+                                    })
+                                    .size(11.5)
+                                    .color(colors.muted),
+                                );
+                            });
+                            toggled_to_source = *source;
+                            if toggled_to_source {
+                                self.viewport_editor = None;
+                            }
+                            ui.separator();
+                        }
+                        if let Some(k) = key
+                            && !in_html_source
+                            && !toggled_to_source
+                        {
+                            let options = self.options.entry(k.into()).or_default();
+                            ui.scope(|ui| {
+                                viewport::settings(
+                                    ui,
+                                    k,
+                                    options,
+                                    &mut self.viewport_editor,
+                                    available,
+                                );
+                            });
+                            ui.separator();
+                        }
+                        prompt_ui::compact_heading(ui, "Dev Server");
+                        let (status_text, status_tone) = self.dev_server.status_summary();
+                        let dot_color = match status_tone {
+                            dev_server::StatusTone::Running => colors.green,
+                            dev_server::StatusTone::Starting => colors.amber,
+                            dev_server::StatusTone::Error => colors.red,
+                            dev_server::StatusTone::Idle => colors.dim,
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 3.2, dot_color);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(status_text).size(11.5).color(colors.text),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        if self.dev_server.configs().is_empty() {
+                            ui.add(
+                                egui::Label::new(theme::small(
+                                    ui,
+                                    "Add .pui/launch.json, .claude/launch.json, or scripts.dev in package.json.",
+                                ))
+                                .wrap(),
+                            );
+                        } else {
+                            let current = self.dev_server.selected_index();
+                            let snapshot = self.dev_server.configs().to_vec();
+                            for (idx, cfg) in snapshot.iter().enumerate() {
+                                let label =
+                                    format!("{} ({})", cfg.badge_label(), cfg.source.label());
+                                let kind = if idx == current {
+                                    prompt_ui::Button::Primary
+                                } else {
+                                    prompt_ui::Button::Secondary
+                                };
+                                if prompt_ui::button(ui, &label, kind, true)
+                                    .on_hover_text(cfg.command_summary())
+                                    .clicked()
+                                {
+                                    self.dev_server.select(idx);
                                 }
                             }
-                            ui.close();
                         }
-                        if prompt_ui::button(
-                            ui,
-                            "Chrome DevTools",
-                            prompt_ui::Button::Secondary,
-                            !self.unavailable,
-                        )
-                        .clicked()
+                        let running = self.dev_server.is_running();
+                        let has_config = self.dev_server.selected_config().is_some();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let run_label = if running { "Stop" } else { "Start" };
+                            if prompt_ui::button(
+                                ui,
+                                run_label,
+                                if running {
+                                    prompt_ui::Button::Secondary
+                                } else {
+                                    prompt_ui::Button::Primary
+                                },
+                                running || has_config,
+                            )
+                            .clicked()
+                            {
+                                if running {
+                                    self.dev_server.stop();
+                                } else if let Err(err) = self.dev_server.start_selected(&ctx) {
+                                    error_out = Some(err);
+                                }
+                            }
+                            let logs_label = if self.dev_server.logs_open {
+                                "Hide logs"
+                            } else {
+                                "Logs"
+                            };
+                            if prompt_ui::button(
+                                ui,
+                                logs_label,
+                                prompt_ui::Button::Secondary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.dev_server.logs_open = !self.dev_server.logs_open;
+                            }
+                            if chrome::icon_button(
+                                ui,
+                                Icon::Refresh,
+                                "Reload launch configs",
+                                false,
+                            )
+                            .clicked()
+                            {
+                                self.dev_server.reload_configs();
+                            }
+                        });
+                        if self
+                            .dev_server
+                            .selected_config()
+                            .is_some_and(|c| c.source == dev_server::ConfigSource::PackageJson)
+                            && prompt_ui::button(
+                                ui,
+                                "Save to .pui/launch.json",
+                                prompt_ui::Button::Secondary,
+                                true,
+                            )
+                            .clicked()
+                            && let Err(err) = self.dev_server.save_selected_to_pui_launch()
                         {
-                            self.action(Action::DevTools);
-                            ui.close();
+                            error_out = Some(err);
+                        }
+                        if let Some(notice) = self.dev_server.notice() {
+                            ui.add(egui::Label::new(theme::small(ui, notice)).wrap());
                         }
                         ui.separator();
-                        self.history_menu(ui, key);
-                        ui.separator();
-                        self.privacy_menu(ui, key);
+                        prompt_ui::compact_heading(ui, "Checks & Inspection");
+                        let mut auto_verify = self.auto_verify.enabled;
+                        if prompt_ui::compact_toggle_row(
+                            ui,
+                            &mut auto_verify,
+                            "Auto-verify changes",
+                        )
+                        .changed()
+                        {
+                            self.set_auto_verify(auto_verify);
+                        }
+                        if let Some(k) = key {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let shot = prompt_ui::button(
+                                    ui,
+                                    "Screenshot…",
+                                    prompt_ui::Button::Secondary,
+                                    !self.unavailable && !self.state(k).loading,
+                                )
+                                .on_hover_text("Screenshot & annotate");
+                                context_capture::browser::register(&shot);
+                                if shot.clicked() {
+                                    if let Some(token) = context_capture::browser::freeze(ui.ctx())
+                                    {
+                                        if let Err(error) =
+                                            self.begin_screenshot(ui.ctx(), k, token)
+                                        {
+                                            context_capture::browser::failed(
+                                                ui.ctx(),
+                                                token,
+                                                error,
+                                            );
+                                        }
+                                    }
+                                    ui.close();
+                                }
+                                if prompt_ui::button(
+                                    ui,
+                                    "Chrome DevTools",
+                                    prompt_ui::Button::Secondary,
+                                    !self.unavailable,
+                                )
+                                .clicked()
+                                {
+                                    self.action(Action::DevTools);
+                                    ui.close();
+                                }
+                            });
+                            if !in_html_source {
+                                ui.separator();
+                                self.history_menu(ui, k);
+                                ui.separator();
+                                self.privacy_menu(ui, k);
+                            }
+                        }
                     });
             });
+        let now_open = popup.is_some() && egui::Popup::is_id_open(&ctx, popup_id);
+        ctx.data_mut(|data| data.insert_temp(open_state_id, now_open));
+        if !now_open {
+            self.viewport_editor = None;
+        }
+        error_out
     }
     pub(super) fn toolbar(&mut self, ui: &mut egui::Ui, key: &str, source: Option<&mut bool>) {
         let colors = theme::palette(ui.ctx());

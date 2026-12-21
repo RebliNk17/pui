@@ -123,12 +123,13 @@ impl Pui {
                 && !self.inspector_panel
                 && !self.background_tasks.open
                 && !self.pr_pane.open,
-            inspector_available: ctx.screen_rect().width() > 1110.0,
+            inspector_available: ctx.screen_rect().width() > views::DETAILS_MIN_WIDTH,
             files: self.files.files_open(),
             browser: self.files.browser_open(),
             changes: self.inspector_panel,
             terminal: self.terminals.is_open(),
             terminal_focused: !self.settings_open && self.terminals.focused(ctx),
+            browser_focused: !self.settings_open && self.files.native_browser_focused(),
             text_focused: text.is_some(),
             composer_focused: self.composer_formatting_available(ctx)
                 || self.side_composer_formatting_available(ctx),
@@ -138,6 +139,11 @@ impl Pui {
                 .is_some_and(|r| !r.is_empty()),
             fullscreen: ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
             zoom: ctx.zoom_factor(),
+            has_session_file: self
+                .state
+                .session_file
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
         }
     }
     pub(super) fn refresh_menu(&mut self, ctx: &egui::Context) {
@@ -194,6 +200,36 @@ impl Pui {
                 }
                 self.choose_chat_folder(self.prefs.cwd.clone());
             }
+            ExportMarkdown => {
+                if let Some(path) = self
+                    .state
+                    .session_file
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    && let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name("session.md")
+                        .save_file()
+                {
+                    match sessions::export_markdown(&path, &dest) {
+                        Ok(()) => {
+                            self.state.notice = Some("Exported chat as Markdown.".into());
+                        }
+                        Err(error) => self.state.error = Some(error),
+                    }
+                }
+            }
+            CopySessionPath => {
+                if let Some(path) = self
+                    .state
+                    .session_file
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    ctx.copy_text(path.to_owned());
+                    self.state.notice = Some("Copied session path.".into());
+                }
+            }
             NewWindow => {
                 #[cfg(not(test))]
                 match std::env::current_exe().and_then(|exe| {
@@ -231,6 +267,19 @@ impl Pui {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Undo | Redo | Cut | Copy | Paste | SelectAll => {
+                if !self.settings_open && self.files.native_browser_focused() {
+                    let edit = match command {
+                        Undo => webview::EditAction::Undo,
+                        Redo => webview::EditAction::Redo,
+                        Cut => webview::EditAction::Cut,
+                        Copy => webview::EditAction::Copy,
+                        Paste => webview::EditAction::Paste,
+                        SelectAll => webview::EditAction::SelectAll,
+                        _ => unreachable!(),
+                    };
+                    self.files.browser_edit(edit);
+                    return;
+                }
                 let event = match command {
                     Undo => key_event(egui::Key::Z, egui::Modifiers::COMMAND),
                     Redo => key_event(
@@ -400,12 +449,6 @@ impl Pui {
                     Icon::Clock,
                     Command::Automation,
                     state.automation,
-                ),
-                (
-                    "Settings",
-                    Icon::Settings,
-                    Command::Settings,
-                    self.settings_open,
                 ),
             ] {
                 if command == Command::Automation && !self.prefs.sidebar_view.scheduled {

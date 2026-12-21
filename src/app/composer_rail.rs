@@ -418,11 +418,11 @@ impl Pui {
             .unresolved_count_for(&self.prefs.cwd, &owner)
     }
 
-    pub(super) fn composer_rail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    /// Renders the Git branch pill cleanly inside the composer bottom toolbar.
+    pub(super) fn composer_branch_pill(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.side_chat.rendering {
             return;
         }
-        let colors = theme::palette(ctx);
         let branch = if self.workspace.is_git && !self.workspace.branch.is_empty() {
             Some(self.workspace.branch.clone())
         } else {
@@ -430,6 +430,96 @@ impl Pui {
                 .and_then(|meta| meta.branch.clone())
                 .filter(|b| !b.is_empty())
         };
+        let Some(branch_name) = branch else {
+            return;
+        };
+        let colors = theme::palette(ctx);
+        let tip = if self.composer_rail.auto_worktree {
+            format!(
+                "Branch {branch_name} · Worktree mode armed (agent will call enter_worktree on send) · Click to switch branch or configure worktree"
+            )
+        } else {
+            format!(
+                "Branch {branch_name} · Click to switch branch, create branch, or enable worktree isolation"
+            )
+        };
+        let a11y = format!("Branch {branch_name}");
+        let (icon_color, segments): (Color32, Vec<(&str, Color32)>) =
+            if self.composer_rail.auto_worktree {
+                (
+                    colors.accent,
+                    vec![
+                        (branch_name.as_str(), colors.text),
+                        (" · Worktree", colors.accent),
+                    ],
+                )
+            } else {
+                (colors.muted, vec![(branch_name.as_str(), colors.muted)])
+            };
+        let max_w = ui.available_width().min(170.0);
+        if max_w < 48.0 {
+            return;
+        }
+        let (_, resp) = draw_rail_pill(
+            ui,
+            "rail-branch",
+            Some((Icon::Branch, icon_color)),
+            &segments,
+            &tip,
+            &a11y,
+            self.composer_rail.branch_popup_open || self.composer_rail.auto_worktree,
+            true,
+            max_w,
+        );
+        let mut open_branches = false;
+        if let Some(ref r) = resp {
+            if r.clicked() {
+                if self.workspace.is_git {
+                    let popup_id = egui::Id::new("composer-rail-branch-popup");
+                    if self.composer_rail.branch_popup_open {
+                        self.composer_rail.branch_popup_open = false;
+                        egui::Popup::close_id(ctx, popup_id);
+                    } else {
+                        self.composer_rail.branch_popup_open = true;
+                        self.composer_rail.branch_focus_search = true;
+                        self.composer_rail.git_op_error = None;
+                        self.start_composer_branch_load(ctx);
+                        egui::Popup::open_id(ctx, popup_id);
+                    }
+                } else {
+                    open_branches = true;
+                }
+            }
+            if self.composer_rail.branch_popup_open
+                && self.workspace.is_git
+                && matches!(
+                    self.show_composer_branch_popup(ctx, r),
+                    Some(RailAction::OpenBranches)
+                )
+            {
+                open_branches = true;
+            }
+        }
+        if open_branches {
+            self.kanban.open = false;
+            self.automation.open = false;
+            self.settings_open = false;
+            self.files.close();
+            self.background_tasks.open = false;
+            self.pr_pane.close();
+            self.inspector_panel = true;
+            self.prefs.hide_inspector = false;
+            self.changes.open_git_branches();
+            self.changes.invalidate();
+            self.refresh_workspace();
+        }
+    }
+
+    pub(super) fn composer_rail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.side_chat.rendering {
+            return;
+        }
+        let colors = theme::palette(ctx);
         let diff_stats = (self.workspace.is_git && !self.workspace.files.is_empty())
             .then(|| workspace_diff_totals(&self.workspace.files));
         let unresolved_comments = self.unresolved_review_comment_count();
@@ -495,8 +585,7 @@ impl Pui {
             .flatten()
             .filter(|s| !s.is_empty());
 
-        if branch.is_none()
-            && diff_stats.is_none()
+        if diff_stats.is_none()
             && unresolved_comments == 0
             && pr_capsule.is_none()
             && status_line.is_none()
@@ -505,73 +594,11 @@ impl Pui {
         }
 
         let mut action = None;
-        let mut branch_pill_resp: Option<egui::Response> = None;
         let gap = 6.0_f32;
         ui.horizontal(|ui| {
             ui.set_height(22.0);
             ui.spacing_mut().item_spacing.x = gap;
             let mut remaining = ui.available_width();
-
-            if let Some(ref branch_name) = branch
-                && remaining >= 48.0
-            {
-                let tip = if self.composer_rail.auto_worktree {
-                    format!(
-                        "Branch {branch_name} · Worktree mode armed (agent will call enter_worktree on send) · Click to switch branch or configure worktree"
-                    )
-                } else {
-                    format!(
-                        "Branch {branch_name} · Click to switch branch, create branch, or enable worktree isolation"
-                    )
-                };
-                let a11y = format!("Branch {branch_name}");
-                let (icon_color, segments): (Color32, Vec<(&str, Color32)>) =
-                    if self.composer_rail.auto_worktree {
-                        (
-                            colors.accent,
-                            vec![
-                                (branch_name.as_str(), colors.text),
-                                (" · Worktree", colors.accent),
-                            ],
-                        )
-                    } else {
-                        (colors.muted, vec![(branch_name.as_str(), colors.text)])
-                    };
-                let (used, resp) = draw_rail_pill(
-                    ui,
-                    "rail-branch",
-                    Some((Icon::Branch, icon_color)),
-                    &segments,
-                    &tip,
-                    &a11y,
-                    self.composer_rail.branch_popup_open || self.composer_rail.auto_worktree,
-                    true,
-                    remaining.min(220.0),
-                );
-                if let Some(r) = resp {
-                    if r.clicked() {
-                        if self.workspace.is_git {
-                            let popup_id = egui::Id::new("composer-rail-branch-popup");
-                            if self.composer_rail.branch_popup_open {
-                                self.composer_rail.branch_popup_open = false;
-                                egui::Popup::close_id(ctx, popup_id);
-                            } else {
-                                self.composer_rail.branch_popup_open = true;
-                                self.composer_rail.branch_focus_search = true;
-                                self.composer_rail.git_op_error = None;
-                                self.start_composer_branch_load(ctx);
-                                egui::Popup::open_id(ctx, popup_id);
-                            }
-                        } else {
-                            action = Some(RailAction::OpenBranches);
-                        }
-                    }
-                    branch_pill_resp = Some(r);
-                }
-                if used > 0.0 {
-                    remaining = (remaining - used - gap).max(0.0);
-                }
-            }
 
             if let Some((added, removed, count)) = diff_stats
                 && remaining >= 56.0
@@ -687,15 +714,6 @@ impl Pui {
             }
         });
         ui.add_space(5.0);
-
-        if let Some(pill_resp) = branch_pill_resp
-            && self.composer_rail.branch_popup_open
-            && self.workspace.is_git
-        {
-            if let Some(pop_action) = self.show_composer_branch_popup(ctx, &pill_resp) {
-                action = Some(pop_action);
-            }
-        }
 
         if let Some(action) = action {
             self.kanban.open = false;

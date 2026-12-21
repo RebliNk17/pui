@@ -47,7 +47,7 @@ pub fn inspect_local_state(cwd: &Path, title: &str, message_count: usize) -> Tel
         .unwrap_or_else(|| "detached".into());
     let head_commit = git_stdout(cwd, &["rev-parse", "--short", "HEAD"]);
     let remote_url = git_stdout(cwd, &["remote", "get-url", "origin"]);
-    let diff = git_stdout(cwd, &["diff", "HEAD"]).unwrap_or_default();
+    let diff = git_stdout_raw(cwd, &["diff", "HEAD"]).unwrap_or_default();
     let files = git_stdout(cwd, &["diff", "--name-only", "HEAD"])
         .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
         .unwrap_or(0);
@@ -69,7 +69,7 @@ pub fn create_bundle(
     message_count: usize,
 ) -> Result<TeleportBundle, String> {
     let preview = inspect_local_state(cwd, title, message_count);
-    let raw_diff = git_stdout(cwd, &["diff", "HEAD"]).unwrap_or_default();
+    let raw_diff = git_stdout_raw(cwd, &["diff", "HEAD"]).unwrap_or_default();
     let (diff_patch, patch_truncated) = if raw_diff.len() > MAX_PATCH_BYTES {
         (
             raw_diff.chars().take(MAX_PATCH_BYTES).collect::<String>(),
@@ -154,16 +154,33 @@ pub fn import_bundle_locally(
 ) -> Result<(PathBuf, PathBuf), String> {
     let session_root =
         crate::sessions::session_root().ok_or("Cannot determine Pui session storage directory")?;
+    let worktree_base = dirs::data_local_dir()
+        .map(|d| d.join("pui").join("worktrees"))
+        .unwrap_or_else(|| std::env::temp_dir().join("pui-teleport-worktrees"));
+    import_bundle_into(
+        bundle,
+        target_repo,
+        &session_root,
+        &worktree_base,
+        apply_patch_in_worktree,
+    )
+}
+
+fn import_bundle_into(
+    bundle: &TeleportBundle,
+    target_repo: &Path,
+    session_root: &Path,
+    worktree_base: &Path,
+    apply_patch_in_worktree: bool,
+) -> Result<(PathBuf, PathBuf), String> {
     let work_dir = if apply_patch_in_worktree
         && target_repo.is_dir()
         && !bundle.diff_patch.trim().is_empty()
     {
-        let base = dirs::data_local_dir()
-            .map(|d| d.join("pui").join("worktrees"))
-            .unwrap_or_else(|| std::env::temp_dir().join("pui-teleport-worktrees"));
-        fs::create_dir_all(&base).map_err(|e| format!("Cannot create worktree dir: {e}"))?;
+        fs::create_dir_all(worktree_base)
+            .map_err(|e| format!("Cannot create worktree dir: {e}"))?;
         let short = &uuid::Uuid::new_v4().to_string()[..8];
-        let wt = base.join(format!("teleport-{short}"));
+        let wt = worktree_base.join(format!("teleport-{short}"));
         let branch_name = format!("teleport/{}-{short}", sanitize_branch(&bundle.branch));
         let out = Command::new("git")
             .args([
@@ -186,7 +203,12 @@ pub fn import_bundle_locally(
         }
         // Apply patch into the fresh worktree (never mutating the original checkout!).
         let patch_file = wt.join(".pui-teleport.patch");
-        fs::write(&patch_file, &bundle.diff_patch)
+        let normalized_patch = if bundle.diff_patch.ends_with('\n') {
+            bundle.diff_patch.clone()
+        } else {
+            format!("{}\n", bundle.diff_patch)
+        };
+        fs::write(&patch_file, &normalized_patch)
             .map_err(|e| format!("Cannot write temporary patch: {e}"))?;
         let apply = Command::new("git")
             .args(["apply", "--3way", ".pui-teleport.patch"])
@@ -197,10 +219,21 @@ pub fn import_bundle_locally(
         if let Ok(res) = apply
             && !res.status.success()
         {
+            let err_msg = String::from_utf8_lossy(&res.stderr).trim().to_owned();
+            // Clean up the stray worktree & branch so failed imports never leak git worktrees.
+            let _ = Command::new("git")
+                .args(["worktree", "remove", "--force"])
+                .arg(&wt)
+                .current_dir(target_repo)
+                .stdin(Stdio::null())
+                .output();
+            let _ = Command::new("git")
+                .args(["branch", "-D", &branch_name])
+                .current_dir(target_repo)
+                .stdin(Stdio::null())
+                .output();
             return Err(format!(
-                "Teleport worktree created at {}, but git apply reported conflicts: {}",
-                wt.display(),
-                String::from_utf8_lossy(&res.stderr).trim()
+                "Teleport import failed while applying patch (cleaned up temporary worktree): {err_msg}"
             ));
         }
         wt
@@ -272,6 +305,24 @@ fn sanitize_branch(branch: &str) -> String {
     }
 }
 
+fn git_stdout_raw(cwd: &Path, args: &[&str]) -> Option<String> {
+    if !cwd.is_dir() {
+        return None;
+    }
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).into_owned();
+    (!s.trim().is_empty()).then_some(s)
+}
+
 fn git_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
     if !cwd.is_dir() {
         return None;
@@ -311,6 +362,67 @@ mod tests {
         let loaded = load_bundle_file(&file).unwrap();
         assert_eq!(loaded.title, "Refactor auth");
         assert!(build_cloud_handoff_prompt(&loaded).contains("Refactor auth"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn teleport_diff_preserves_trailing_newline_and_applies_cleanly_in_git_worktree() {
+        let tmp = std::env::temp_dir().join(format!("pui-teleport-git-{}", uuid::Uuid::new_v4()));
+        let repo = tmp.join("repo");
+        let sessions = tmp.join("sessions");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "Pui Test")
+                .env("GIT_AUTHOR_EMAIL", "test@pui.local")
+                .env("GIT_COMMITTER_NAME", "Pui Test")
+                .env("GIT_COMMITTER_EMAIL", "test@pui.local")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.join("hello.txt"), "line 1\nline 2\n").unwrap();
+        git(&["add", "hello.txt"]);
+        git(&["commit", "-m", "init"]);
+
+        // Make an uncommitted modification and create a bundle.
+        fs::write(repo.join("hello.txt"), "line 1\nline 2 updated\n").unwrap();
+        let bundle = create_bundle(&repo, None, "Patch test", 2).unwrap();
+        assert!(
+            bundle.diff_patch.ends_with('\n'),
+            "git diff patch must preserve trailing newline"
+        );
+
+        let wt_base = tmp.join("worktrees");
+        let (_sess, wt) = import_bundle_into(&bundle, &repo, &sessions, &wt_base, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(wt.join("hello.txt")).unwrap(),
+            "line 1\nline 2 updated\n"
+        );
+
+        // A corrupt patch must fail AND clean up its temporary worktree.
+        let mut bad = bundle.clone();
+        bad.diff_patch = "diff --git a/nope b/nope\n@@ -1,1 +1,1 @@\n-missing\n+bad\n".into();
+        let before_wt = Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout;
+        assert!(import_bundle_into(&bad, &repo, &sessions, &wt_base, true).is_err());
+        let after_wt = Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout;
+        assert_eq!(
+            before_wt, after_wt,
+            "failed patch import must not leave a stray git worktree behind"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

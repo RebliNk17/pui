@@ -199,11 +199,15 @@ fn sidebar_places_compact_navigation_above_list_without_pui_menu() {
     assert!(!sidebar.iter().any(|(s, _)| s == "Pui"));
     assert!(!sidebar.iter().any(|(s, _)| s == "New task"));
     assert!(!sidebar.iter().any(|(s, _)| s == "Search sessions"));
-    let rows = ["Agents board", "Scheduled tasks", "Settings"]
+    let rows = ["Agents board", "Software Factory", "Scheduled tasks"]
         .map(|label| sidebar.iter().find(|(s, _)| s == label).unwrap().1);
     for pair in rows.windows(2) {
         assert!(pair[0].bottom() < pair[1].top());
     }
+    let gear = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("sidebar-settings-gear-rect")))
+        .expect("settings gear in account footer");
+    assert!(gear.top() > rows.last().unwrap().bottom());
 }
 
 #[test]
@@ -218,13 +222,20 @@ fn sidebar_navigation_opens_views_without_interrupting_chat() {
         for _ in 0..2 {
             frame(&ctx, &mut app, 1440.0, vec![]);
         }
-        let output = text(frame(&ctx, &mut app, 1440.0, vec![]));
-        let rect = output
-            .iter()
-            .find(|(s, r)| s == label && r.left() < 254.0)
-            .unwrap()
-            .1;
-        click(&ctx, &mut app, 1440.0, rect.center());
+        let target = if label == "Settings" {
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("sidebar-settings-gear-rect")))
+                .expect("settings gear in footer")
+                .center()
+        } else {
+            let output = text(frame(&ctx, &mut app, 1440.0, vec![]));
+            output
+                .iter()
+                .find(|(s, r)| s == label && r.left() < 254.0)
+                .unwrap()
+                .1
+                .center()
+        };
+        click(&ctx, &mut app, 1440.0, target);
         app.menu_commands(&ctx);
         assert_eq!(app.settings_open, label == "Settings");
         if !app.settings_open {

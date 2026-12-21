@@ -702,6 +702,25 @@ impl Pui {
         {
             return Err("Read-only workers cannot run background shell commands".into());
         }
+        let source_path = self
+            .agents
+            .nodes
+            .get(source)
+            .and_then(|n| n.path.clone())
+            .or_else(|| {
+                (source == self.agents.active)
+                    .then(|| self.state.session_file.as_ref().map(PathBuf::from))
+                    .flatten()
+            });
+        if source_path
+            .as_ref()
+            .is_some_and(|p| self.cloud_session_meta.contains_key(p))
+        {
+            return Err(
+                "pui_background_bash runs local desktop shells and is not available for Pui Cloud sessions; use the cloud session's bash tool instead."
+                    .into(),
+            );
+        }
         let command = command.trim();
         if command.is_empty() || command.len() > 16000 {
             return Err("Invalid background shell command".into());

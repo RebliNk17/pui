@@ -47,6 +47,10 @@ PUI_PI_BIN=/absolute/path/to/pi cargo run -- --cwd /path/to/repo
 
 ## Interface
 
+Use **Panels** in the chat toolbar for **Session details**, **Pull request**, or **Background tasks**; select the open panel again to close it. In compact windows these entries are under **Views**. **Panels → Customize Session details** controls which inspector cards are shown. Files, Browser, Changes, and Terminal keep their direct toolbar buttons when space permits.
+
+Settings search stays at the top while the page list scrolls. The pages are grouped under **Workspace**, **Agent behavior**, and **Connections & tools**. If nothing matches, **Clear search** restores the list and returns focus to the search field.
+
 The detailed layout follows `InspectorCards`, `MessageTimeline`, `Transcript`, and the neutral palette in the supplied `remote-control-agents` UI (read-only reference; that repository is not modified).
 
 - Floating inspector cards fit their content automatically, capped at **420 logical pixels** (or 55% of the viewport in smaller windows) before the body scrolls. No card-height resize handles or saved manual heights. Click/keyboard-activate a heading to collapse completely to its header; the menu also offers Collapse all / Expand all and show/hide. Drag the grip to reorder; arrow keys on the grip move a card. Visibility, order and collapsed state persist; older saved heights are ignored.

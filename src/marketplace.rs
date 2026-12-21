@@ -361,36 +361,58 @@ fn global_skills_dir() -> Option<std::path::PathBuf> {
 
 fn upsert_mcp_server(name: &str, config: Value) -> Result<(), String> {
     let path = mcp_config_path().ok_or("Cannot locate Pui mcp.json path")?;
+    upsert_mcp_server_at(&path, name, config)
+}
+
+fn upsert_mcp_server_at(path: &Path, name: &str, config: Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
     }
-    let mut root: Value = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_else(|| {
-            json!({
-                "$schema": "https://pi.dev/schemas/mcp.schema.json",
-                "mcpServers": {}
-            })
-        });
-    if !root.is_object() {
-        root = json!({
+    let mut root: Value = match fs::read_to_string(path) {
+        Ok(raw) if raw.trim().is_empty() => json!({
             "$schema": "https://pi.dev/schemas/mcp.schema.json",
             "mcpServers": {}
-        });
-    }
+        }),
+        Ok(raw) => {
+            let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "{} contains invalid JSON ({e}); fix it before installing so existing MCP servers are not overwritten.",
+                    path.display()
+                )
+            })?;
+            if !parsed.is_object() {
+                return Err(format!(
+                    "{} must contain a JSON object; refusing to overwrite existing file.",
+                    path.display()
+                ));
+            }
+            parsed
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({
+            "$schema": "https://pi.dev/schemas/mcp.schema.json",
+            "mcpServers": {}
+        }),
+        Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
+    };
     let servers = root
         .as_object_mut()
         .unwrap()
         .entry("mcpServers")
         .or_insert_with(|| json!({}));
-    if let Some(obj) = servers.as_object_mut() {
-        obj.insert(name.to_owned(), config);
+    if !servers.is_object() {
+        return Err(format!(
+            "`mcpServers` in {} is not a JSON object; refusing to overwrite.",
+            path.display()
+        ));
     }
+    servers
+        .as_object_mut()
+        .unwrap()
+        .insert(name.to_owned(), config);
     let pretty = serde_json::to_string_pretty(&root)
         .map_err(|e| format!("Cannot serialize mcp.json: {e}"))?;
-    fs::write(&path, pretty).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+    fs::write(path, pretty).map_err(|e| format!("Cannot write {}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -411,5 +433,21 @@ mod tests {
         assert!(!is_installed(hook_entry, &tmp, &hooks));
         install_entry(hook_entry, &tmp, &mut hooks).unwrap();
         assert!(is_installed(hook_entry, &tmp, &hooks));
+    }
+
+    #[test]
+    fn upsert_mcp_server_refuses_to_overwrite_malformed_mcp_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pui-marketplace-malformed-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let mcp = tmp.join("mcp.json");
+        let broken = "{ \"mcpServers\": { \"existing\": ";
+        fs::write(&mcp, broken).unwrap();
+        let err = upsert_mcp_server_at(&mcp, "github", json!({"command": "npx"})).unwrap_err();
+        assert!(err.contains("invalid JSON"));
+        assert_eq!(fs::read_to_string(&mcp).unwrap(), broken);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

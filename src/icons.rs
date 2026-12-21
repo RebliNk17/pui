@@ -495,22 +495,59 @@ pub fn chevron(ui: &Ui, rect: Rect, open: bool, color: Color32) {
 }
 
 pub fn button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
+    toolbar_control(ui, icon, tip, None)
+}
+
+pub fn toggle_button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool) -> Response {
+    toolbar_control(ui, icon, tip, Some(selected))
+}
+
+fn toolbar_control(ui: &mut Ui, icon: Icon, tip: &str, selection: Option<bool>) -> Response {
     let colors = crate::theme::palette(ui.ctx());
     let (rect, response) =
         ui.allocate_exact_size(Vec2::splat(ui.spacing().interact_size.y), Sense::click());
-    if response.hovered() {
-        ui.painter().rect_filled(rect, 6, colors.hover);
+    let selected = selection == Some(true);
+    let hot = ui.is_enabled() && (response.hovered() || response.has_focus());
+    if selected || hot {
+        ui.painter().rect_filled(
+            rect.shrink(1.0),
+            6,
+            if selected {
+                colors.accent_bg
+            } else {
+                colors.hover
+            },
+        );
+    }
+    if response.has_focus() && ui.is_enabled() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            6,
+            Stroke::new(1.0, colors.muted),
+            egui::StrokeKind::Inside,
+        );
     }
     draw(
         ui,
         rect,
         icon,
-        if response.hovered() {
+        if selected {
+            colors.accent
+        } else if hot {
             colors.text
         } else {
             colors.muted
         },
     );
+    response.widget_info(|| match selection {
+        Some(active) => egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            active,
+            tip,
+        ),
+        None => egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip),
+    });
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip)

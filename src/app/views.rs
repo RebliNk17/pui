@@ -1,4 +1,6 @@
 use super::*;
+mod panels;
+pub(super) use panels::DETAILS_MIN_WIDTH;
 
 /// Shared unified titlebar height across the sidebar header and workspace top bar.
 pub(super) const TOP_BAR_HEIGHT: f32 = 46.0;
@@ -45,12 +47,13 @@ impl Pui {
                         self.attention_button(ui);
                     }
                     let narrow = ui.available_width() < 520.0;
+                    let has_pr_chip = self.active_bound_pr().is_some() || self.pr_pane.open;
                     let right_reserve = if narrow {
                         68.0
-                    } else if split_view::split_view_supported(ctx) {
-                        332.0
+                    } else if has_pr_chip {
+                        270.0
                     } else {
-                        298.0
+                        216.0
                     };
                     let width = (ui.available_width() - right_reserve).max(40.0);
                     self.navigation_header(ui, width);
@@ -59,6 +62,7 @@ impl Pui {
                         return;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
                         if self.loading_chat {
                             ui.label(
                                 RichText::new(if self.preview_partial {
@@ -71,9 +75,19 @@ impl Pui {
                             );
                         }
                         notifications_button = Some(self.notifications_button(ui));
-                        self.split_view_toolbar_button(ui);
-                        let response =
-                            icons::button(ui, Icon::Terminal, "Terminal · current project");
+                        // Hairline divider between workspace tools and notifications.
+                        let (sep, _) = ui.allocate_exact_size(Vec2::new(7.0, 16.0), Sense::hover());
+                        ui.painter().vline(
+                            sep.center().x,
+                            sep.y_range(),
+                            Stroke::new(1.0, colors.border.gamma_multiply(0.7)),
+                        );
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Terminal,
+                            "Terminal · current project",
+                            self.terminals.is_open(),
+                        );
                         #[cfg(test)]
                         ctx.data_mut(|data| {
                             data.insert_temp(
@@ -81,10 +95,6 @@ impl Pui {
                                 response.rect,
                             )
                         });
-                        if self.terminals.is_open() {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::Terminal, colors.text);
-                        }
                         if response.clicked() {
                             self.kanban.open = false;
                             self.factory.open = false;
@@ -92,15 +102,16 @@ impl Pui {
                             self.terminals.toggle(ctx, &self.prefs.cwd, self.demo);
                             self.focus_composer = !self.terminals.is_open();
                         }
-                        let response = icons::button(ui, Icon::Globe, "Browser · Chromium");
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Globe,
+                            "Browser",
+                            self.files.browser_open(),
+                        );
                         #[cfg(test)]
                         ctx.data_mut(|data| {
                             data.insert_temp(egui::Id::new("browser-toolbar-button"), response.rect)
                         });
-                        if self.files.browser_open() {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::Globe, colors.text);
-                        }
                         if response.clicked() {
                             self.kanban.open = false;
                             self.factory.open = false;
@@ -111,75 +122,29 @@ impl Pui {
                             self.background_tasks.open = false;
                             self.pr_pane.close();
                         }
-                        let response = icons::button(ui, Icon::Folder, "Browse workspace files");
+                        let files_or_changes_open = self.files.files_open() || self.inspector_panel;
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Folder,
+                            "Files & Changes",
+                            files_or_changes_open,
+                        );
                         #[cfg(test)]
                         ctx.data_mut(|data| {
                             data.insert_temp(egui::Id::new("files-toolbar-button"), response.rect)
                         });
-                        if self.files.files_open() {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::Folder, colors.text);
-                        }
                         if response.clicked() {
                             self.kanban.open = false;
                             self.factory.open = false;
                             self.automation.open = false;
                             self.diff_rx = None;
-                            self.files.toggle(ctx, &self.prefs.cwd);
                             self.inspector_panel = false;
+                            self.files.toggle(ctx, &self.prefs.cwd);
                             self.background_tasks.open = false;
                             self.pr_pane.close();
-                        }
-                        let response = icons::button(
-                            ui,
-                            Icon::File,
-                            "Changes · current Git and recorded edits",
-                        );
-                        if self.inspector_panel {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::File, colors.text);
-                        }
-                        if response.clicked() {
-                            self.kanban.open = false;
-                            self.factory.open = false;
-                            self.automation.open = false;
-                            self.files.close();
-                            self.background_tasks.open = false;
-                            self.pr_pane.close();
-                            self.inspector_panel = !self.inspector_panel;
-                            self.prefs.hide_inspector = false;
-                            if self.inspector_panel {
+                            if self.files.files_open() {
                                 self.changes.invalidate();
                                 self.refresh_workspace();
-                            }
-                        }
-                        let active_pr = self.active_bound_pr().map(|b| (b.number, b.auto_fix));
-                        let pr_tip = match active_pr {
-                            Some((num, true)) => format!("Pull request · #{num} · Auto-fix ON"),
-                            Some((num, false)) => format!("Pull request · #{num}"),
-                            None => "Pull request".into(),
-                        };
-                        let response = icons::button(ui, Icon::Branch, &pr_tip);
-                        if self.pr_pane.open {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::Branch, colors.text);
-                        } else if active_pr.is_some_and(|(_, auto)| auto) {
-                            ui.painter().circle_filled(
-                                response.rect.right_top() + egui::vec2(-5.0, 5.0),
-                                3.0,
-                                colors.accent,
-                            );
-                        }
-                        if response.clicked() {
-                            self.kanban.open = false;
-                            self.automation.open = false;
-                            self.files.close();
-                            self.inspector_panel = false;
-                            self.background_tasks.open = false;
-                            self.background_tasks.expanded = false;
-                            self.pr_pane.open = !self.pr_pane.open;
-                            if !self.pr_pane.open {
-                                self.pr_pane.expanded = false;
                             }
                         }
                         let (bg_running, bg_finished) = self.active_background_counts();
@@ -190,11 +155,20 @@ impl Pui {
                         } else {
                             "Background tasks".into()
                         };
-                        let response = icons::button(ui, Icon::Agents, &bg_tip);
-                        if self.background_tasks.open {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::Agents, colors.text);
-                        } else if bg_running > 0 {
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Agents,
+                            &bg_tip,
+                            self.background_tasks.open,
+                        );
+                        #[cfg(test)]
+                        ctx.data_mut(|data| {
+                            data.insert_temp(
+                                egui::Id::new("bg-tasks-toolbar-button"),
+                                response.rect,
+                            )
+                        });
+                        if !self.background_tasks.open && bg_running > 0 {
                             ui.painter().circle_filled(
                                 response.rect.right_top() + egui::vec2(-5.0, 5.0),
                                 3.0,
@@ -202,47 +176,35 @@ impl Pui {
                             );
                         }
                         if response.clicked() {
-                            self.kanban.open = false;
-                            self.automation.open = false;
-                            self.files.close();
-                            self.inspector_panel = false;
-                            self.pr_pane.close();
-                            self.background_tasks.open = !self.background_tasks.open;
-                            if !self.background_tasks.open {
-                                self.background_tasks.expanded = false;
-                            }
+                            self.toggle_background_tasks_from_toolbar(ctx);
                         }
-                        let active = !self.prefs.hide_inspector
-                            && !self.inspector_panel
-                            && !self.background_tasks.open
-                            && !self.pr_pane.open
-                            && !self.files.is_open();
-                        let response = icons::button(ui, Icon::Details, "Session details · ⌘I");
-                        if active {
-                            ui.painter().rect_filled(response.rect, 7, colors.hover);
-                            icons::draw(ui, response.rect, Icon::Details, colors.text);
-                        }
+                        let details_active = self.details_panel_visible(ctx);
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Details,
+                            "Session details · ⌘I",
+                            details_active,
+                        );
+                        #[cfg(test)]
+                        ctx.data_mut(|data| {
+                            data.insert_temp(egui::Id::new("details-toolbar-button"), response.rect)
+                        });
                         if response.clicked() {
-                            self.kanban.open = false;
-                            self.automation.open = false;
-                            if self.files.is_open() {
-                                self.files.close();
-                                self.prefs.hide_inspector = false;
-                            } else if self.inspector_panel {
-                                self.inspector_panel = false;
-                                self.prefs.hide_inspector = false;
-                            } else if self.background_tasks.open {
-                                self.background_tasks.open = false;
-                                self.background_tasks.expanded = false;
-                                self.prefs.hide_inspector = false;
-                            } else if self.pr_pane.open {
-                                self.pr_pane.close();
-                                self.prefs.hide_inspector = false;
-                            } else {
-                                self.prefs.hide_inspector = !self.prefs.hide_inspector;
-                            }
+                            self.toggle_details_from_toolbar(ctx);
                         }
                         response.context_menu(|ui| self.prefs.cards.menu(ui));
+                        // Pull request tab is hidden completely when the active chat has no PR.
+                        if let Some((num, auto_fix)) =
+                            self.active_bound_pr().map(|b| (b.number, b.auto_fix))
+                        {
+                            self.pr_toolbar_chip(ui, num, auto_fix);
+                        } else if self.pr_pane.open {
+                            let response =
+                                icons::toggle_button(ui, Icon::Branch, "Pull request", true);
+                            if response.clicked() {
+                                self.pr_pane.close();
+                            }
+                        }
                     });
                 });
             });
@@ -898,11 +860,9 @@ impl Pui {
                     // Allocate the action first, from the shared right edge. A
                     // long connector name may elide but can never move Reconnect.
                     let width = ui.available_width();
-                    let height = ui.spacing().interact_size.y.max(28.0);
-                    let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-                    let action_width = 66.0_f32.min(width * 0.45);
-                    let action_rect = egui::Rect::from_min_max(
-                        egui::pos2(row.right() - action_width, row.top()), row.max);
+                    let height = ui.spacing().interact_size.y.max(24.0);
+                    let (row, row_resp) =
+                        ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
                     let reconnected = self.resource_reload.connector_reconnected(&conn.name);
                     let pending = self.resource_reload.connector_connecting(&conn.name);
                     let needs_login = !reconnected
@@ -910,46 +870,143 @@ impl Pui {
                             .error
                             .as_deref()
                             .is_some_and(resource_reload::connector_needs_login);
-                    let action_label = if pending {
-                        "Connecting…"
+                    let action_width = if pending {
+                        72.0_f32.min(width * 0.45)
                     } else if needs_login {
-                        "Sign in"
+                        52.0_f32.min(width * 0.45)
                     } else {
-                        "Reconnect"
+                        22.0
                     };
+                    let action_rect = egui::Rect::from_min_max(
+                        egui::pos2(row.right() - action_width, row.top()),
+                        row.max,
+                    );
+                    let row_hovered = row_resp.hovered()
+                        || ui.ctx().input(|i| {
+                            i.pointer
+                                .hover_pos()
+                                .is_some_and(|p| row.contains(p))
+                        });
+                    if row_hovered {
+                        ui.painter()
+                            .rect_filled(row.expand2(egui::vec2(4.0, 0.0)), 4, colors.hover);
+                    }
                     let tip = if needs_login {
                         "Sign in to this OAuth MCP connector in your browser (/mcp login) without restarting the chat."
                     } else {
                         "Reconnect only this connector without restarting the chat. Active requests using it may fail; configuration is not reloaded."
                     };
-                    let action = ui.scope_builder(egui::UiBuilder::new().max_rect(action_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
-                        ui.add_enabled(blocked.is_none(),
-                            egui::Button::new(RichText::new(action_label).size(10.5)
-                                .color(if conn.error.is_some() && !reconnected { colors.amber } else { colors.muted }))
-                                .frame(false))
-                    }).inner.on_hover_text(blocked.unwrap_or(tip))
+                    let action = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(action_rect)
+                                .layout(Layout::right_to_left(Align::Center)),
+                            |ui| {
+                                if pending {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new(
+                                            RichText::new("Connecting…")
+                                                .size(10.5)
+                                                .color(colors.amber),
+                                        )
+                                        .frame(false),
+                                    )
+                                } else if needs_login {
+                                    ui.add_enabled(
+                                        blocked.is_none(),
+                                        egui::Button::new(
+                                            RichText::new("Sign in")
+                                                .size(10.5)
+                                                .color(colors.amber),
+                                        )
+                                        .frame(false),
+                                    )
+                                } else {
+                                    let (btn_rect, btn_resp) = ui.allocate_exact_size(
+                                        Vec2::new(22.0, height),
+                                        if blocked.is_none() {
+                                            Sense::click()
+                                        } else {
+                                            Sense::hover()
+                                        },
+                                    );
+                                    let show_icon = row_hovered || btn_resp.has_focus();
+                                    if show_icon {
+                                        let icon_col = if blocked.is_some() {
+                                            colors.dim.gamma_multiply(0.5)
+                                        } else if btn_resp.hovered() || btn_resp.has_focus() {
+                                            colors.text
+                                        } else {
+                                            colors.muted
+                                        };
+                                        icons::draw(
+                                            ui,
+                                            egui::Rect::from_center_size(
+                                                btn_rect.center(),
+                                                Vec2::splat(13.0),
+                                            ),
+                                            Icon::Refresh,
+                                            icon_col,
+                                        );
+                                    }
+                                    btn_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                }
+                            },
+                        )
+                        .inner
+                        .on_hover_text(blocked.unwrap_or(tip))
                         .on_disabled_hover_text(blocked.unwrap_or("Reconnect unavailable."));
-                    if action.clicked() { connector_action = Some((conn.name.clone(), needs_login)); }
+                    if action.clicked() {
+                        connector_action = Some((conn.name.clone(), needs_login));
+                    }
                     let dot_center = row.left_center() + egui::vec2(4.0, 0.0);
-                    ui.painter().circle_filled(dot_center, 3.0,
-                        if pending || (conn.error.is_some() && !reconnected) { colors.amber } else if self.connected { colors.green } else { colors.dim });
+                    ui.painter().circle_filled(
+                        dot_center,
+                        3.0,
+                        if pending || (conn.error.is_some() && !reconnected) {
+                            colors.amber
+                        } else if self.connected {
+                            colors.green
+                        } else {
+                            colors.dim
+                        },
+                    );
                     let name_rect = egui::Rect::from_min_max(
                         egui::pos2(row.left() + 16.0, row.top()),
-                        egui::pos2((action_rect.left() - 8.0).max(row.left() + 16.0), row.bottom()));
-                    let mut job = egui::text::LayoutJob::simple_singleline(conn.name.clone(), FontId::proportional(11.5), colors.text);
+                        egui::pos2((action_rect.left() - 8.0).max(row.left() + 16.0), row.bottom()),
+                    );
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        conn.name.clone(),
+                        FontId::proportional(11.5),
+                        colors.text,
+                    );
                     job.wrap.max_width = name_rect.width();
                     job.wrap.max_rows = 1;
                     job.wrap.break_anywhere = true;
                     let galley = ui.painter().layout_job(job);
                     let elided = galley.elided;
                     ui.painter().with_clip_rect(name_rect).galley(
-                        name_rect.left_center() - egui::vec2(0.0, galley.size().y / 2.0), galley, colors.text);
-                    let label = ui.interact(name_rect, ui.id().with("connector-name"), Sense::hover());
-                    if let Some(error) = &conn.error && !reconnected { label.on_hover_text(error); }
-                    else if elided { label.on_hover_text(&conn.name); }
+                        name_rect.left_center() - egui::vec2(0.0, galley.size().y / 2.0),
+                        galley,
+                        colors.text,
+                    );
+                    let label =
+                        ui.interact(name_rect, ui.id().with("connector-name"), Sense::hover());
+                    if let Some(error) = &conn.error
+                        && !reconnected
+                    {
+                        label.on_hover_text(error);
+                    } else if elided {
+                        label.on_hover_text(&conn.name);
+                    }
                     #[cfg(test)]
                     ui.ctx().data_mut(|data| {
-                        data.insert_temp(egui::Id::new(("connector-row", conn.name.as_str())), (row, name_rect, action.rect, elided));
+                        data.insert_temp(
+                            egui::Id::new(("connector-row", conn.name.as_str())),
+                            (row, name_rect, action.rect, elided),
+                        );
                     });
                 });
             }
@@ -960,7 +1017,6 @@ impl Pui {
                     self.request_connector_reconnect(&name);
                 }
             }
-            ui.label(theme::small(ui, "Reconnect affects one connector, not the chat. Use /reload when idle to load configuration changes."));
         }
     }
 
@@ -1124,6 +1180,23 @@ impl Pui {
                         !self.state.ready(),
                         self.state.session_file.as_deref().unwrap_or("new"),
                     );
+                } else if self.state.messages.is_empty()
+                    && self.state.pending_messages.is_empty()
+                    && !self.new_chat
+                    && (self.loading_chat
+                        || self.preview_rx.is_some()
+                        || self.pending_session.is_some())
+                {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.35).max(40.0));
+                        ui.spinner();
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Loading conversation…")
+                                .size(13.0)
+                                .color(colors.muted),
+                        );
+                    });
                 } else if self.state.messages.is_empty() && self.state.pending_messages.is_empty() {
                     let width = ui.available_width();
                     let pad = ((width - 720.0) / 2.0).max(30.0);
@@ -1471,14 +1544,15 @@ mod tests {
         let stop = stops
             .iter()
             .find(|r| r.center().x > 800.0)
-            .expect("stop on right");
-        let send = sends
+            .expect("stop occupies the right action slot while busy with empty draft");
+        let slot = sends
             .iter()
-            .find(|r| {
-                r.center().x > stop.center().x && (r.center().y - stop.center().y).abs() < 1.0
-            })
-            .expect("adjacent send button");
-        assert!((send.center().x - stop.center().x - 32.0).abs() < 1.0);
+            .find(|r| r.center().x > 800.0 && (r.center().y - stop.center().y).abs() < 1.0)
+            .expect("single 28x28 action pill");
+        assert!(
+            (slot.center() - stop.center()).length() < 1.0,
+            "stop icon must sit centered inside the single right-side action slot"
+        );
         let total = app.transcript.total;
         render(&mut app, 4.1);
         assert!(

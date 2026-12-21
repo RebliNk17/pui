@@ -4,7 +4,7 @@ use eframe::egui;
 use portable_pty::{CommandBuilder, PtySize};
 use std::{
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -15,22 +15,43 @@ use std::{
 pub const SCROLLBACK: usize = 2_000;
 const MAX_INPUT: usize = 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub line_from_top: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+}
+
+pub type Osc133Done = Arc<Mutex<Option<(u64, Option<i32>)>>>;
+
 pub struct State {
     pub parser: vt100::Parser<Replies>,
     pub exited: Option<String>,
     pub error: Option<String>,
+    pub output_seq: u64,
+    pub osc133_done: Osc133Done,
+    pub live_cwd: Arc<Mutex<Option<PathBuf>>>,
 }
 impl State {
     fn new(size: PtySize, input: SyncSender<Input>) -> Self {
+        let osc133_done = Arc::new(Mutex::new(None));
+        let live_cwd = Arc::new(Mutex::new(None));
         Self {
             parser: vt100::Parser::new_with_callbacks(
                 size.rows.max(1).try_into().unwrap(),
                 size.cols.max(1).try_into().unwrap(),
                 SCROLLBACK,
-                Replies(input),
+                Replies {
+                    input,
+                    osc133_done: osc133_done.clone(),
+                    live_cwd: live_cwd.clone(),
+                },
             ),
             exited: None,
             error: None,
+            output_seq: 0,
+            osc133_done,
+            live_cwd,
         }
     }
 }
@@ -41,7 +62,11 @@ enum Input {
     Shutdown,
 }
 
-pub struct Replies(SyncSender<Input>);
+pub struct Replies {
+    input: SyncSender<Input>,
+    osc133_done: Osc133Done,
+    live_cwd: Arc<Mutex<Option<PathBuf>>>,
+}
 impl vt100::Callbacks for Replies {
     fn unhandled_csi(
         &mut self,
@@ -64,7 +89,33 @@ impl vt100::Callbacks for Replies {
             ('c', 0) => b"\x1b[?1;2c".to_vec(),
             _ => return,
         };
-        let _ = self.0.try_send(Input::Write(reply));
+        let _ = self.input.try_send(Input::Write(reply));
+    }
+
+    fn unhandled_osc(&mut self, _screen: &mut vt100::Screen, params: &[&[u8]]) {
+        if params.first() == Some(&b"133".as_slice()) && params.get(1) == Some(&b"D".as_slice()) {
+            let code = params
+                .get(2)
+                .and_then(|raw| std::str::from_utf8(raw).ok())
+                .and_then(|text| text.trim().parse::<i32>().ok());
+            if let Ok(mut done) = self.osc133_done.lock() {
+                let seq = done.map_or(1, |(seq, _)| seq.saturating_add(1));
+                *done = Some((seq, code));
+            }
+            return;
+        }
+        if params.first() == Some(&b"7".as_slice())
+            && let Some(raw) = params
+                .get(1)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            && let Ok(parsed) = url::Url::parse(raw.trim())
+            && parsed.scheme() == "file"
+            && let Ok(path) = parsed.to_file_path()
+            && path.is_absolute()
+            && let Ok(mut cwd) = self.live_cwd.lock()
+        {
+            *cwd = Some(path);
+        }
     }
 }
 
@@ -134,7 +185,10 @@ impl Session {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(n) => {
-                        output.lock().unwrap().parser.process(&buffer[..n]);
+                        let mut guard = output.lock().unwrap();
+                        guard.parser.process(&buffer[..n]);
+                        guard.output_seq = guard.output_seq.wrapping_add(1);
+                        drop(guard);
                         repaint.request_repaint();
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -241,3 +295,228 @@ impl Drop for Session {
 
 #[cfg(test)]
 mod tests;
+
+pub fn total_line_count(screen: &vt100::Screen) -> usize {
+    screen.scrollback_len() + usize::from(screen.cursor_position().0)
+}
+
+pub fn clear_display<CB: vt100::Callbacks>(parser: &mut vt100::Parser<CB>) {
+    parser.process(b"\x1b[2J\x1b[H");
+    parser.screen_mut().clear_scrollback();
+}
+
+/// Read lines in `[start_line .. end_line)` across scrollback + live screen,
+/// restoring the caller's scrollback position afterward.
+fn collect_line_range<CB: vt100::Callbacks>(
+    parser: &mut vt100::Parser<CB>,
+    start_line: usize,
+    end_line: usize,
+) -> Vec<String> {
+    let screen = parser.screen_mut();
+    let saved = screen.scrollback();
+    let sb_len = screen.scrollback_len();
+    let (rows_nz, cols_nz) = screen.size();
+    let rows = usize::from(rows_nz.get());
+    let cols = cols_nz.get();
+    let total = sb_len + rows;
+    let first = start_line.min(total);
+    let end = end_line.min(total);
+    let mut lines = Vec::with_capacity(end.saturating_sub(first));
+    let mut cur = first;
+    while cur < end {
+        if cur < sb_len {
+            let offset = sb_len - cur;
+            screen.set_scrollback(offset);
+            let take = rows.min(end - cur);
+            lines.extend(screen.rows(0, cols).take(take));
+            cur += take;
+        } else {
+            screen.set_scrollback(0);
+            let skip = cur - sb_len;
+            let take = end - cur;
+            lines.extend(screen.rows(0, cols).skip(skip).take(take));
+            cur += take;
+        }
+    }
+    screen.set_scrollback(saved);
+    lines
+}
+
+fn trim_trailing_empty(lines: &mut Vec<String>) {
+    while lines.last().is_some_and(|line| line.trim_end().is_empty()) {
+        lines.pop();
+    }
+}
+
+fn bound_tail_bytes(lines: Vec<String>, max_bytes: usize) -> (Vec<String>, bool) {
+    if max_bytes == 0 {
+        return (Vec::new(), !lines.is_empty());
+    }
+    let mut total = 0usize;
+    let mut kept_rev = Vec::new();
+    let mut truncated = false;
+    for line in lines.into_iter().rev() {
+        let extra = line.len() + usize::from(!kept_rev.is_empty());
+        if total + extra <= max_bytes {
+            total += extra;
+            kept_rev.push(line);
+        } else {
+            truncated = true;
+            if kept_rev.is_empty() {
+                let mut end = max_bytes.min(line.len());
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                kept_rev.push(line[..end].to_owned());
+            }
+            break;
+        }
+    }
+    kept_rev.reverse();
+    (kept_rev, truncated)
+}
+
+/// Extract up to `max_lines` most recent lines across scrollback + live screen,
+/// bounded to at most `max_bytes` UTF-8 bytes (preserving the most recent tail).
+pub fn extract_recent_lines<CB: vt100::Callbacks>(
+    parser: &mut vt100::Parser<CB>,
+    max_lines: usize,
+    max_bytes: usize,
+) -> (Vec<String>, bool) {
+    let max_lines = max_lines.max(1);
+    let (sb_len, rows, cursor_row) = {
+        let screen = parser.screen();
+        let (rows_nz, _) = screen.size();
+        (
+            screen.scrollback_len(),
+            usize::from(rows_nz.get()),
+            usize::from(screen.cursor_position().0),
+        )
+    };
+    let end = sb_len + rows;
+    let start = end.saturating_sub(max_lines.saturating_add(rows));
+    let mut lines = collect_line_range(parser, start, end);
+    // Keep at least through cursor row, trimming empty bottom padding below it.
+    let min_keep = (sb_len + cursor_row + 1).saturating_sub(start);
+    while lines.len() > min_keep && lines.last().is_some_and(|l| l.trim_end().is_empty()) {
+        lines.pop();
+    }
+    let mut truncated = start > 0;
+    if lines.len() > max_lines {
+        let drop_count = lines.len() - max_lines;
+        lines.drain(..drop_count);
+        truncated = true;
+    }
+    let (bounded, byte_truncated) = bound_tail_bytes(lines, max_bytes);
+    (bounded, truncated || byte_truncated)
+}
+
+/// Extract visible lines from an immutable screen snapshot (e.g. demo parser).
+pub fn extract_visible_lines(
+    screen: &vt100::Screen,
+    max_lines: usize,
+    max_bytes: usize,
+) -> (Vec<String>, bool) {
+    let max_lines = max_lines.max(1);
+    let (_, cols_nz) = screen.size();
+    let cols = cols_nz.get();
+    let mut lines: Vec<String> = screen.rows(0, cols).collect();
+    trim_trailing_empty(&mut lines);
+    let mut truncated = false;
+    if lines.len() > max_lines {
+        let drop_count = lines.len() - max_lines;
+        lines.drain(..drop_count);
+        truncated = true;
+    }
+    let (bounded, byte_truncated) = bound_tail_bytes(lines, max_bytes);
+    (bounded, truncated || byte_truncated)
+}
+
+/// Extract lines produced since `start_line`, bounded to `max_lines` and `max_bytes`.
+pub fn lines_since<CB: vt100::Callbacks>(
+    parser: &mut vt100::Parser<CB>,
+    start_line: usize,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Vec<String> {
+    let (sb_len, rows) = {
+        let screen = parser.screen();
+        (screen.scrollback_len(), usize::from(screen.size().0.get()))
+    };
+    let end = sb_len + rows;
+    let first = start_line.min(end);
+    let mut lines = collect_line_range(parser, first, end);
+    trim_trailing_empty(&mut lines);
+    if lines.len() > max_lines {
+        let drop_count = lines.len() - max_lines;
+        lines.drain(..drop_count);
+    }
+    bound_tail_bytes(lines, max_bytes).0
+}
+
+fn find_matches_in_line(line: &str, needle_lower: &[char]) -> Vec<(usize, usize)> {
+    if needle_lower.is_empty() {
+        return Vec::new();
+    }
+    let hay: Vec<char> = line
+        .chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
+    let nlen = needle_lower.len();
+    if hay.len() < nlen {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + nlen <= hay.len() {
+        if hay[i..i + nlen] == *needle_lower {
+            out.push((i, i + nlen));
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Case-insensitive search across scrollback + live screen, restoring scrollback afterward.
+pub fn search_matches<CB: vt100::Callbacks>(
+    parser: &mut vt100::Parser<CB>,
+    query: &str,
+    max_matches: usize,
+) -> Vec<SearchMatch> {
+    if query.is_empty() || max_matches == 0 {
+        return Vec::new();
+    }
+    let needle: Vec<char> = query
+        .chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
+    let (sb_len, rows) = {
+        let screen = parser.screen();
+        (screen.scrollback_len(), usize::from(screen.size().0.get()))
+    };
+    let lines = collect_line_range(parser, 0, sb_len + rows);
+    let mut matches = Vec::new();
+    for (line_idx, line) in lines.iter().enumerate() {
+        for (col_start, col_end) in find_matches_in_line(line, &needle) {
+            matches.push(SearchMatch {
+                line_from_top: line_idx,
+                col_start,
+                col_end,
+            });
+            if matches.len() >= max_matches {
+                return matches;
+            }
+        }
+    }
+    matches
+}
+
+/// Scrollback offset that brings `line_from_top` near the vertical center of the viewport.
+pub fn scrollback_for_line(screen: &vt100::Screen, line_from_top: usize) -> usize {
+    let sb_len = screen.scrollback_len();
+    let rows = usize::from(screen.size().0.get());
+    let desired_top = line_from_top.saturating_sub(rows / 2);
+    sb_len.saturating_sub(desired_top).min(sb_len)
+}

@@ -250,6 +250,8 @@ impl Pui {
 
     pub(in crate::app) fn side_chat_visible(&self) -> bool {
         !self.factory.open
+            && !self.pr_pane.open
+            && !self.background_tasks.open
             && !self.settings_open
             && !self.tasks.open
             && !self.kanban.open

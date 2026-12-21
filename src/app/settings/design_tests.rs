@@ -63,6 +63,158 @@ fn app_controls_share_one_height_in_both_themes() {
     }
 }
 
+// Exercise the real sidebar with bounded, local egui frames; no app or preference store needed.
+fn sidebar_frame(
+    ctx: &egui::Context,
+    view: &mut View,
+    height: f32,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(244.0, height),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| view.sidebar(ui));
+        },
+    )
+}
+
+fn visible_label(frame: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
+    frame.shapes.iter().find_map(|s| {
+        if let egui::Shape::Text(t) = &s.shape
+            && t.galley.job.text == label
+        {
+            let rect = t.galley.rect.translate(t.pos.to_vec2());
+            if s.clip_rect.contains(rect.center()) {
+                return Some(rect);
+            }
+        }
+        None
+    })
+}
+
+fn sidebar_click(ctx: &egui::Context, view: &mut View, height: f32, rect: egui::Rect) {
+    let pos = rect.center();
+    for pressed in [true, false] {
+        sidebar_frame(
+            ctx,
+            view,
+            height,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+}
+
+#[test]
+fn settings_search_filters_groups_and_recovers_without_changing_page() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut view = View::default();
+    let frame = sidebar_frame(&ctx, &mut view, 800.0, vec![]);
+    assert_eq!(
+        Page::all().collect::<std::collections::HashSet<_>>().len(),
+        14
+    );
+    for (name, pages) in Page::GROUPS {
+        assert!(visible_label(&frame, name).is_some(), "{name}");
+        for page in pages {
+            assert!(visible_label(&frame, page.title()).is_some(), "{page:?}");
+        }
+    }
+    sidebar_click(
+        &ctx,
+        &mut view,
+        800.0,
+        visible_label(&frame, "Search settings").unwrap(),
+    );
+    let filtered = sidebar_frame(
+        &ctx,
+        &mut view,
+        800.0,
+        vec![egui::Event::Text("Tailscale".into())],
+    );
+    assert_eq!(view.page, Page::Remote);
+    assert!(visible_label(&filtered, "Connections & tools").is_some());
+    assert!(visible_label(&filtered, "Workspace").is_none());
+    assert!(visible_label(&filtered, "Agent behavior").is_none());
+    let empty = sidebar_frame(
+        &ctx,
+        &mut view,
+        800.0,
+        vec![egui::Event::Text("-no-match".into())],
+    );
+    assert!(visible_label(&empty, "No matching settings").is_some());
+    assert!(visible_label(&empty, "Connections & tools").is_none());
+    sidebar_click(
+        &ctx,
+        &mut view,
+        800.0,
+        visible_label(&empty, "Clear search").unwrap(),
+    );
+    let restored = sidebar_frame(&ctx, &mut view, 800.0, vec![]);
+    assert!(view.search.is_empty());
+    assert_eq!(view.page, Page::Remote);
+    assert!(visible_label(&restored, "Workspace").is_some());
+    assert!(visible_label(&restored, "Clear search").is_none());
+    sidebar_frame(
+        &ctx,
+        &mut view,
+        800.0,
+        vec![egui::Event::Text("keyboard".into())],
+    );
+    assert_eq!(
+        view.page,
+        Page::Shortcuts,
+        "Clearing returns focus to search"
+    );
+}
+
+#[test]
+fn short_settings_sidebar_scrolls_to_lower_pages_without_moving_search() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut view = View::default();
+    let frame = sidebar_frame(&ctx, &mut view, 260.0, vec![]);
+    let fixed = visible_label(&frame, "Search settings").unwrap();
+    assert!(visible_label(&frame, Page::Remote.title()).is_none());
+    sidebar_frame(
+        &ctx,
+        &mut view,
+        260.0,
+        vec![
+            egui::Event::PointerMoved(egui::pos2(100.0, 170.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -1200.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    for _ in 0..8 {
+        sidebar_frame(&ctx, &mut view, 260.0, vec![]);
+    }
+    let bottom = sidebar_frame(&ctx, &mut view, 260.0, vec![]);
+    assert_eq!(visible_label(&bottom, "Search settings"), Some(fixed));
+    let last =
+        visible_label(&bottom, Page::Remote.title()).expect("last page should scroll into view");
+    sidebar_click(&ctx, &mut view, 260.0, last);
+    assert_eq!(view.page, Page::Remote);
+}
+
 #[test]
 fn every_settings_page_stays_within_the_viewport_and_keeps_work_intact() {
     fn text(shape: &egui::Shape, output: &mut Vec<(String, egui::Rect)>) {
@@ -90,7 +242,7 @@ fn every_settings_page_stays_within_the_viewport_and_keeps_work_intact() {
             ctx.set_zoom_factor(zoom);
             app.state.busy = true;
             app.draft = "Preserve this draft".into();
-            for page in Page::ALL {
+            for page in Page::all() {
                 app.settings_view.page = page;
                 let mut last = None;
                 for _ in 0..4 {
@@ -393,5 +545,81 @@ fn permissions_auto_rules_and_fallback_render_edit_and_propagate_in_both_themes(
         entries
             .iter()
             .any(|e| e.title == "Interactive approval fallback" && e.page == "Permissions")
+    );
+}
+
+#[test]
+fn auto_archive_defaults_to_30_days_and_spares_pinned_active_and_unarchived_chats() {
+    let ctx = egui::Context::default();
+    let mut app = Pui::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Options::default(),
+    );
+    app.demo = false;
+    assert_eq!(app.prefs.auto_archive_after_days(), 30);
+
+    let now = std::time::SystemTime::now();
+    let stale_time = now - Duration::from_secs(40 * 86_400);
+    let recent_time = now - Duration::from_secs(5 * 86_400);
+    let make = |name: &str, modified| Session {
+        path: PathBuf::from(format!("/tmp/auto-archive-{name}.jsonl")),
+        cwd: PathBuf::from("/tmp"),
+        project: PathBuf::from("/tmp"),
+        title: name.into(),
+        modified,
+        created: None,
+    };
+    let stale = make("stale", stale_time);
+    let recent = make("recent", recent_time);
+    let pinned = make("pinned", stale_time);
+    let active = make("active", stale_time);
+    let exempt = make("exempt", stale_time);
+
+    app.prefs
+        .chats
+        .entry(app.chat_prefs_path(&pinned.path))
+        .or_default()
+        .pinned = true;
+    app.prefs
+        .chats
+        .entry(app.chat_prefs_path(&exempt.path))
+        .or_default()
+        .auto_archive_exempt = true;
+    app.state.session_file = Some(active.path.display().to_string());
+    app.local_sessions = vec![
+        stale.clone(),
+        recent.clone(),
+        pinned.clone(),
+        active.clone(),
+        exempt.clone(),
+    ];
+    app.merge_sessions();
+
+    assert!(app.prefs.chats[&app.chat_prefs_path(&stale.path)].archived);
+    assert!(
+        !app.prefs
+            .chats
+            .get(&app.chat_prefs_path(&recent.path))
+            .is_some_and(|m| m.archived)
+    );
+    assert!(!app.prefs.chats[&app.chat_prefs_path(&pinned.path)].archived);
+    assert!(
+        !app.prefs
+            .chats
+            .get(&app.chat_prefs_path(&active.path))
+            .is_some_and(|m| m.archived)
+    );
+    assert!(!app.prefs.chats[&app.chat_prefs_path(&exempt.path)].archived);
+
+    // Turning auto-archive off (0 days) stops archiving new stale chats.
+    app.prefs.auto_archive_days = Some(0);
+    let stale_two = make("stale-two", stale_time);
+    app.local_sessions.push(stale_two.clone());
+    app.merge_sessions();
+    assert!(
+        !app.prefs
+            .chats
+            .get(&app.chat_prefs_path(&stale_two.path))
+            .is_some_and(|m| m.archived)
     );
 }

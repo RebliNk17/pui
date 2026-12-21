@@ -10,6 +10,10 @@ struct AgentSnapshot {
     task: String,
     status: String,
     model_label: String,
+    cost: f64,
+    tokens: u64,
+    latest_snippet: Option<String>,
+    snippet_is_tool: bool,
     running: bool,
     failed: bool,
     stopped: bool,
@@ -200,16 +204,164 @@ fn compact_stop_dot(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
         .on_hover_text(tooltip)
 }
 
+fn preview_drawer_open(ctx: &egui::Context, kind: &str, id: &str, default_open: bool) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(("bg-preview-drawer", kind, id))))
+        .unwrap_or(default_open)
+}
+
+fn set_preview_drawer_open(ctx: &egui::Context, kind: &str, id: &str, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("bg-preview-drawer", kind, id)), open));
+}
+
+fn card_hover_hot(ctx: &egui::Context, rect_id: egui::Id, focus_id: egui::Id) -> bool {
+    let pointer_in = ctx
+        .data(|d| d.get_temp::<egui::Rect>(rect_id))
+        .is_some_and(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))));
+    let focused = ctx.data(|d| d.get_temp::<bool>(focus_id)).unwrap_or(false);
+    pointer_in || focused
+}
+
+fn card_hover_icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    let hot = response.hovered() || response.has_focus();
+    if hot {
+        ui.painter().rect_filled(rect, 5.0, colors.hover);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            5.0,
+            Stroke::new(1.0_f32, colors.muted),
+            egui::StrokeKind::Inside,
+        );
+    }
+    icons::draw(ui, rect, icon, if hot { colors.text } else { colors.muted });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+/// Single-line, baseline-aligned clickable card title that never inflates row height
+/// (unlike `egui::Button::new(...).frame(false)`, which adds `interact_size.y` padding).
+/// Shows an optional explicit tooltip, or falls back to the full title only when truncated.
+fn card_title_button(
+    ui: &mut egui::Ui,
+    title: &str,
+    size: f32,
+    color: Color32,
+    tooltip: Option<&str>,
+) -> egui::Response {
+    let available = ui.available_width().max(16.0);
+    let full_w = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), FontId::proportional(size), color)
+        .size()
+        .x;
+    let resp = ui
+        .add(
+            egui::Label::new(RichText::new(title).size(size).color(color))
+                .truncate()
+                .sense(Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip)
+    } else if full_w > available + 1.0 {
+        resp.on_hover_text(title)
+    } else {
+        resp
+    }
+}
+
+fn shell_preview_lines(output: &str, max_lines: usize) -> Vec<&str> {
+    let mut lines: Vec<&str> = output
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .rev()
+        .take(max_lines)
+        .collect();
+    lines.reverse();
+    lines
+}
+
+fn format_cost(cost: f64) -> String {
+    if !cost.is_finite() || cost <= 0.0 {
+        String::new()
+    } else if cost < 0.01 {
+        format!("${cost:.4}")
+    } else if cost < 1.0 {
+        format!("${cost:.3}")
+    } else {
+        format!("${cost:.2}")
+    }
+}
+
+fn truncate_inline(text: &str, max_chars: usize) -> String {
+    let compact: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if compact.chars().count() <= max_chars {
+        compact
+    } else {
+        let cut: String = compact.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+fn paint_phase_progress_strip(
+    ui: &mut egui::Ui,
+    segments: &[(String, crate::inline_visual::WorkflowCellState)],
+) {
+    use crate::inline_visual::WorkflowCellState;
+    if segments.is_empty() {
+        return;
+    }
+    let colors = theme::palette(ui.ctx());
+    let total_w = ui.available_width().max(40.0);
+    let gap = 3.0_f32;
+    let n = segments.len();
+    let seg_w = ((total_w - gap * (n.saturating_sub(1) as f32)) / n as f32).max(6.0);
+    let (strip_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 5.0), Sense::hover());
+    for (idx, (label, state)) in segments.iter().enumerate() {
+        let x = strip_rect.left() + idx as f32 * (seg_w + gap);
+        let seg_rect = egui::Rect::from_min_size(
+            egui::pos2(x, strip_rect.top()),
+            Vec2::new(seg_w.min((strip_rect.right() - x).max(0.0)), 5.0),
+        );
+        let fill = match state {
+            WorkflowCellState::Done => colors.green,
+            WorkflowCellState::Running => colors.accent,
+            WorkflowCellState::Error => colors.red,
+            WorkflowCellState::Stopped => colors.dim,
+            WorkflowCellState::Pending => colors.hover,
+        };
+        ui.painter().rect_filled(seg_rect, 2.0, fill);
+        let state_label = match state {
+            WorkflowCellState::Done => "completed",
+            WorkflowCellState::Running => "running",
+            WorkflowCellState::Error => "failed",
+            WorkflowCellState::Stopped => "stopped",
+            WorkflowCellState::Pending => "pending",
+        };
+        ui.interact(seg_rect, ui.id().with(("phase-seg", idx)), Sense::hover())
+            .on_hover_text(format!("{label} · {state_label}"));
+    }
+}
+
 impl Pui {
     fn snapshot_agent(&self, node: &agents::Node) -> AgentSnapshot {
         let created = node.created.unwrap_or_else(SystemTime::now);
         let end = node.finished_at.unwrap_or_else(SystemTime::now);
         let elapsed = end.duration_since(created).unwrap_or_default();
         let (child_total, child_running, child_failed) = self.background_child_counts(&node.id);
-        let model_label = self
-            .agents
-            .parked
-            .get(&node.id)
+        let parked = self.agents.parked.get(&node.id);
+        let model_label = parked
             .map(|c| {
                 if !c.state.model_name.is_empty() {
                     c.state.model_name.clone()
@@ -220,12 +372,87 @@ impl Pui {
             .filter(|s| !s.is_empty())
             .or_else(|| node.model.clone())
             .unwrap_or_default();
+        let cost = parked.map_or(0.0, |c| c.state.cost);
+        let tokens = self.agent_tokens_for(&node.id);
+
+        let mut snippet_is_tool = false;
+        let mut latest_snippet: Option<String> = None;
+        if let Some(chat) = parked {
+            if let Some(active_tool) = chat
+                .state
+                .messages
+                .iter()
+                .flat_map(|m| &m.tools)
+                .rev()
+                .find(|t| !t.finished)
+            {
+                snippet_is_tool = true;
+                latest_snippet = Some(format_agent_tool_label(
+                    active_tool,
+                    node,
+                    &self.prefs.cwd,
+                    true,
+                ));
+            } else if let Some(text) = chat
+                .state
+                .messages
+                .iter()
+                .rev()
+                .filter(|m| m.role == "assistant")
+                .map(|m| m.text.trim())
+                .find(|t| !t.is_empty())
+            {
+                latest_snippet = Some(truncate_inline(text, 160));
+            } else if let Some(last_tool) = chat
+                .state
+                .messages
+                .iter()
+                .flat_map(|m| &m.tools)
+                .next_back()
+            {
+                snippet_is_tool = true;
+                latest_snippet = Some(format_agent_tool_label(
+                    last_tool,
+                    node,
+                    &self.prefs.cwd,
+                    true,
+                ));
+            } else if let Some(thinking) = chat
+                .state
+                .messages
+                .iter()
+                .rev()
+                .filter(|m| m.role == "assistant")
+                .map(|m| m.thinking.trim())
+                .find(|t| !t.is_empty())
+            {
+                latest_snippet = Some(truncate_inline(&latest_thinking_excerpt(thinking), 160));
+            }
+        }
+        if latest_snippet.is_none() {
+            latest_snippet = node
+                .failure
+                .as_deref()
+                .or(node.result.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_inline(s, 160))
+                .or_else(|| {
+                    let st = node.status.trim();
+                    (!st.is_empty() && st != "Idle").then(|| truncate_inline(st, 160))
+                });
+        }
+
         AgentSnapshot {
             id: node.id.clone(),
             name: node.name.clone(),
             task: node.task.clone(),
             status: node.status.clone(),
             model_label,
+            cost,
+            tokens,
+            latest_snippet,
+            snippet_is_tool,
             running: is_node_running(node),
             failed: is_node_failed(node),
             stopped: node.stopped,
@@ -353,18 +580,7 @@ impl Pui {
                                 |ui| {
                                     ui.set_max_width(left_w);
                                     icons::inline(ui, Icon::Agents, colors.accent);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(wf_name)
-                                                    .size(11.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(wf_name)
+                                    if card_title_button(ui, wf_name, 11.5, colors.text, None)
                                         .clicked()
                                     {
                                         action = PanelAction::OpenDynamicWorkflow;
@@ -399,18 +615,7 @@ impl Pui {
                                 |ui| {
                                     ui.set_max_width(left_w);
                                     icons::inline(ui, Icon::Terminal, colors.muted);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(&shell.title)
-                                                    .size(11.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(&shell.title)
+                                    if card_title_button(ui, &shell.title, 11.5, colors.text, None)
                                         .clicked()
                                     {
                                         action = PanelAction::ToggleShell(shell.id.clone());
@@ -445,18 +650,7 @@ impl Pui {
                                 |ui| {
                                     ui.set_max_width(left_w);
                                     icons::inline(ui, Icon::Agents, colors.muted);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(&agent.name)
-                                                    .size(11.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(&agent.name)
+                                    if card_title_button(ui, &agent.name, 11.5, colors.text, None)
                                         .clicked()
                                     {
                                         action = PanelAction::OpenAgent(agent.id.clone());
@@ -485,18 +679,7 @@ impl Pui {
                                 |ui| {
                                     ui.set_max_width(left_w);
                                     icons::inline(ui, Icon::Clock, colors.muted);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(job_name)
-                                                    .size(11.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(job_name)
+                                    if card_title_button(ui, job_name, 11.5, colors.text, None)
                                         .clicked()
                                     {
                                         action = PanelAction::OpenAutomation;
@@ -867,14 +1050,14 @@ impl Pui {
                                 icons::inline(ui, Icon::Agents, colors.dim);
                                 ui.add_space(6.0);
                                 ui.label(
-                                    RichText::new("Background tasks appear here")
-                                        .size(12.5)
-                                        .color(colors.muted),
+                                    RichText::new("No background tasks yet")
+                                        .size(13.0)
+                                        .color(colors.text),
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(
-                                        "Background subagents, long-running shell commands, and monitors started by this chat show up here.",
+                                        "Workers, commands, and monitors started by this chat appear here.",
                                     )
                                     .size(11.0)
                                     .color(colors.dim),
@@ -903,13 +1086,9 @@ impl Pui {
                             });
                             ui.add_space(6.0);
                             for wf in &running_workflows {
-                                let wa = workflow_ui::render_dynamic_workflow_card(
-                                    ui,
-                                    wf,
-                                    &self.background_tasks.expanded_workflow_phases,
-                                );
+                                let a = self.render_dynamic_workflow_card(ui, wf);
                                 if matches!(action, PanelAction::None) {
-                                    action = map_workflow_action(wa);
+                                    action = a;
                                 }
                                 ui.add_space(8.0);
                             }
@@ -928,99 +1107,17 @@ impl Pui {
                                 ui.add_space(8.0);
                             }
                             for (job_id, name, sched) in &active_jobs {
-                                egui::Frame::new()
-                                    .fill(colors.surface)
-                                    .stroke(Stroke::new(1.0_f32, colors.border))
-                                    .corner_radius(10.0)
-                                    .inner_margin(egui::Margin::symmetric(12, 9))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            icons::inline(ui, Icon::Clock, colors.muted);
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(name)
-                                                            .size(12.5)
-                                                            .color(colors.text),
-                                                    )
-                                                    .truncate()
-                                                    .frame(false),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                action = PanelAction::OpenAutomation;
-                                            }
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if stop_square_button(ui, "Pause job").clicked() {
-                                                        action =
-                                                            PanelAction::PauseJob(job_id.clone());
-                                                    }
-                                                    ui.add_space(6.0);
-                                                    ui.label(
-                                                        RichText::new(sched)
-                                                            .size(11.0)
-                                                            .color(colors.dim),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                    });
+                                let a = self.render_job_card(ui, job_id, name, sched);
+                                if matches!(action, PanelAction::None) {
+                                    action = a;
+                                }
                                 ui.add_space(8.0);
                             }
                             if let Some(task) = &active_workflow {
-                                let cells = workflow::verified_task_cells(task);
-                                egui::Frame::new()
-                                    .fill(colors.surface)
-                                    .stroke(Stroke::new(1.0_f32, colors.border))
-                                    .corner_radius(10.0)
-                                    .inner_margin(egui::Margin::symmetric(12, 10))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            icons::inline(ui, Icon::Agents, colors.accent);
-                                            let title = if task.objective.trim().is_empty() {
-                                                "Verified workflow".to_owned()
-                                            } else {
-                                                task.objective.clone()
-                                            };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(format!("{title}  ›"))
-                                                            .size(12.5)
-                                                            .color(colors.text),
-                                                    )
-                                                    .truncate()
-                                                    .frame(false),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                action = PanelAction::OpenWorkflow(task.id.clone());
-                                            }
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    ui.label(
-                                                        RichText::new(task.phase.label())
-                                                            .size(11.0)
-                                                            .color(colors.muted),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(6.0);
-                                        crate::inline_visual::paint_workflow_cell_grid(
-                                            ui,
-                                            &cells,
-                                            task.phase.active(),
-                                            2,
-                                        );
-                                    });
+                                let a = self.render_verified_workflow_card(ui, task);
+                                if matches!(action, PanelAction::None) {
+                                    action = a;
+                                }
                                 ui.add_space(8.0);
                             }
                             ui.add_space(4.0);
@@ -1081,13 +1178,9 @@ impl Pui {
                                 items.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
                                 for (_, item) in &items {
                                     let a = match item {
-                                        FinItem::Workflow(wf) => map_workflow_action(
-                                            workflow_ui::render_dynamic_workflow_card(
-                                                ui,
-                                                wf,
-                                                &self.background_tasks.expanded_workflow_phases,
-                                            ),
-                                        ),
+                                        FinItem::Workflow(wf) => {
+                                            self.render_dynamic_workflow_card(ui, wf)
+                                        }
                                         FinItem::Agent(agent) => {
                                             self.render_agent_card(ui, agent, false)
                                         }
@@ -1108,47 +1201,182 @@ impl Pui {
         action
     }
 
-    fn render_agent_card(
+    fn render_job_card(
         &self,
         ui: &mut egui::Ui,
-        agent: &AgentSnapshot,
-        nested: bool,
+        job_id: &str,
+        name: &str,
+        sched: &str,
     ) -> PanelAction {
         let colors = theme::palette(ui.ctx());
         let mut action = PanelAction::None;
-        let fill = if nested { colors.bg } else { colors.surface };
-        egui::Frame::new()
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, colors.border))
-            .corner_radius(if nested { 8.0 } else { 10.0 })
+        let rect_id = ui.make_persistent_id(("bg-card-rect", "job", job_id));
+        let focus_id = ui.make_persistent_id(("bg-card-focus", "job", job_id));
+        let show_actions = card_hover_hot(ui.ctx(), rect_id, focus_id);
+        let mut any_focused = false;
+        let frame_resp = egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if show_actions {
+                    colors.muted.gamma_multiply(0.55)
+                } else {
+                    colors.border
+                },
+            ))
+            .corner_radius(10.0)
             .inner_margin(egui::Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.push_id(&agent.id, |ui| {
+                ui.push_id(job_id, |ui| {
+                    let row_w = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(row_w, 22.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.set_max_width(row_w);
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if show_actions {
+                                let stop_resp = card_hover_icon_button(ui, Icon::Stop, "Pause job");
+                                any_focused |= stop_resp.has_focus();
+                                if stop_resp.clicked() {
+                                    action = PanelAction::PauseJob(job_id.to_owned());
+                                }
+                                let open_resp = card_hover_icon_button(
+                                    ui,
+                                    Icon::Expand,
+                                    "Open full detail in Automations",
+                                );
+                                any_focused |= open_resp.has_focus();
+                                if open_resp.clicked() {
+                                    action = PanelAction::OpenAutomation;
+                                }
+                                ui.add_space(4.0);
+                            }
+                            ui.label(RichText::new(sched).size(11.0).color(colors.muted));
+                            ui.add_space(8.0);
+                            let left_w = ui.available_width().max(40.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(left_w, 22.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_max_width(left_w);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    icons::inline(ui, Icon::Clock, colors.muted);
+                                    if card_title_button(ui, name, 12.5, colors.text, None)
+                                        .clicked()
+                                    {
+                                        action = PanelAction::OpenAutomation;
+                                    }
+                                },
+                            );
+                        },
+                    );
+                });
+            });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(rect_id, frame_resp.response.rect);
+            d.insert_temp(focus_id, any_focused);
+        });
+        action
+    }
+
+    fn render_dynamic_workflow_card(
+        &self,
+        ui: &mut egui::Ui,
+        wf: &workflow::DynamicWorkflow,
+    ) -> PanelAction {
+        use crate::inline_visual::{WorkflowCellState, format_token_count};
+        let colors = theme::palette(ui.ctx());
+        let full_id = egui::Id::new(("bg-wf-full-detail", &wf.id));
+        let full_detail = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(full_id))
+            .unwrap_or(false);
+        if full_detail {
+            let mut action = PanelAction::None;
+            ui.push_id(("wf-full", &wf.id), |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if card_hover_icon_button(ui, Icon::Collapse, "Switch to compact preview")
+                            .clicked()
+                        {
+                            ui.ctx().data_mut(|d| d.insert_temp(full_id, false));
+                        }
+                    });
+                });
+                let wa = workflow_ui::render_dynamic_workflow_card(
+                    ui,
+                    wf,
+                    &self.background_tasks.expanded_workflow_phases,
+                );
+                action = map_workflow_action(wa);
+            });
+            return action;
+        }
+
+        let mut action = PanelAction::None;
+        let drawer_open = preview_drawer_open(ui.ctx(), "workflow", &wf.id, wf.status.is_running());
+        let rect_id = ui.make_persistent_id(("bg-card-rect", "workflow", &wf.id));
+        let focus_id = ui.make_persistent_id(("bg-card-focus", "workflow", &wf.id));
+        let show_actions = card_hover_hot(ui.ctx(), rect_id, focus_id);
+        let mut any_focused = false;
+        let (total, done, running, failed) = wf.counts();
+        let total_tokens = wf.total_tokens();
+
+        let frame_resp = egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if show_actions {
+                    colors.muted.gamma_multiply(0.55)
+                } else {
+                    colors.border
+                },
+            ))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.push_id(&wf.id, |ui| {
                     let row_w = ui.available_width();
                     ui.allocate_ui_with_layout(
                         Vec2::new(row_w, 24.0),
                         Layout::right_to_left(Align::Center),
                         |ui| {
                             ui.set_max_width(row_w);
-                            if agent.running {
-                                if stop_square_button(ui, "Stop background subagent").clicked() {
-                                    action = PanelAction::StopAgent(agent.id.clone());
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if show_actions {
+                                if wf.status.is_running() {
+                                    let stop_resp = card_hover_icon_button(
+                                        ui,
+                                        Icon::Stop,
+                                        "Stop dynamic workflow",
+                                    );
+                                    any_focused |= stop_resp.has_focus();
+                                    if stop_resp.clicked() {
+                                        action = PanelAction::StopDynamicWorkflow(wf.id.clone());
+                                    }
                                 }
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(format_task_duration(agent.elapsed))
-                                        .size(11.5)
-                                        .color(colors.muted),
+                                let open_resp = card_hover_icon_button(
+                                    ui,
+                                    Icon::Expand,
+                                    "Open full workflow detail",
                                 );
-                            } else if agent.failed {
-                                ui.label(RichText::new("Failed").size(11.5).color(colors.red));
-                            } else if agent.stopped {
-                                ui.label(RichText::new("Stopped").size(11.5).color(colors.dim));
+                                any_focused |= open_resp.has_focus();
+                                if open_resp.clicked() {
+                                    ui.ctx().data_mut(|d| d.insert_temp(full_id, true));
+                                }
+                                ui.add_space(4.0);
+                            }
+                            if wf.status == workflow::WorkflowStatus::Failed {
+                                ui.label(RichText::new("Failed").size(11.0).color(colors.red));
+                            } else if wf.status == workflow::WorkflowStatus::Stopped {
+                                ui.label(RichText::new("Stopped").size(11.0).color(colors.dim));
                             } else {
                                 ui.label(
-                                    RichText::new(format_task_duration(agent.elapsed))
-                                        .size(11.5)
+                                    RichText::new(format_task_duration(wf.elapsed()))
+                                        .size(11.0)
                                         .color(colors.muted),
                                 );
                             }
@@ -1161,30 +1389,603 @@ impl Pui {
                                     ui.set_max_width(left_w);
                                     ui.spacing_mut().interact_size.y = 22.0;
                                     ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(format!("{}  ›", agent.name))
-                                                    .size(12.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (chev, chev_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(11.0), Sense::click());
+                                    icons::chevron(ui, chev, drawer_open, colors.dim);
+                                    let icon_color = if wf.status.is_running() {
+                                        colors.accent
+                                    } else if wf.status == workflow::WorkflowStatus::Failed {
+                                        colors.red
+                                    } else {
+                                        colors.muted
+                                    };
+                                    icons::inline(ui, Icon::Board, icon_color);
+                                    let wf_tip = (!wf.objective.trim().is_empty()
+                                        && wf.objective.trim() != wf.name.trim())
+                                    .then_some(wf.objective.as_str());
+                                    let title_resp = card_title_button(
+                                        ui,
+                                        &wf.name,
+                                        12.5,
+                                        colors.text,
+                                        wf_tip,
+                                    );
+                                    if title_resp.double_clicked() {
+                                        ui.ctx().data_mut(|d| d.insert_temp(full_id, true));
+                                    } else if chev_resp
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(&agent.name)
                                         .clicked()
+                                        || title_resp.clicked()
                                     {
-                                        action = PanelAction::OpenAgent(agent.id.clone());
+                                        set_preview_drawer_open(
+                                            ui.ctx(),
+                                            "workflow",
+                                            &wf.id,
+                                            !drawer_open,
+                                        );
                                     }
                                 },
                             );
                         },
                     );
 
+                    if drawer_open {
+                        ui.add_space(6.0);
+                        let segments: Vec<(String, WorkflowCellState)> = wf
+                            .phases
+                            .iter()
+                            .map(|phase| {
+                                let (pt, pd, pr, pf) = phase.counts();
+                                let st = if pr > 0 {
+                                    WorkflowCellState::Running
+                                } else if !phase.launched {
+                                    WorkflowCellState::Pending
+                                } else if pf > 0 && pd == 0 {
+                                    WorkflowCellState::Error
+                                } else if pd + pf >= pt && pt > 0 {
+                                    if pf > 0 {
+                                        WorkflowCellState::Error
+                                    } else {
+                                        WorkflowCellState::Done
+                                    }
+                                } else if wf.status == workflow::WorkflowStatus::Stopped {
+                                    WorkflowCellState::Stopped
+                                } else {
+                                    WorkflowCellState::Done
+                                };
+                                (phase.title.clone(), st)
+                            })
+                            .collect();
+                        paint_phase_progress_strip(ui, &segments);
+
+                        // Compact phase label strip directly under the progress segments.
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (idx, (phase_title, st)) in segments.iter().enumerate() {
+                                if idx > 0 {
+                                    ui.label(RichText::new("·").size(10.0).color(colors.dim));
+                                }
+                                let tint = match st {
+                                    WorkflowCellState::Running => colors.accent,
+                                    WorkflowCellState::Error => colors.red,
+                                    WorkflowCellState::Done => colors.muted,
+                                    WorkflowCellState::Pending | WorkflowCellState::Stopped => {
+                                        colors.dim
+                                    }
+                                };
+                                ui.label(RichText::new(phase_title).size(10.5).color(tint));
+                            }
+                        });
+
+                        // Active phase summary row (left: phase summary, right: counts + tokens).
+                        ui.add_space(4.0);
+                        let active_phase = wf
+                            .phases
+                            .get(wf.current_phase)
+                            .or_else(|| wf.phases.last());
+                        let left_summary = match active_phase {
+                            Some(p) => format!(
+                                "Phase {}/{} · {}",
+                                p.index + 1,
+                                wf.phases.len(),
+                                p.title
+                            ),
+                            None => format!("{total} agents"),
+                        };
+                        let mut right_parts = Vec::new();
+                        if running > 0 {
+                            right_parts.push(format!("{running} running"));
+                        }
+                        right_parts.push(format!("{done}/{total} done"));
+                        if failed > 0 {
+                            right_parts.push(format!("{failed} failed"));
+                        }
+                        if total_tokens > 0 {
+                            right_parts.push(format!("{} tok", format_token_count(total_tokens)));
+                        }
+                        let right_summary = right_parts.join(" · ");
+                        let sum_w = ui.available_width();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(sum_w, 16.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                ui.set_max_width(sum_w);
+                                ui.label(
+                                    RichText::new(&right_summary).size(10.5).color(colors.dim),
+                                );
+                                ui.add_space(6.0);
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&left_summary)
+                                                .size(10.5)
+                                                .color(colors.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            },
+                        );
+
+                        // Surface any failed agent errors inline so failures stay immediately visible.
+                        for phase in &wf.phases {
+                            for spec in &phase.agents {
+                                if spec.state == WorkflowCellState::Error {
+                                    let detail = spec
+                                        .error
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or("failed");
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{}: {}", spec.label, detail))
+                                                .size(10.5)
+                                                .color(colors.red),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            }
+                        }
+
+                        if wf.show_budget_warning() {
+                            ui.add_space(6.0);
+                            egui::Frame::new()
+                                .fill(colors.amber.gamma_multiply(0.10))
+                                .stroke(Stroke::new(1.0_f32, colors.amber.gamma_multiply(0.35)))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let msg = if total_tokens > 0 {
+                                            format!(
+                                                "{total} agents scheduled ({} tokens used). Dynamic workflows can use your usage limit quickly — stop anytime.",
+                                                format_token_count(total_tokens)
+                                            )
+                                        } else {
+                                            format!(
+                                                "{total} agents scheduled. Dynamic workflows can use your usage limit quickly — stop anytime."
+                                            )
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(msg).size(10.5).color(colors.text),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                                            if icons::button(
+                                                ui,
+                                                Icon::Close,
+                                                "Dismiss usage notice",
+                                            )
+                                            .clicked()
+                                            {
+                                                action =
+                                                    PanelAction::DismissWorkflowBudget(wf.id.clone());
+                                            }
+                                        });
+                                    });
+                                });
+                        }
+                    }
+                });
+            });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(rect_id, frame_resp.response.rect);
+            d.insert_temp(focus_id, any_focused);
+        });
+        action
+    }
+
+    fn render_verified_workflow_card(
+        &self,
+        ui: &mut egui::Ui,
+        task: &crate::tasks::Task,
+    ) -> PanelAction {
+        use crate::inline_visual::WorkflowCellState;
+        use crate::tasks::Phase;
+        let colors = theme::palette(ui.ctx());
+        let mut action = PanelAction::None;
+        let drawer_open =
+            preview_drawer_open(ui.ctx(), "verified-wf", &task.id, task.phase.active());
+        let rect_id = ui.make_persistent_id(("bg-card-rect", "verified-wf", &task.id));
+        let focus_id = ui.make_persistent_id(("bg-card-focus", "verified-wf", &task.id));
+        let show_actions = card_hover_hot(ui.ctx(), rect_id, focus_id);
+        let mut any_focused = false;
+        let title = if task.objective.trim().is_empty() {
+            "Verified workflow".to_owned()
+        } else {
+            task.objective.clone()
+        };
+
+        let frame_resp = egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if show_actions {
+                    colors.muted.gamma_multiply(0.55)
+                } else {
+                    colors.border
+                },
+            ))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.push_id(("verified-wf", &task.id), |ui| {
+                    let row_w = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(row_w, 24.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.set_max_width(row_w);
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if show_actions {
+                                let open_resp = card_hover_icon_button(
+                                    ui,
+                                    Icon::Expand,
+                                    "Open full workflow detail",
+                                );
+                                any_focused |= open_resp.has_focus();
+                                if open_resp.clicked() {
+                                    action = PanelAction::OpenWorkflow(task.id.clone());
+                                }
+                                ui.add_space(4.0);
+                            }
+                            ui.label(
+                                RichText::new(task.phase.label())
+                                    .size(11.0)
+                                    .color(colors.muted),
+                            );
+                            ui.add_space(8.0);
+                            let left_w = ui.available_width().max(40.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(left_w, 24.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_max_width(left_w);
+                                    ui.spacing_mut().interact_size.y = 22.0;
+                                    ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (chev, chev_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(11.0), Sense::click());
+                                    icons::chevron(ui, chev, drawer_open, colors.dim);
+                                    icons::inline(
+                                        ui,
+                                        Icon::Branch,
+                                        if task.phase.active() {
+                                            colors.accent
+                                        } else {
+                                            colors.muted
+                                        },
+                                    );
+                                    let title_resp =
+                                        card_title_button(ui, &title, 12.5, colors.text, None);
+                                    if title_resp.double_clicked() {
+                                        action = PanelAction::OpenWorkflow(task.id.clone());
+                                    } else if chev_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                        || title_resp.clicked()
+                                    {
+                                        set_preview_drawer_open(
+                                            ui.ctx(),
+                                            "verified-wf",
+                                            &task.id,
+                                            !drawer_open,
+                                        );
+                                    }
+                                },
+                            );
+                        },
+                    );
+
+                    if drawer_open {
+                        ui.add_space(6.0);
+                        let active_idx = match task.phase {
+                            Phase::Draft
+                            | Phase::Proposing
+                            | Phase::AwaitingApproval
+                            | Phase::Preparing => 0,
+                            Phase::Building | Phase::Capturing => 1,
+                            Phase::Checking => 2,
+                            Phase::Verifying => 3,
+                            Phase::Ready | Phase::Accepted => 4,
+                            Phase::Failed
+                            | Phase::Blocked
+                            | Phase::Interrupted
+                            | Phase::Cancelled
+                            | Phase::Stale => 2,
+                        };
+                        let is_failed = matches!(task.phase, Phase::Failed | Phase::Blocked);
+                        let is_stopped =
+                            matches!(task.phase, Phase::Cancelled | Phase::Interrupted);
+                        let stage_names = ["Prepare", "Build", "Check", "Verify"];
+                        let segments: Vec<(String, WorkflowCellState)> = stage_names
+                            .iter()
+                            .enumerate()
+                            .map(|(i, label)| {
+                                let st = if i < active_idx {
+                                    WorkflowCellState::Done
+                                } else if i == active_idx && active_idx < stage_names.len() {
+                                    if is_failed {
+                                        WorkflowCellState::Error
+                                    } else if is_stopped {
+                                        WorkflowCellState::Stopped
+                                    } else {
+                                        WorkflowCellState::Running
+                                    }
+                                } else {
+                                    WorkflowCellState::Pending
+                                };
+                                ((*label).to_owned(), st)
+                            })
+                            .collect();
+                        paint_phase_progress_strip(ui, &segments);
+                        ui.add_space(4.0);
+                        let cost = task.cost();
+                        let cost_label = format_cost(cost);
+                        let sum_w = ui.available_width();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(sum_w, 16.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                ui.set_max_width(sum_w);
+                                if !cost_label.is_empty() {
+                                    ui.label(
+                                        RichText::new(&cost_label).size(10.5).color(colors.dim),
+                                    );
+                                    ui.add_space(6.0);
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(task.phase.label())
+                                                .size(10.5)
+                                                .color(colors.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            },
+                        );
+                    }
+                });
+            });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(rect_id, frame_resp.response.rect);
+            d.insert_temp(focus_id, any_focused);
+        });
+        action
+    }
+
+    fn render_agent_card(
+        &self,
+        ui: &mut egui::Ui,
+        agent: &AgentSnapshot,
+        nested: bool,
+    ) -> PanelAction {
+        let colors = theme::palette(ui.ctx());
+        let mut action = PanelAction::None;
+        let drawer_open = preview_drawer_open(ui.ctx(), "agent", &agent.id, agent.running);
+        let rect_id = ui.make_persistent_id(("bg-card-rect", "agent", &agent.id));
+        let focus_id = ui.make_persistent_id(("bg-card-focus", "agent", &agent.id));
+        let show_actions = card_hover_hot(ui.ctx(), rect_id, focus_id);
+        let mut any_focused = false;
+        let fill = if nested { colors.bg } else { colors.surface };
+        let frame_resp = egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if show_actions {
+                    colors.muted.gamma_multiply(0.55)
+                } else {
+                    colors.border
+                },
+            ))
+            .corner_radius(if nested { 8.0 } else { 10.0 })
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.push_id(&agent.id, |ui| {
+                    let row_w = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(row_w, 24.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.set_max_width(row_w);
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if show_actions {
+                                if agent.running {
+                                    let stop_resp = card_hover_icon_button(
+                                        ui,
+                                        Icon::Stop,
+                                        "Stop background subagent",
+                                    );
+                                    any_focused |= stop_resp.has_focus();
+                                    if stop_resp.clicked() {
+                                        action = PanelAction::StopAgent(agent.id.clone());
+                                    }
+                                }
+                                let open_resp =
+                                    card_hover_icon_button(ui, Icon::Expand, "Open full detail");
+                                any_focused |= open_resp.has_focus();
+                                if open_resp.clicked() {
+                                    action = PanelAction::OpenAgent(agent.id.clone());
+                                }
+                                ui.add_space(4.0);
+                            }
+                            if agent.running {
+                                ui.label(
+                                    RichText::new(format_task_duration(agent.elapsed))
+                                        .size(11.0)
+                                        .color(colors.muted),
+                                );
+                            } else if agent.failed {
+                                ui.label(RichText::new("Failed").size(11.0).color(colors.red));
+                            } else if agent.stopped {
+                                ui.label(RichText::new("Stopped").size(11.0).color(colors.dim));
+                            } else {
+                                ui.label(
+                                    RichText::new(format_task_duration(agent.elapsed))
+                                        .size(11.0)
+                                        .color(colors.muted),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            let left_w = ui.available_width().max(40.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(left_w, 24.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_max_width(left_w);
+                                    ui.spacing_mut().interact_size.y = 22.0;
+                                    ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (chev, chev_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(11.0), Sense::click());
+                                    icons::chevron(ui, chev, drawer_open, colors.dim);
+                                    let icon_color = if agent.running {
+                                        colors.accent
+                                    } else if agent.failed {
+                                        colors.red
+                                    } else {
+                                        colors.muted
+                                    };
+                                    icons::inline(ui, Icon::Agents, icon_color);
+                                    let title_resp =
+                                        card_title_button(ui, &agent.name, 12.5, colors.text, None);
+                                    if title_resp.double_clicked() {
+                                        action = PanelAction::OpenAgent(agent.id.clone());
+                                    } else if chev_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                        || title_resp.clicked()
+                                    {
+                                        set_preview_drawer_open(
+                                            ui.ctx(),
+                                            "agent",
+                                            &agent.id,
+                                            !drawer_open,
+                                        );
+                                    }
+                                },
+                            );
+                        },
+                    );
+
+                    // Inline expandable live preview drawer: latest assistant/tool snippet + model & cost.
+                    if drawer_open {
+                        let has_meta =
+                            !agent.model_label.is_empty() || agent.cost > 0.0 || agent.tokens > 0;
+                        if agent.latest_snippet.is_some() || has_meta {
+                            ui.add_space(5.0);
+                            egui::Frame::new()
+                                .fill(if nested { colors.surface } else { colors.bg })
+                                .stroke(Stroke::new(1.0_f32, colors.border.gamma_multiply(0.7)))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    if let Some(snippet) = &agent.latest_snippet {
+                                        let mut rt = RichText::new(snippet).size(11.0).color(
+                                            if agent.failed {
+                                                colors.red
+                                            } else if agent.snippet_is_tool && agent.running {
+                                                colors.accent
+                                            } else {
+                                                colors.muted
+                                            },
+                                        );
+                                        if agent.snippet_is_tool {
+                                            rt = rt.monospace();
+                                        }
+                                        ui.add(egui::Label::new(rt).wrap());
+                                    }
+                                    if has_meta {
+                                        if agent.latest_snippet.is_some() {
+                                            ui.add_space(4.0);
+                                        }
+                                        let mut right_meta = Vec::new();
+                                        let cost_str = format_cost(agent.cost);
+                                        if !cost_str.is_empty() {
+                                            right_meta.push(cost_str);
+                                        }
+                                        if agent.tokens > 0 {
+                                            right_meta.push(format!(
+                                                "{} tok",
+                                                crate::inline_visual::format_token_count(
+                                                    agent.tokens
+                                                )
+                                            ));
+                                        }
+                                        let right_text = right_meta.join(" · ");
+                                        let meta_w = ui.available_width();
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(meta_w, 15.0),
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.set_max_width(meta_w);
+                                                if !right_text.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(&right_text)
+                                                            .size(10.0)
+                                                            .color(colors.dim),
+                                                    );
+                                                    ui.add_space(6.0);
+                                                }
+                                                ui.with_layout(
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        if !agent.model_label.is_empty() {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(
+                                                                        &agent.model_label,
+                                                                    )
+                                                                    .size(10.0)
+                                                                    .color(colors.dim),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
+                        }
+                    }
+
                     // Nested child-tasks summary row (`> 4 tasks, 1 failed` / `> 5 tasks, 1 running`).
                     if agent.child_total > 0 {
-                        ui.add_space(4.0);
+                        ui.add_space(5.0);
                         ui.separator();
                         ui.add_space(3.0);
                         let expanded = self.background_tasks.expanded_children.contains(&agent.id);
@@ -1230,6 +2031,10 @@ impl Pui {
                     }
                 });
             });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(rect_id, frame_resp.response.rect);
+            d.insert_temp(focus_id, any_focused);
+        });
         action
     }
 
@@ -1281,11 +2086,24 @@ impl Pui {
     ) -> PanelAction {
         let colors = theme::palette(ui.ctx());
         let mut action = PanelAction::None;
-        let expanded = self.background_tasks.expanded_shells.contains(&shell.id);
+        let full_expanded = self.background_tasks.expanded_shells.contains(&shell.id);
+        let drawer_open =
+            preview_drawer_open(ui.ctx(), "shell", &shell.id, shell.status.is_running());
+        let rect_id = ui.make_persistent_id(("bg-card-rect", "shell", &shell.id));
+        let focus_id = ui.make_persistent_id(("bg-card-focus", "shell", &shell.id));
+        let show_actions = card_hover_hot(ui.ctx(), rect_id, focus_id);
+        let mut any_focused = false;
         let fill = if nested { colors.bg } else { colors.surface };
-        egui::Frame::new()
+        let frame_resp = egui::Frame::new()
             .fill(fill)
-            .stroke(Stroke::new(1.0_f32, colors.border))
+            .stroke(Stroke::new(
+                1.0_f32,
+                if show_actions {
+                    colors.muted.gamma_multiply(0.55)
+                } else {
+                    colors.border
+                },
+            ))
             .corner_radius(if nested { 8.0 } else { 10.0 })
             .inner_margin(egui::Margin::symmetric(12, 9))
             .show(ui, |ui| {
@@ -1297,30 +2115,44 @@ impl Pui {
                         Layout::right_to_left(Align::Center),
                         |ui| {
                             ui.set_max_width(row_w);
-                            match shell.status {
-                                ShellStatus::Running => {
-                                    if stop_square_button(ui, "Stop background command").clicked() {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if show_actions {
+                                if shell.status.is_running() {
+                                    let stop_resp = card_hover_icon_button(
+                                        ui,
+                                        Icon::Stop,
+                                        "Stop background command",
+                                    );
+                                    any_focused |= stop_resp.has_focus();
+                                    if stop_resp.clicked() {
                                         action = PanelAction::StopShell(shell.id.clone());
                                     }
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(format_task_duration(shell.elapsed))
-                                            .size(11.5)
-                                            .color(colors.muted),
-                                    );
                                 }
-                                ShellStatus::Completed => {
+                                let (open_icon, open_tip) = if full_expanded {
+                                    (Icon::Collapse, "Collapse full detail")
+                                } else {
+                                    (Icon::Expand, "Open full detail")
+                                };
+                                let open_resp = card_hover_icon_button(ui, open_icon, open_tip);
+                                any_focused |= open_resp.has_focus();
+                                if open_resp.clicked() {
+                                    action = PanelAction::ToggleShell(shell.id.clone());
+                                }
+                                ui.add_space(4.0);
+                            }
+                            match shell.status {
+                                ShellStatus::Running | ShellStatus::Completed => {
                                     ui.label(
                                         RichText::new(format_task_duration(shell.elapsed))
-                                            .size(11.5)
+                                            .size(11.0)
                                             .color(colors.muted),
                                     );
                                 }
                                 ShellStatus::Failed(_) => {
-                                    ui.label(RichText::new("Failed").size(11.5).color(colors.red));
+                                    ui.label(RichText::new("Failed").size(11.0).color(colors.red));
                                 }
                                 ShellStatus::Stopped => {
-                                    ui.label(RichText::new("Stopped").size(11.5).color(colors.dim));
+                                    ui.label(RichText::new("Stopped").size(11.0).color(colors.dim));
                                 }
                             }
                             ui.add_space(8.0);
@@ -1333,33 +2165,51 @@ impl Pui {
                                     ui.spacing_mut().interact_size.y = 22.0;
                                     ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
                                     ui.spacing_mut().item_spacing.x = 6.0;
+                                    let is_open = full_expanded || drawer_open;
                                     let (chev, chev_resp) =
-                                        ui.allocate_exact_size(Vec2::splat(12.0), Sense::click());
-                                    icons::chevron(ui, chev, expanded, colors.dim);
-                                    let title_resp = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(&shell.title)
-                                                    .size(12.5)
-                                                    .color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(&shell.command);
-                                    if chev_resp
+                                        ui.allocate_exact_size(Vec2::splat(11.0), Sense::click());
+                                    icons::chevron(ui, chev, is_open, colors.dim);
+                                    let icon_color = match shell.status {
+                                        ShellStatus::Running => colors.accent,
+                                        ShellStatus::Failed(_) => colors.red,
+                                        ShellStatus::Completed | ShellStatus::Stopped => {
+                                            colors.muted
+                                        }
+                                    };
+                                    icons::inline(ui, Icon::Terminal, icon_color);
+                                    let cmd_tip = (!shell.command.trim().is_empty()
+                                        && shell.command.trim() != shell.title.trim())
+                                    .then_some(shell.command.as_str());
+                                    let title_resp = card_title_button(
+                                        ui,
+                                        &shell.title,
+                                        12.5,
+                                        colors.text,
+                                        cmd_tip,
+                                    );
+                                    if title_resp.double_clicked() {
+                                        action = PanelAction::ToggleShell(shell.id.clone());
+                                    } else if chev_resp
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .clicked()
                                         || title_resp.clicked()
                                     {
-                                        action = PanelAction::ToggleShell(shell.id.clone());
+                                        if full_expanded {
+                                            action = PanelAction::ToggleShell(shell.id.clone());
+                                        } else {
+                                            set_preview_drawer_open(
+                                                ui.ctx(),
+                                                "shell",
+                                                &shell.id,
+                                                !drawer_open,
+                                            );
+                                        }
                                     }
                                 },
                             );
                         },
                     );
-                    if expanded {
+                    if full_expanded {
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(6.0);
@@ -1430,9 +2280,62 @@ impl Pui {
                                         );
                                     });
                             });
+                    } else if drawer_open {
+                        // Inline expandable live preview drawer: last 4 non-empty lines in monospace.
+                        let tail = shell_preview_lines(&shell.output, 4);
+                        ui.add_space(5.0);
+                        egui::Frame::new()
+                            .fill(if nested { colors.surface } else { colors.bg })
+                            .stroke(Stroke::new(1.0_f32, colors.border.gamma_multiply(0.7)))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 1.5;
+                                if let Some(error) = &shell.error {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(error)
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(colors.red),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                                if tail.is_empty() {
+                                    let placeholder = if shell.status.is_running() {
+                                        "Running… (waiting for output)"
+                                    } else {
+                                        "(No output)"
+                                    };
+                                    ui.label(
+                                        RichText::new(placeholder)
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(colors.dim),
+                                    );
+                                } else {
+                                    for line in tail {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(line)
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(colors.muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                }
+                            });
                     }
                 });
             });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(rect_id, frame_resp.response.rect);
+            d.insert_temp(focus_id, any_focused);
+        });
         action
     }
 

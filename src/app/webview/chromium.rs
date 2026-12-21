@@ -581,6 +581,22 @@ impl Engine {
             Action::Forward => tab.browser.go_forward(),
             Action::Reload => tab.browser.reload(),
             Action::Stop => tab.browser.stop_load(),
+            Action::Edit(edit) => {
+                if let Some(frame) = tab
+                    .browser
+                    .focused_frame()
+                    .or_else(|| tab.browser.main_frame())
+                {
+                    match edit {
+                        super::EditAction::Undo => frame.undo(),
+                        super::EditAction::Redo => frame.redo(),
+                        super::EditAction::Cut => frame.cut(),
+                        super::EditAction::Copy => frame.copy(),
+                        super::EditAction::Paste => frame.paste(),
+                        super::EditAction::SelectAll => frame.select_all(),
+                    }
+                }
+            }
             Action::DevTools => {
                 if let Some(host) = tab.host() {
                     let events = Events {

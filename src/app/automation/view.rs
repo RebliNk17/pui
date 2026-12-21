@@ -125,7 +125,7 @@ impl Pui {
         let colors = theme::palette(ui.ctx());
         let wide = ui.available_width() >= 560.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Scheduled tasks").size(25.0).strong());
+            theme::workspace_heading(ui, Icon::Clock, "Scheduled tasks");
             if wide {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // Right-to-left: the primary action sits at the far edge.
@@ -136,7 +136,7 @@ impl Pui {
         });
         let counts = job_counts(&self.automation.jobs);
         let summary = if self.automation.jobs.is_empty() {
-            "Recurring prompts and shell monitors that wake your agents.".to_string()
+            "Schedule a prompt or run a check for a chat.".to_string()
         } else {
             format!(
                 "{} active · {} paused · {} completed",
@@ -146,7 +146,7 @@ impl Pui {
         ui.label(RichText::new(summary).size(12.0).color(colors.muted));
         if self.demo {
             ui.label(
-                RichText::new("Design preview · fixture jobs only · no commands or provider calls")
+                RichText::new("Design preview · no tasks will run")
                     .size(11.0)
                     .color(colors.amber),
             );

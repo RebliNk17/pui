@@ -148,9 +148,17 @@ struct Preferences {
     environments: Vec<environments::Environment>,
     git_accounts: Vec<crate::git_env::GitAccount>,
     active_environment_id: Option<String>,
+    /// Auto-archive inactive saved chats older than N days (`None` = default 30, `Some(0)` = off).
+    auto_archive_days: Option<u32>,
 }
 
+pub(super) const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 30;
+
 impl Preferences {
+    pub(super) fn auto_archive_after_days(&self) -> u32 {
+        self.auto_archive_days.unwrap_or(DEFAULT_AUTO_ARCHIVE_DAYS)
+    }
+
     fn startup_session(&self, options: &Options) -> Option<PathBuf> {
         if options.demo {
             return None;
@@ -1597,12 +1605,41 @@ impl Pui {
                     }
                     let user_message = matches!(kind.as_str(), "message_start" | "message_end")
                         && record["message"]["role"] == "user";
-                    let post_tool_hook = (kind == "tool_execution_end").then(|| {
+                    let pre_tool_hook = (kind == "tool_execution_start").then(|| {
                         let tool_name = protocol::string(&record, "toolName");
+                        let call_id = protocol::string(&record, "toolCallId");
                         let file_path = record["args"]["path"]
                             .as_str()
-                            .or_else(|| record["result"]["details"]["path"].as_str())
+                            .or_else(|| record["args"]["file"].as_str())
                             .map(str::to_owned);
+                        if !call_id.is_empty()
+                            && let Some(ref fp) = file_path
+                        {
+                            if self.power_tools.tool_call_paths.len() >= 256 {
+                                self.power_tools.tool_call_paths.clear();
+                            }
+                            self.power_tools
+                                .tool_call_paths
+                                .insert(call_id.to_owned(), fp.clone());
+                        }
+                        (
+                            (!tool_name.is_empty()).then(|| tool_name.to_owned()),
+                            file_path,
+                        )
+                    });
+                    let post_tool_hook = (kind == "tool_execution_end").then(|| {
+                        let tool_name = protocol::string(&record, "toolName");
+                        let call_id = protocol::string(&record, "toolCallId");
+                        let remembered = (!call_id.is_empty())
+                            .then(|| self.power_tools.tool_call_paths.remove(call_id))
+                            .flatten();
+                        let file_path = remembered.or_else(|| {
+                            record["args"]["path"]
+                                .as_str()
+                                .or_else(|| record["args"]["file"].as_str())
+                                .or_else(|| record["result"]["details"]["path"].as_str())
+                                .map(str::to_owned)
+                        });
                         (
                             (!tool_name.is_empty()).then(|| tool_name.to_owned()),
                             file_path,
@@ -1680,6 +1717,14 @@ impl Pui {
                     if kind == "response" && success && command == "prompt" {
                         self.send(protocol::command("get_commands"));
                     }
+                    if let Some((tool_name, file_path)) = pre_tool_hook {
+                        self.fire_lifecycle_hooks(
+                            crate::hooks::HookEvent::PreToolUse,
+                            tool_name,
+                            file_path,
+                            None,
+                        );
+                    }
                     if let Some((tool_name, file_path)) = post_tool_hook {
                         self.fire_lifecycle_hooks(
                             crate::hooks::HookEvent::PostToolUse,
@@ -1709,6 +1754,7 @@ impl Pui {
                             if settled_clean && !self.demo && !self.is_mirror() {
                                 self.files.on_agent_turn_settled(&self.state.messages);
                             }
+                            self.terminals.clear_agent_driving();
                         }
                     }
                     if success
@@ -1722,6 +1768,14 @@ impl Pui {
                         if command == "new_session" {
                             self.send(protocol::command("get_entries"));
                             self.send(protocol::command("get_session_stats"));
+                            if !self.agents.background {
+                                self.fire_lifecycle_hooks(
+                                    crate::hooks::HookEvent::SessionStart,
+                                    None,
+                                    None,
+                                    self.state.chat_title(),
+                                );
+                            }
                         }
                     }
                 }
@@ -1801,6 +1855,50 @@ impl Pui {
         }
         combined.sort_by_key(|s| std::cmp::Reverse(s.modified));
         self.sessions = combined;
+        self.apply_auto_archive_stale_chats();
+    }
+
+    pub(super) fn apply_auto_archive_stale_chats(&mut self) {
+        if self.demo {
+            return;
+        }
+        let days = self.prefs.auto_archive_after_days();
+        if days == 0 {
+            return;
+        }
+        let Some(cutoff) =
+            std::time::SystemTime::now().checked_sub(Duration::from_secs(u64::from(days) * 86_400))
+        else {
+            return;
+        };
+        let active_path = self.state.session_file.as_deref().map(PathBuf::from);
+        let live_paths: Vec<PathBuf> = self
+            .agents
+            .nodes
+            .values()
+            .filter_map(|n| n.path.clone())
+            .collect();
+        let sessions = self.sessions.clone();
+        for session in &sessions {
+            if session.modified == std::time::SystemTime::UNIX_EPOCH || session.modified >= cutoff {
+                continue;
+            }
+            if active_path
+                .as_deref()
+                .is_some_and(|p| sidebar_tree::same_path(p, &session.path))
+                || live_paths
+                    .iter()
+                    .any(|p| sidebar_tree::same_path(p, &session.path))
+            {
+                continue;
+            }
+            let key = self.chat_prefs_path(&session.path);
+            let meta = self.prefs.chats.entry(key).or_default();
+            if meta.pinned || meta.archived || meta.hidden || meta.auto_archive_exempt {
+                continue;
+            }
+            meta.archived = true;
+        }
     }
 
     pub(super) fn refresh_cloud_sessions(&mut self, force: bool) {
@@ -2270,7 +2368,6 @@ impl Pui {
         self.restart_recovery(ui);
         self.history_draft_recovery(ui);
         self.recover_shared_draft(ui);
-        self.waiting_messages(ui);
         self.agent_question(ui);
         let settings_before = self.prefs.settings.clone();
         self.permission_confirmation(ui);
@@ -2284,15 +2381,16 @@ impl Pui {
         egui::Frame::new()
             .fill(colors.sidebar)
             .stroke(Stroke::new(1.0, colors.border))
-            .corner_radius(18)
+            .corner_radius(14)
             .inner_margin(egui::Margin {
                 left: 14,
                 right: 10,
-                top: 12,
+                top: 10,
                 bottom: 7,
             })
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
+                self.waiting_messages(ui);
                 self.draft_images.show(ui);
                 self.context_chips(ui);
                 self.recall_width = ui.available_width();
@@ -2485,85 +2583,58 @@ impl Pui {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let busy = !self.state.ready();
+                        let has_payload = !self.draft.trim().is_empty()
+                            || self.context_chips.has_quotes()
+                            || self.draft_images.ready();
                         let enabled = !self.loading_chat
                             && self.history_pending.is_none()
                             && !self.restoring_code()
-                            && (!self.draft.trim().is_empty()
-                                || self.context_chips.has_quotes()
-                                || self.draft_images.ready())
+                            && has_payload
                             && (self.draft_images.is_empty() || self.draft_images.ready())
                             && !self.demo;
-                        let (rect, response) =
-                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-                        #[cfg(test)]
-                        ctx.data_mut(|d| d.insert_temp(composer_text::widget_id(ctx, "composer-send-rect"), rect));
-                        let response = if enabled {
-                            response.on_hover_cursor(egui::CursorIcon::PointingHand)
-                        } else {
-                            response
-                        };
-                        ui.painter().rect_filled(
-                            rect,
-                            9,
-                            if enabled {
-                                colors.accent
-                            } else {
-                                colors.surface
-                            },
-                        );
-                        icons::draw(
-                            ui,
-                            rect,
-                            Icon::ArrowUp,
-                            if enabled { colors.bg } else { colors.dim },
-                        );
-                        response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                enabled,
-                                "Send message",
-                            )
-                        });
-                        if response
-                            .on_hover_text({
-                                let command = if ctx.os() == egui::os::OperatingSystem::Mac {
-                                    "⌘"
+                        // Single-slot Stop vs Send/Queue swap: when working with an empty draft,
+                        // Stop cleanly replaces Send; typing hides Stop and restores Queue ↑.
+                        if busy && !has_payload {
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                            #[cfg(test)]
+                            ctx.data_mut(|d| {
+                                d.insert_temp(
+                                    composer_text::widget_id(ctx, "composer-send-rect"),
+                                    rect,
+                                )
+                            });
+                            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                rect,
+                                9,
+                                colors.red.linear_multiply(if response.hovered() {
+                                    0.28
                                 } else {
-                                    "Ctrl+"
-                                };
-                                if busy {
-                                    format!(
-                                        "{} · Enter\n{command}Enter to {}\nShift+Enter for a new line",
-                                        self.prefs.settings.delivery.label(),
-                                        self.prefs.settings.delivery.opposite().label().to_lowercase()
-                                    )
-                                } else {
-                                    "Send · Enter\nShift+Enter for a new line".to_owned()
-                                }
-                            })
-                            .clicked()
-                            && enabled
-                        {
-                            submit = true;
-                        }
-                        if busy {
-                            let stop = icons::button(
-                                ui,
-                                Icon::Stop,
-                                "Stop · Escape (also clears waiting messages)",
+                                    0.16
+                                }),
                             );
-                            stop.widget_info(|| {
+                            ui.painter().rect_stroke(
+                                rect,
+                                9,
+                                Stroke::new(1.0, colors.red.linear_multiply(0.5)),
+                                egui::StrokeKind::Inside,
+                            );
+                            icons::draw(ui, rect, Icon::Stop, colors.red);
+                            response.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button,
                                     true,
                                     "Stop agent",
                                 )
                             });
-                            if stop.clicked() {
+                            let response = response
+                                .on_hover_text("Stop · Escape (also clears waiting messages)");
+                            if response.clicked() {
                                 self.stop();
                             }
                             if self.has_tree() {
-                                stop.context_menu(|ui| {
+                                response.context_menu(|ui| {
                                     theme::menu_controls(ui);
                                     if ui.button("Stop tree").clicked() {
                                         let active = self.agents.active.clone();
@@ -2572,9 +2643,69 @@ impl Pui {
                                     }
                                 });
                             }
+                        } else {
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                            #[cfg(test)]
+                            ctx.data_mut(|d| {
+                                d.insert_temp(
+                                    composer_text::widget_id(ctx, "composer-send-rect"),
+                                    rect,
+                                )
+                            });
+                            let response = if enabled {
+                                response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            } else {
+                                response
+                            };
+                            ui.painter().rect_filled(
+                                rect,
+                                9,
+                                if enabled {
+                                    colors.accent
+                                } else {
+                                    colors.surface
+                                },
+                            );
+                            icons::draw(
+                                ui,
+                                rect,
+                                Icon::ArrowUp,
+                                if enabled { colors.bg } else { colors.dim },
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    enabled,
+                                    "Send message",
+                                )
+                            });
+                            if response
+                                .on_hover_text({
+                                    let command = if ctx.os() == egui::os::OperatingSystem::Mac {
+                                        "⌘"
+                                    } else {
+                                        "Ctrl+"
+                                    };
+                                    if busy {
+                                        format!(
+                                            "{} · Enter\n{command}Enter to {}\nShift+Enter for a new line · Esc to stop",
+                                            self.prefs.settings.delivery.label(),
+                                            self.prefs.settings.delivery.opposite().label().to_lowercase()
+                                        )
+                                    } else {
+                                        "Send · Enter\nShift+Enter for a new line".to_owned()
+                                    }
+                                })
+                                .clicked()
+                                && enabled
+                            {
+                                submit = true;
+                            }
                         }
-                        self.composer_context_ring(ui);
                         self.composer_mic_button(ui, ctx);
+                        self.composer_context_ring(ui);
+                        self.composer_branch_pill(ui, ctx);
                     });
                 });
             });
@@ -3323,8 +3454,30 @@ impl eframe::App for Pui {
             } else if terminal_expanded {
                 true
             } else if self.files.is_open() {
-                self.files
-                    .show(ctx, &self.prefs.cwd, &mut self.prefs.table_headers)
+                let review_owner = self.review_comment_owner();
+                let changes_count = self.workspace.files.len().max(self.outputs.len());
+                let cwd = self.prefs.cwd.clone();
+                let loading = self.workspace_rx.is_some();
+                let workspace = &self.workspace;
+                let outputs = &self.outputs;
+                let output_revision = self.output_revision;
+                let changes = &mut self.changes;
+                self.files.show_with_changes(
+                    ctx,
+                    &cwd,
+                    &mut self.prefs.table_headers,
+                    changes_count,
+                    |ui| {
+                        changes.show_embedded(
+                            ui,
+                            &cwd,
+                            &review_owner,
+                            workspace,
+                            (outputs, output_revision),
+                            loading,
+                        );
+                    },
+                )
             } else if self.background_tasks.open {
                 self.background_tasks_panel(ctx)
             } else if self.pr_pane.open {
@@ -3341,7 +3494,9 @@ impl eframe::App for Pui {
                 )
             } else {
                 let split_shown = self.split_view_panel(ctx);
-                if !split_shown && !self.prefs.hide_inspector && ctx.screen_rect().width() > 1110.0
+                if !split_shown
+                    && !self.prefs.hide_inspector
+                    && ctx.screen_rect().width() > views::DETAILS_MIN_WIDTH
                 {
                     self.inspector(ctx);
                 }
@@ -3349,6 +3504,9 @@ impl eframe::App for Pui {
             };
             if self.changes.take_close() {
                 self.inspector_panel = false;
+                if self.files.is_changes_mode() {
+                    self.files.close();
+                }
                 context_capture::clear_source(ctx);
             }
             if self.changes.take_refresh() {

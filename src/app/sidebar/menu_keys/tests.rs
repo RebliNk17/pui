@@ -156,27 +156,28 @@ fn accelerators_only_affect_the_open_menu_owner_from_either_entry_point() {
             egui::Key::P,
             egui::Key::R,
             egui::Key::M,
-            egui::Key::C,
-            egui::Key::E,
-            egui::Key::H,
             egui::Key::D,
         ] {
             let mut h = Harness::new();
             h.open(context);
             let path = h.path();
-            let output = h.press(key);
+            let _output = h.press(key);
             match key {
                 egui::Key::A => assert!(h.app.prefs.chats[&path].archived),
                 egui::Key::P => assert!(h.app.prefs.chats[&path].pinned),
-                egui::Key::R => assert!(matches!(&h.action, Some(Action::Rename(p)) if p == &path)),
-                egui::Key::M => assert!(matches!(&h.action, Some(Action::Move(p)) if p == &path)),
-                egui::Key::E => assert!(matches!(&h.action, Some(Action::Export(p)) if p == &path)),
-                egui::Key::H => assert!(matches!(&h.action, Some(Action::Hide(p)) if p == &path)),
-                egui::Key::D => {
-                    assert!(matches!(&h.action, Some(Action::Delete(deletion::Target::Chat(p))) if p == &path));
-                    assert!(!h.app.deletion.deleting_chat(&path), "Only request confirmation, never start deletion");
+                egui::Key::R => {
+                    assert!(matches!(&h.action, Some(Action::Rename(p)) if p == &path))
                 }
-                egui::Key::C => assert!(output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text == &path.display().to_string()))),
+                egui::Key::M => assert!(matches!(&h.action, Some(Action::Move(p)) if p == &path)),
+                egui::Key::D => {
+                    assert!(
+                        matches!(&h.action, Some(Action::Delete(deletion::Target::Chat(p))) if p == &path)
+                    );
+                    assert!(
+                        !h.app.deletion.deleting_chat(&path),
+                        "Only request confirmation, never start deletion"
+                    );
+                }
                 _ => unreachable!(),
             }
             assert!(!egui::Popup::is_any_open(&h.ctx), "{key:?}");
@@ -193,6 +194,7 @@ fn reverse_actions_and_disabled_hide_keep_mouse_semantics() {
     let path = h.path();
     h.app.prefs.chats.entry(path.clone()).or_default().pinned = true;
     h.open(false);
+    // Hide from Pui is removed from the chat menu; H does nothing unless already hidden.
     h.press(egui::Key::H);
     assert!(h.action.is_none());
     assert!(!h.app.prefs.chats[&path].hidden);
@@ -239,7 +241,8 @@ fn closed_menu_modifiers_and_repeat_cannot_activate_actions() {
 
 #[test]
 fn submenu_and_escape_never_trigger_parent_actions() {
-    for submenu in ["Move to section", "Transcript view"] {
+    {
+        let submenu = "Move to section";
         let mut h = Harness::new();
         h.open(false);
         let output = h.frame(vec![]);
@@ -276,10 +279,7 @@ fn shortcut_hints_fit_light_dark_narrow_and_zoomed_menus() {
                 ("Rename", "R"),
                 ("Pin", "P"),
                 ("Move to project…", "M"),
-                ("Copy session path", "C"),
-                ("Export as Markdown", "E"),
                 ("Archive", "A"),
-                ("Hide from Pui", "H"),
                 ("Delete chat…", "D"),
             ] {
                 let item = label(&output, text);

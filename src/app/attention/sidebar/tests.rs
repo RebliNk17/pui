@@ -155,8 +155,8 @@ fn unread_own_lane_survives_disclosure_title_elision_age_and_narrow_theme_zoom()
                 );
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text == "5m" && t.pos.x > unread.right())));
                 assert_eq!(row_rect(&app, &parent.key), row);
-                assert_eq!(child_row.height(), 28.0);
-                assert!((child_row.top() - row.bottom() - 2.0).abs() < 0.1);
+                assert_eq!(child_row.height(), 34.0);
+                assert!((child_row.top() - row.bottom()).abs() < 0.1);
                 assert_eq!(
                     app.attention.unread(),
                     2,

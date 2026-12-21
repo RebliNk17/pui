@@ -788,12 +788,20 @@ export class PuiDaemonServer {
         return;
       }
 
-      if (method === 'POST' && url.pathname === '/v1/sessions/send') {
+      if (
+        method === 'POST' &&
+        (url.pathname === '/v1/sessions/send' || url.pathname === '/v1/sessions/message')
+      ) {
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as Record<
           string,
           unknown
         >;
-        const target = typeof body.path === 'string' ? body.path : '';
+        const target =
+          typeof body.path === 'string' && body.path
+            ? body.path
+            : typeof body.session_path === 'string'
+              ? body.session_path
+              : '';
         if (!target) {
           sendJson(res, 400, { error: 'Missing session path.' });
           return;
@@ -970,17 +978,31 @@ export class PuiDaemonServer {
           body.origin && typeof body.origin === 'object'
             ? (body.origin as SessionOrigin)
             : defaultCloudOrigin();
-        const target = forkSessionFile(source, origin);
-        const sourceTitle = this.meta[source]?.title || parseSessionFile(source, false).title;
+        const parsedSource = parseSessionFile(source, false);
+        const sourceTitle = this.meta[source]?.title || parsedSource.title;
+        const baseRepo =
+          this.meta[source]?.repo_dir || parsedSource.cwd || this.projects()[0] || this.config.workspaces_dir;
+        // Isolate forked cloud sessions in their own worktree & branch instead of sharing the parent tree.
+        const wt = createCloudWorktree(this.config, baseRepo, `${sourceTitle}-fork`);
+        const target = forkSessionFile(source, origin, wt.cwd);
         this.meta[target] = {
           title: `${sourceTitle} (fork)`,
           origin,
           parent_session: source,
+          branch: wt.branch ?? undefined,
+          base_branch: wt.baseBranch ?? undefined,
+          repo_dir: wt.repoDir,
         };
         saveAllMeta(this.meta);
-        this.ensureLiveAgent(target);
+        this.ensureLiveAgent(target, wt.cwd);
         this.broadcastSessions();
-        sendJson(res, 201, { ok: true, path: target });
+        sendJson(res, 201, {
+          ok: true,
+          path: target,
+          cwd: wt.cwd,
+          branch: wt.branch,
+          base_branch: wt.baseBranch,
+        });
         return;
       }
 

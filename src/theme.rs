@@ -312,6 +312,25 @@ pub fn status_dot(ui: &egui::Ui, center: egui::Pos2, color: Color32, radius: f32
     ui.painter().circle_filled(center, radius, color);
 }
 
+/// Page titles share one baseline and one identifying icon; no extra banner or card.
+pub fn workspace_heading(ui: &mut egui::Ui, icon: crate::icons::Icon, title: &str) {
+    let colors = palette(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 9.0;
+        crate::icons::inline(ui, icon, colors.muted);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(title)
+                    .heading()
+                    .strong()
+                    .size(23.0)
+                    .color(colors.text),
+            )
+            .truncate(),
+        );
+    });
+}
+
 /// Matching input geometry for settings search, resource forms and toolbars.
 pub fn text_field<'a>(text: &'a mut String, hint: &str) -> egui::TextEdit<'a> {
     egui::TextEdit::singleline(text)

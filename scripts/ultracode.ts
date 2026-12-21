@@ -31,6 +31,7 @@ Use pui_create_monitor for a recurring non-AI shell condition (exit 0 fires once
 ${WORKFLOW_GUIDANCE} For an eligible hard/high-risk change only, give a very short, specific reason why a workflow is warranted. Pui asks before starting; never use workflows automatically. Approval is one-time for that objective, not a blanket tool grant. Ordinary development remains the default. Never create workflows by editing internal storage or launching the old proposal CLI.
 To show local screenshots or images inline in chat replies, embed them with standard Markdown image syntax ![description](path/to/image.png) (workspace-relative or /tmp paths). To render rich inline HTML/CSS/SVG mockups, diagrams, or visual comparisons directly inside the chat, call pui_visual. Single-line bash code blocks in replies get a one-click Run button in Pui, [label](#terminal/<tab_id>) opens a specific Terminal tab, and [title](#agent/<agent_id>) jumps directly to a sidebar or background session.
 ${BROWSER_GUIDANCE}
+Built-in Terminal control: use pui_terminal_list, pui_terminal_read, and pui_terminal_send to inspect open project terminal tabs, read visible screen/scrollback output and recent command blocks, or send live commands the user watches in real time (refused if the user clicks Take over).
 ${TURN_UX_GUIDANCE}
 ${PR_TOOLS_GUIDANCE}`;
 
@@ -99,7 +100,7 @@ export default function puiExtension(pi: any) {
     }
   });
   const announce = (ctx: any) => ctx.ui.setStatus("pui-ultracode", JSON.stringify({ ready: true, enabled, readonly }));
-  const orchestrationTools=["pui_spawn_agent","pui_handoff_session","pui_background_agent","pui_background_bash","pui_background_tasks","pui_wait_agents","pui_agents","pui_message_agent","pui_stop_agent","pui_create_monitor","pui_create_cron","pui_jobs","pui_update_job","pui_pr_status","pui_pr_bind","pui_pr_autofix","pui_workflow","pui_workflow_control","pui_run_check",...BROWSER_TOOLS];
+  const orchestrationTools=["pui_spawn_agent","pui_handoff_session","pui_background_agent","pui_background_bash","pui_background_tasks","pui_wait_agents","pui_agents","pui_message_agent","pui_stop_agent","pui_create_monitor","pui_create_cron","pui_jobs","pui_update_job","pui_pr_status","pui_pr_bind","pui_pr_autofix","pui_workflow","pui_workflow_control","pui_run_check","pui_terminal_list","pui_terminal_read","pui_terminal_send",...BROWSER_TOOLS];
   const setMode = (on: boolean) => {
     enabled = on && !readonly && !taskRole;
     const tools = pi.getActiveTools().filter((name: string) => !orchestrationTools.includes(name) && !unmanagedAgentLaunch(name, {}));
@@ -265,6 +266,76 @@ export default function puiExtension(pi: any) {
   pi.registerTool({ name: "pui_agents", label: "Agent status", description: "List all sessions in this session family (self, parent, children, siblings, descendants, ancestors) with lifecycle status, worktree branch, and shared family_notes_dir; no transcript polling or messages are generated.", parameters: Type.Object({}), execute: (_id: string, args: any, signal: AbortSignal, _update: any, ctx: any) => request("list", args, signal, ctx) });
   pi.registerTool({ name: "pui_message_agent", label: "Message agent", description: "Send a necessary assignment, clarification, blocker or result to any non-stopped session in the same family (parent, child, or sibling). Read-only workers may send clarification, blocker, or result, never task. Steers a running recipient at the next turn/tool boundary without interrupting active tools; starts a turn if idle. Use kind=task only for a new assignment requiring a completion report, not for acknowledgements.", parameters: Type.Object({ agent_id: Type.String(), message: Type.String({ maxLength: 12000 }), kind:Type.Optional(Type.Union([Type.Literal("task"),Type.Literal("clarification"),Type.Literal("blocker"),Type.Literal("result")])) }), execute: (_id: string, args: any, signal: AbortSignal, _update: any, ctx: any) => request("message", args, signal, ctx) });
   pi.registerTool({ name: "pui_stop_agent", label: "Stop agent", description: "Stop a descendant and its subtree. Does not delete worktrees or session files.", parameters: Type.Object({ agent_id: Type.String() }), execute: (_id: string, args: any, signal: AbortSignal, _update: any, ctx: any) => request("stop", args, signal, ctx) });
+  pi.registerTool({
+    name: "pui_terminal_list",
+    label: "List terminal tabs",
+    executionMode: "sequential",
+    description: "List open terminal tabs in Pui's built-in Terminal pane (tab IDs, labels, cwd, running status, agent_driving, and agent_paused).",
+    promptSnippet: "List open Terminal tabs and their status",
+    parameters: Type.Object({}),
+    async execute(_id: string, _args: any, signal: AbortSignal, _update: any, ctx: any) {
+      if (readonly || taskRole) throw new Error("This worker cannot access built-in terminal control.");
+      return request("terminal_list", {}, signal, ctx);
+    },
+  });
+  pi.registerTool({
+    name: "pui_terminal_read",
+    label: "Read terminal output",
+    executionMode: "sequential",
+    description: "Read visible screen lines, recent scrollback, and recent command blocks from a Pui Terminal tab (bounded to 200 lines / 32 KiB).",
+    promptSnippet: "Read recent output and command blocks from a Terminal tab",
+    parameters: Type.Object({
+      tab_id: Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: "Optional tab ID (e.g. 'term-1'). Defaults to the active workspace tab." })),
+      max_lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Maximum recent lines to return (default 120, max 200)." })),
+    }),
+    async execute(_id: string, args: any, signal: AbortSignal, _update: any, ctx: any) {
+      if (readonly || taskRole) throw new Error("This worker cannot access built-in terminal control.");
+      const params: Record<string, unknown> = {};
+      if (args?.tab_id !== undefined) {
+        if (typeof args.tab_id !== "string" || !args.tab_id.trim() || args.tab_id.length > 64) {
+          throw new Error("tab_id must be a non-empty string (max 64 chars).");
+        }
+        params.tab_id = args.tab_id.trim();
+      }
+      if (args?.max_lines !== undefined) {
+        if (typeof args.max_lines !== "number" || !Number.isInteger(args.max_lines) || args.max_lines < 1 || args.max_lines > 200) {
+          throw new Error("max_lines must be an integer between 1 and 200.");
+        }
+        params.max_lines = args.max_lines;
+      }
+      return request("terminal_read", params, signal, ctx);
+    },
+  });
+  pi.registerTool({
+    name: "pui_terminal_send",
+    label: "Send input to terminal",
+    executionMode: "sequential",
+    description: "Write text or a command to a Pui Terminal tab so the user watches live and can click Take over anytime. Refused if the user took over control of the tab or in demo mode.",
+    promptSnippet: "Send text or a command to a live Terminal tab",
+    parameters: Type.Object({
+      input: Type.String({ minLength: 1, maxLength: 16384, description: "Text or command to send to the terminal PTY." }),
+      tab_id: Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: "Optional tab ID (e.g. 'term-1'). Defaults to the active workspace tab (opening one if needed)." })),
+      submit: Type.Optional(Type.Boolean({ description: "Append Enter (carriage return) to submit the command (default true)." })),
+    }),
+    async execute(_id: string, args: any, signal: AbortSignal, _update: any, ctx: any) {
+      if (readonly || taskRole) throw new Error("This worker cannot send input to the terminal.");
+      if (typeof args?.input !== "string" || args.input.length === 0 || args.input.length > 16384) {
+        throw new Error("input must be a non-empty string (max 16384 chars).");
+      }
+      const params: Record<string, unknown> = { input: args.input };
+      if (args.tab_id !== undefined) {
+        if (typeof args.tab_id !== "string" || !args.tab_id.trim() || args.tab_id.length > 64) {
+          throw new Error("tab_id must be a non-empty string (max 64 chars).");
+        }
+        params.tab_id = args.tab_id.trim();
+      }
+      if (args.submit !== undefined) {
+        if (typeof args.submit !== "boolean") throw new Error("submit must be a boolean.");
+        params.submit = args.submit;
+      }
+      return request("terminal_send", params, signal, ctx);
+    },
+  });
   // Extra accounts load provider modules asynchronously; Pi waits for the returned promise so
   // restored sessions can select account models at startup. Failures leave base providers intact.
   return installAccounts(pi).catch(() => {});

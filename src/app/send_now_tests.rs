@@ -253,21 +253,11 @@ fn clicking_send_now_requests_interruption_and_idle_send_skips_cancellation() {
             )
         };
         render(&mut app, vec![]);
-        let output = render(&mut app, vec![]);
-        fn position(shape: &egui::Shape) -> Option<egui::Pos2> {
-            match shape {
-                egui::Shape::Text(t) if t.galley.job.text == "Send now" => {
-                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(position),
-                _ => None,
-            }
-        }
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|s| position(&s.shape))
-            .unwrap();
+        let _output = render(&mut app, vec![]);
+        let pos = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("queued-send-now", 0_usize))))
+            .expect("queued send now button")
+            .center();
         for pressed in [true, false] {
             render(
                 &mut app,

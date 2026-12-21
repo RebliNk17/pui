@@ -164,26 +164,68 @@ pub(in crate::app) fn assignment_menu(
     assignment(ui, sections, &mut meta.section);
 }
 fn assignment(ui: &mut egui::Ui, sections: &[Section], member: &mut Option<String>) {
-    ui.menu_button("Move to section", |ui| {
-        theme::menu_controls(ui);
-        ui.set_width(240.0_f32.min((ui.ctx().screen_rect().width() - 40.0).max(120.0)));
-        if ui.add(egui::Button::selectable(member.is_none(), "No section · use grouping").truncate()).clicked() {
-            *member = None;
-            ui.close();
-        }
-        egui::ScrollArea::vertical().id_salt("section-choices").max_height(240.0).show(ui, |ui| {
-            for section in sections {
-                ui.push_id(&section.id, |ui| {
-                    if ui.add_sized([ui.available_width(), 24.0], egui::Button::selectable(member.as_deref() == Some(&section.id), &section.name).truncate()).on_hover_text(&section.name).clicked() {
-                        *member = Some(section.id.clone());
-                        ui.close();
+    let colors = theme::palette(ui.ctx());
+    let inner = ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(27.0, 5.0);
+        ui.spacing_mut().interact_size.y = 26.0;
+        ui.menu_button("Move to section", |ui| {
+            theme::menu_controls(ui);
+            ui.set_width(228.0_f32.min((ui.ctx().screen_rect().width() - 40.0).max(120.0)));
+            if ui
+                .add(
+                    egui::Button::selectable(member.is_none(), "No section · use grouping")
+                        .truncate(),
+                )
+                .clicked()
+            {
+                *member = None;
+                ui.close();
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("section-choices")
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for section in sections {
+                        ui.push_id(&section.id, |ui| {
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 24.0],
+                                    egui::Button::selectable(
+                                        member.as_deref() == Some(&section.id),
+                                        &section.name,
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&section.name)
+                                .clicked()
+                            {
+                                *member = Some(section.id.clone());
+                                ui.close();
+                            }
+                        });
                     }
                 });
-            }
-        });
-        ui.separator();
-        ui.add(egui::Label::new(theme::small(ui, "Presentation only. Pinned chats stay in Pinned; child chats stay with their parent.")).wrap());
+            ui.separator();
+            ui.add(
+                egui::Label::new(theme::small(
+                    ui,
+                    "Presentation only. Pinned chats stay in Pinned; child chats stay with their parent.",
+                ))
+                .wrap(),
+            );
+        })
     });
+    let resp = &inner.inner.response;
+    let hot = resp.hovered() || resp.has_focus();
+    icons::draw(
+        ui,
+        egui::Rect::from_center_size(
+            resp.rect.left_center() + egui::vec2(13.0, 0.0),
+            Vec2::splat(13.0),
+        ),
+        Icon::Details,
+        if hot { colors.text } else { colors.muted },
+    );
 }
 
 impl Pui {

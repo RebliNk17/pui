@@ -478,62 +478,182 @@ impl Pui {
         let mut remove = None;
         let mut edit = None;
         let mut steer = None;
-        egui::Frame::new()
-            .fill(colors.sidebar)
-            .corner_radius(10)
-            .inner_margin(9)
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(format!("Waiting messages · {}", queue.len()))
-                        .size(11.0)
-                        .color(colors.muted),
+        let collapse_id = egui::Id::new(("queued-messages-open", &path));
+        let open = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(collapse_id))
+            .unwrap_or(true);
+        let first_preview = queue
+            .first()
+            .map(|m| {
+                if m.text.is_empty() {
+                    "File message"
+                } else {
+                    m.text.as_str()
+                }
+            })
+            .unwrap_or("");
+        let can_send_now = self.connected
+            && self.interrupt.is_none()
+            && self.deliveries.is_empty()
+            && !self.loading_chat
+            && !self.state.compacting
+            && self.state.dialogs.is_empty()
+            && (self.state.ready() || self.state.busy);
+
+        // Collapsible drawer header attached cleanly at the top of the composer card.
+        let header_w = ui.available_width();
+        let (hdr_rect, hdr_resp) =
+            ui.allocate_exact_size(Vec2::new(header_w, 24.0), Sense::click());
+        let hdr_resp = hdr_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if open {
+                "Collapse queued messages"
+            } else {
+                "Expand queued messages"
+            });
+        if hdr_resp.hovered() {
+            ui.painter().rect_filled(hdr_rect, 6, colors.hover);
+        }
+        let chev_rect = egui::Rect::from_center_size(
+            egui::pos2(hdr_rect.left() + 10.0, hdr_rect.center().y),
+            Vec2::splat(14.0),
+        );
+        icons::chevron(ui, chev_rect, open, colors.accent);
+        let title_galley = ui.painter().layout_no_wrap(
+            format!("{} queued", queue.len()),
+            FontId::new(11.5, egui::FontFamily::Name("body-bold".into())),
+            colors.accent,
+        );
+        let title_x = chev_rect.right() + 4.0;
+        ui.painter().galley(
+            egui::pos2(title_x, hdr_rect.center().y - title_galley.size().y * 0.5),
+            title_galley.clone(),
+            colors.accent,
+        );
+        if !open && !first_preview.is_empty() {
+            let preview_x = title_x + title_galley.size().x + 8.0;
+            let preview_w = (hdr_rect.right() - preview_x - 6.0).max(0.0);
+            if preview_w > 24.0 {
+                let preview = ui.painter().layout_no_wrap(
+                    format!("— {}", first_preview.replace('\n', " ")),
+                    FontId::proportional(11.5),
+                    colors.muted,
                 );
-                for (index, message) in queue.iter().enumerate() {
-                    ui.push_id(index, |ui| {
-                        ui.horizontal(|ui| {
-                            let text = if message.text.is_empty() {
-                                "File message"
-                            } else {
-                                &message.text
-                            };
-                            let width = (ui.available_width() - 155.0).max(0.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(width, 24.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new(text).size(11.0)).truncate(),
-                                    );
-                                },
+                let clip = egui::Rect::from_min_max(
+                    egui::pos2(preview_x, hdr_rect.top()),
+                    egui::pos2(hdr_rect.right() - 6.0, hdr_rect.bottom()),
+                );
+                ui.painter().with_clip_rect(clip).galley(
+                    egui::pos2(preview_x, hdr_rect.center().y - preview.size().y * 0.5),
+                    preview,
+                    colors.muted,
+                );
+            }
+        }
+        if hdr_resp.clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(collapse_id, !open));
+        }
+
+        if open {
+            // Bounded vertical scroll keeps large queues from swallowing the chat transcript.
+            egui::ScrollArea::vertical()
+                .id_salt(("queued-messages-scroll", &path))
+                .max_height(132.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (index, message) in queue.iter().enumerate() {
+                        ui.push_id(index, |ui| {
+                            let row_rect = egui::Rect::from_min_size(
+                                ui.cursor().min,
+                                Vec2::new(ui.available_width(), 26.0),
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icons::button(ui, Icon::Close, "Delete message").clicked() {
-                                    remove = Some(index);
-                                }
-                                if icons::button(ui, Icon::Edit, "Edit message").clicked() {
-                                    edit = Some(index);
-                                }
-                                if ui
-                                    .add_enabled(
-                                        self.connected
-                                            && self.interrupt.is_none()
-                                            && self.deliveries.is_empty()
-                                            && !self.loading_chat
-                                            && !self.state.compacting
-                                            && self.state.dialogs.is_empty()
-                                            && (self.state.ready() || self.state.busy),
-                                        egui::Button::new("Send now").small().frame(false),
-                                    )
-                                    .on_hover_text("Interrupt the current run, then send this message. Completed actions are not undone.")
-                                    .clicked()
-                                {
-                                    steer = Some(index);
-                                }
+                            let row_hovered = ui.rect_contains_pointer(row_rect);
+                            if row_hovered {
+                                ui.painter().rect_filled(row_rect, 6, colors.hover);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.set_height(26.0);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let badge_label = message.mode.label();
+                                egui::Frame::new()
+                                    .fill(colors.accent_bg)
+                                    .corner_radius(4)
+                                    .inner_margin(egui::Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(badge_label)
+                                                .size(10.0)
+                                                .color(colors.accent),
+                                        );
+                                    });
+                                let text = if message.text.is_empty() {
+                                    "File message"
+                                } else {
+                                    &message.text
+                                };
+                                let actions_w = 82.0;
+                                let width = (ui.available_width() - actions_w).max(0.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(width, 24.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(text.replace('\n', " "))
+                                                    .size(11.5)
+                                                    .color(colors.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    if icons::button(ui, Icon::Close, "Remove from queue").clicked()
+                                    {
+                                        remove = Some(index);
+                                    }
+                                    if icons::button(ui, Icon::Edit, "Edit queued message")
+                                        .clicked()
+                                    {
+                                        edit = Some(index);
+                                    }
+                                    ui.add_enabled_ui(can_send_now, |ui| {
+                                        let send_resp = icons::button(
+                                            ui,
+                                            Icon::ArrowUp,
+                                            "Send now · interrupts current run (completed actions are kept)",
+                                        );
+                                        #[cfg(test)]
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(
+                                                egui::Id::new(("queued-send-now", index)),
+                                                send_resp.rect,
+                                            );
+                                        });
+                                        if send_resp.clicked() {
+                                            steer = Some(index);
+                                        }
+                                    });
+                                });
                             });
                         });
-                    });
-                }
-            });
+                    }
+                });
+        }
+        // Hairline separator dividing the queued drawer from the composer input below.
+        let sep_y = ui.cursor().top() + 3.0;
+        ui.painter().line_segment(
+            [
+                egui::pos2(ui.cursor().left(), sep_y),
+                egui::pos2(ui.cursor().left() + ui.available_width(), sep_y),
+            ],
+            Stroke::new(1.0, colors.border),
+        );
+        ui.add_space(6.0);
+
         if let Some(index) = remove {
             if !self.remote_action(sync::Action::Remove(index)) {
                 self.waiting.get_mut(&path).unwrap().remove(index);
@@ -559,7 +679,6 @@ impl Pui {
             }
             self.send_now(index);
         }
-        ui.add_space(6.0);
     }
 }
 #[cfg(test)]

@@ -908,3 +908,23 @@ test('Auto interactive approval fallback handles ask, unavailable, oversized, an
   }
   assert.equal(disabled.prompts.length, 0);
 });
+
+test('macOS privacy guard blocks recursive $HOME and personal media/PIM scans without blocking scoped dev paths', async () => {
+  const { macosPersonalHomeScan } = await import('../scripts/permissions.ts');
+  if (process.platform !== 'darwin') return;
+  assert.equal(
+    macosPersonalHomeScan('bash', { command: 'find /opt/homebrew /usr/local "$HOME" -maxdepth 4 -name gke-gcloud-auth-plugin' }),
+    true,
+  );
+  assert.equal(macosPersonalHomeScan('bash', { command: 'find ~ -maxdepth 3 -name foo' }), true);
+  assert.equal(macosPersonalHomeScan('bash', { command: 'ls ~/Pictures' }), true);
+  assert.equal(macosPersonalHomeScan('bash', { command: 'ls "$HOME/Music"' }), true);
+  assert.equal(macosPersonalHomeScan('read', { path: '~/Library/Contacts/AddressBook.abcddb' }), true);
+  assert.equal(macosPersonalHomeScan('bash', { command: 'find /opt/homebrew /usr/local -maxdepth 4 -name gke-gcloud-auth-plugin' }), false);
+  assert.equal(macosPersonalHomeScan('bash', { command: 'find src -maxdepth 3 -name "*.rs"' }), false);
+  assert.equal(macosPersonalHomeScan('bash', { command: 'ls ~/.local/bin' }), false);
+  const autoHost = host('auto', { decision: 'allow' });
+  const blocked = await autoHost.gate('bash', { command: 'find "$HOME" -maxdepth 3 -name foo' });
+  assert.equal(blocked.block, true);
+  assert.match(blocked.reason, /macOS personal libraries|privacy dialogs/);
+});

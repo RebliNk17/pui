@@ -248,9 +248,9 @@ struct LiveSession {
 
 /// Close a live page scrolled out of view, or idle (not hovered/focused) this long.
 #[cfg(target_os = "macos")]
-const LIVE_HIDDEN: std::time::Duration = std::time::Duration::from_millis(1500);
+const LIVE_HIDDEN: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(target_os = "macos")]
-const LIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+const LIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkflowCellState {
@@ -440,7 +440,25 @@ impl InlineVisualHost {
                     || (!live.focused && !live.hovered && live.last_active.elapsed() > LIVE_IDLE)
             });
             if expired {
-                self.live = None; // Drop closes the offscreen browser.
+                // Keep the last rendered live frame (including scroll position and
+                // interactive state) in cache so retiring the offscreen browser never
+                // jumps the visual back to the top of the page.
+                if let Some(live) = self.live.take()
+                    && let Some(texture) = live.texture
+                {
+                    let key = VisualKey {
+                        content_hash: live.visual.key.content_hash,
+                        width: live.visual.key.width,
+                        dark: live.visual.key.dark,
+                    };
+                    self.cache.insert(
+                        key,
+                        CachedVisual {
+                            entry: VisualEntry::Ready(texture),
+                            used: self.tick,
+                        },
+                    );
+                }
                 changed = true;
             }
             if let Some(live) = &mut self.live {
@@ -887,6 +905,10 @@ impl InlineVisualHost {
         let live = self.live.as_mut().filter(|live| live.tool_id == tool_id)?;
         let now = std::time::Instant::now();
         live.last_shown = now;
+        if inside {
+            live.hovered = true;
+            live.last_active = now;
+        }
         live.visual.resize(width, height);
         let focus_id = ui.make_persistent_id(("inline-visual-focus", tool_id));
         let local = |p: egui::Pos2| {

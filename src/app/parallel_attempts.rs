@@ -892,15 +892,22 @@ impl Pui {
             return false;
         }
         let prompt = self.outgoing_text().trim().to_owned();
-        if prompt.is_empty() || prompt.starts_with('/') {
+        let has_images = !self.draft_images.is_empty();
+        if (prompt.is_empty() && !has_images) || prompt.starts_with('/') {
             return false;
         }
-        if !self.draft_images.is_empty() {
+        if has_images && !self.draft_images.ready() {
             self.state.error = Some(
-                "Remove image attachments or switch back to 1× before launching parallel worktree attempts. Your draft was kept.".into(),
+                "Wait for attached images to finish preparing before launching parallel worktree attempts. Your draft was kept.".into(),
             );
             return true;
         }
+        let attachments = self.draft_images.images();
+        let prompt = if prompt.is_empty() {
+            "Review the attached image(s) and implement the requested changes.".to_owned()
+        } else {
+            prompt
+        };
         let parent_perm = self.active_permission();
         if parent_perm == settings::PermissionMode::Plan {
             self.state.error = Some(
@@ -987,6 +994,11 @@ impl Pui {
             let mut chat = agents::Chat::default();
             chat.state.session_name = name;
             self.agents.nodes.insert(child_id.clone(), node);
+            if !attachments.is_empty() {
+                self.agents
+                    .task_images
+                    .insert(child_id.clone(), attachments.clone());
+            }
             if let Some(parent_node) = self.agents.nodes.get_mut(&parent_id) {
                 parent_node.children.push(child_id.clone());
             }

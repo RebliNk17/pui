@@ -1290,9 +1290,9 @@ impl Pui {
                 binding.auto_fix = false;
                 binding.auto_merge_requested = false;
                 detail.auto_merge_enabled = false;
-            } else if detail.auto_merge_enabled {
-                binding.auto_merge_requested = true;
             }
+            // Never adopt external GitHub native auto-merge into Pui's `auto_merge_requested`:
+            // only explicit user opt-in in Pui may arm or disarm `gh pr merge --auto`.
             let should_archive =
                 is_terminal && binding.auto_archive_on_close && binding.auto_archived_at.is_none();
             let trigger = should_archive.then_some((detail.number, detail.state));
@@ -1526,7 +1526,7 @@ impl Pui {
             binding.auto_merge_updating = true;
             let rx = spawn_pr_auto_merge(&self.ctx, number, repo, true, cwd);
             self.pr_pane.in_flight_merge.insert(agent_id.to_owned(), rx);
-        } else if detail.auto_merge_enabled && !ready {
+        } else if binding.auto_merge_requested && detail.auto_merge_enabled && !ready {
             // A check failed, is still running, or review/conflict blocked the PR while GitHub
             // native auto-merge was armed: disarm GitHub auto-merge immediately so GitHub
             // cannot merge while non-required checks fail, while keeping Pui's
@@ -3039,7 +3039,7 @@ impl Pui {
                 ui.horizontal(|ui| {
                     icons::inline(ui, Icon::Branch, colors.accent);
                     ui.label(
-                        RichText::new("No pull request bound")
+                        RichText::new("Link a pull request")
                             .size(13.0)
                             .strong()
                             .color(colors.text),
@@ -3049,15 +3049,15 @@ impl Pui {
                 ui.add(
                     egui::Label::new(theme::small(
                         ui,
-                        "Detect the PR for this branch or bind a GitHub PR URL to inspect CI checks, merge conflicts, reviews, and enable Auto-fix.",
+                        "Find this branch’s pull request, or paste its GitHub link below.",
                     ))
                     .wrap(),
                 );
                 ui.add_space(10.0);
                 let detect_label = if detecting {
-                    "Detecting branch PR…"
+                    "Finding pull request…"
                 } else {
-                    "Detect branch PR"
+                    "Find branch pull request"
                 };
                 if prompt_ui::button(ui, detect_label, prompt_ui::Button::Primary, !detecting)
                     .clicked()
@@ -3068,7 +3068,7 @@ impl Pui {
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(8.0);
-                ui.label(theme::small(ui, "Or paste a GitHub pull request URL"));
+                ui.label(theme::small(ui, "GitHub link"));
                 ui.add_space(4.0);
                 let submit_url = ui
                     .horizontal(|ui| {
@@ -3081,16 +3081,12 @@ impl Pui {
                                 "https://github.com/owner/repo/pull/123",
                             ),
                         );
-                        let enter = resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let can_bind = !self.pr_pane.url_input.trim().is_empty();
-                        let clicked = prompt_ui::button(
-                            ui,
-                            "Bind",
-                            prompt_ui::Button::Secondary,
-                            can_bind,
-                        )
-                        .clicked();
+                        let clicked =
+                            prompt_ui::button(ui, "Link", prompt_ui::Button::Secondary, can_bind)
+                                .clicked();
                         (enter || clicked) && can_bind
                     })
                     .inner;
@@ -3132,7 +3128,7 @@ impl Pui {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Bind").size(11.0).color(colors.accent),
+                                            RichText::new("Link").size(11.0).color(colors.accent),
                                         )
                                         .frame(false),
                                     )
