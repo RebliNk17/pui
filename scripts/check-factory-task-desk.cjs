@@ -14,17 +14,15 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(pathToFileURL(file).href);
     const button = (name) => page.getByRole('button', { name, exact: true });
-    const tools = async name => {
-      await button('Workspace tools ▾').click();
-      await page.locator('#tools').getByRole('button', { name, exact: true }).click();
-    };
+    const nav = name => page.getByRole('navigation', {name:'Factory navigation'}).getByRole('button', {name,exact:true});
+    const choose = async (id,name) => { await page.locator('#'+id).click(); await page.getByRole('option',{name,exact:true}).click(); };
     const sim = async (kind) => {
-      await tools('Test a restart');
-      await page.locator('#labtype').selectOption(kind);
+      await button('Test restart').click();
+      await choose('labtype',kind);
       await button('Run simulation').click();
     };
     const reset = async () => {
-      await tools('Reset demo');
+      await button('Reset demo').click();
       await page.locator('#sheet').getByRole('button', { name: 'Reset demo', exact: true }).click();
     };
     assert.equal(await page.locator('h1').textContent(), 'Vulnerabilities Fixer');
@@ -35,8 +33,18 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     await page.keyboard.type('Normalize'); assert.equal(await page.locator('[data-pick]').count(), 1);
     await page.keyboard.press('Escape'); assert.equal(await page.locator('[data-pick]').count(), 5);
     await page.keyboard.press('Tab'); assert.ok(await page.locator('#filter').evaluate(el => el === document.activeElement));
-    await page.locator('#filter').selectOption('Waiting'); assert.equal(await page.locator('[data-pick]').count(), 1);
-    await page.locator('#filter').selectOption('All');
+    assert.equal(await page.locator('select').count(),0);
+    await page.keyboard.press('Enter'); await page.keyboard.press('End'); await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#filter').evaluate(e=>e.value),'All');
+    await page.keyboard.press('ArrowDown'); await page.keyboard.type('que'); await page.keyboard.press('Enter');
+    assert.equal(await page.locator('[data-pick]').count(),1); assert.match(await page.locator('[data-pick]').innerText(), /Queued.*Next: Understand/s);
+    assert.equal(await page.locator('h1').textContent(),'Add an empty state to search');
+    await page.locator('#find').fill('no such title'); assert.equal(await page.locator('article[data-task]').count(),0);
+    await button('Show all tasks').click();
+    await choose('filter','All states');
+    await page.locator('[data-pick="1042"]').click();
+    assert.match(await page.locator('[data-pick="1042"]').innerText(),/Interrupted.*Evaluate · 4\/6/s);
+    assert.match(await page.locator('[data-pick="1041"]').innerText(),/Needs approval.*Release · 7\/7/s);
     await button('View checkpoint').click(); assert.ok(await page.locator('#evidence').evaluate(el => el.open));
     await page.locator('#brief > summary').click(); await page.locator('#history > summary').click();
     assert.equal(await page.locator('.task-fold[open]').count(), 3);
@@ -64,19 +72,25 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     }
     await reset(); await sim('Worker exits unexpectedly'); await sim('Worker exits unexpectedly'); await sim('Worker exits unexpectedly');
     assert.deepEqual(await page.evaluate(() => [current().status,current().retries]), ['blocked',2]);
-    await reset(); await button('Recovery settings →').click();
+    await reset(); await button('Recovery settings').click();
     await page.locator('#pa').uncheck(); await page.locator('#pw').uncheck(); await button('Save settings').click();
-    await button('Back to tasks').click(); await sim('Worker exits unexpectedly');
+    await nav('Tasks').click(); await sim('Worker exits unexpectedly');
     assert.equal(await page.evaluate(() => current().status), 'interrupted');
     await page.reload(); assert.equal(await page.evaluate(() => current().status), 'interrupted');
     await button('Resume Evaluate').click(); assert.equal(await page.evaluate(() => current().tries[3]), 2);
-    await tools('Import Jira tickets'); await page.locator('[data-pick="FAC-44"]').click();
+    await nav('Tickets').click(); await page.locator('[data-pick="FAC-44"]').click();
     await button('Draft task from ticket').click(); await page.locator('#nc').fill('Report shows the owner.');
+    await page.locator('#sheet summary').filter({hasText:'Design documents & coding rules'}).click();
+    for (const [i,doc] of ['PRD','HLD','LLD'].entries()) await page.locator('#doc'+i).fill('docs/collection/'+doc+'.md');
+    await page.locator('#designRules').fill('Keep domain logic outside the view.');
     await button('Add to queue').click(); assert.equal(await page.locator('h1').textContent(),'Include owners in reports');
     assert.equal(await page.evaluate(() => current().status), 'queued');
+    await page.locator('#brief > summary').click();
+    assert.match(await page.locator('#brief').innerText(),/docs\/collection\/LLD.md/);
+    assert.match(await page.locator('#brief').innerText(),/Keep domain logic outside the view/);
     await page.locator('#find').fill('Normalize'); assert.equal(await page.locator('[data-pick]').count(), 1);
-    for (const [nav, names] of [['Library',['Repository context','Stage instructions','Blueprints']],['Policies',['Recovery','Approval & limits','Stage permissions','Automatic triggers']],['Activity',['all','Human','Agent','System']]]) {
-      await tools(nav === 'Activity' ? 'Workspace activity' : nav);
+    for (const [dest, names] of [['Library',['Repository context','Stage instructions','Blueprints']],['Policies',['Recovery','Approval & limits','Stage permissions','Automatic triggers']],['Activity',['all','Human','Agent','System']]]) {
+      await nav(dest).click();
       for (const name of names) {
         await page.locator(`[data-pick="${name}"]`).click(); assert.ok(await page.locator('h1').isVisible());
         if (name === 'Repository context') for (const action of ['Add decision', 'Add service']) {
@@ -85,7 +99,7 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
         }
       }
     }
-    await page.setViewportSize({ width: 390, height: 844 }); await button('Back to list').click(); await button('Back to tasks').click();
+    await page.setViewportSize({ width: 390, height: 844 }); await nav('Tasks').click();
     assert.equal(await page.locator('#find').inputValue(), 'Normalize');
     await page.locator('#find').fill('');
     assert.ok(await page.locator('#find').evaluate(el => el.offsetWidth > 100 && el.getBoundingClientRect().right < document.querySelector('#filter').getBoundingClientRect().left));
@@ -95,7 +109,7 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     const opaque = await browser.newPage(); opaque.on('pageerror', e => errors.push(e.message));
     await opaque.route('http://factory.test/**', route => route.fulfill({contentType:'text/html', body:route.request().url().endsWith('/preview') ? fs.readFileSync(file,'utf8') : '<iframe sandbox="allow-scripts" src="/preview" style="width:1100px;height:800px"></iframe>'}));
     await opaque.goto('http://factory.test/');
-    const f = opaque.frameLocator('iframe'); await f.getByRole('button',{name:'Workspace tools ▾',exact:true}).click(); await f.getByRole('button',{name:'Test a restart',exact:true}).click();
+    const f = opaque.frameLocator('iframe'); await f.getByRole('button',{name:'Test restart',exact:true}).click();
     await f.getByRole('button',{name:'Run simulation',exact:true}).click(); await f.getByText('Evaluate is running',{exact:true}).waitFor();
     assert.deepEqual(errors, []);
     console.log('Passed: desktop selection; restart/reconnect, automatic continuation and release consent; retry ceiling and unsafe states; policy persistence; intake, navigation, mobile and opaque preview.');
