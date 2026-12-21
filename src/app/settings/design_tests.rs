@@ -547,3 +547,79 @@ fn permissions_auto_rules_and_fallback_render_edit_and_propagate_in_both_themes(
             .any(|e| e.title == "Interactive approval fallback" && e.page == "Permissions")
     );
 }
+
+#[test]
+fn auto_archive_defaults_to_30_days_and_spares_pinned_active_and_unarchived_chats() {
+    let ctx = egui::Context::default();
+    let mut app = Pui::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Options::default(),
+    );
+    app.demo = false;
+    assert_eq!(app.prefs.auto_archive_after_days(), 30);
+
+    let now = std::time::SystemTime::now();
+    let stale_time = now - Duration::from_secs(40 * 86_400);
+    let recent_time = now - Duration::from_secs(5 * 86_400);
+    let make = |name: &str, modified| Session {
+        path: PathBuf::from(format!("/tmp/auto-archive-{name}.jsonl")),
+        cwd: PathBuf::from("/tmp"),
+        project: PathBuf::from("/tmp"),
+        title: name.into(),
+        modified,
+        created: None,
+    };
+    let stale = make("stale", stale_time);
+    let recent = make("recent", recent_time);
+    let pinned = make("pinned", stale_time);
+    let active = make("active", stale_time);
+    let exempt = make("exempt", stale_time);
+
+    app.prefs
+        .chats
+        .entry(app.chat_prefs_path(&pinned.path))
+        .or_default()
+        .pinned = true;
+    app.prefs
+        .chats
+        .entry(app.chat_prefs_path(&exempt.path))
+        .or_default()
+        .auto_archive_exempt = true;
+    app.state.session_file = Some(active.path.display().to_string());
+    app.local_sessions = vec![
+        stale.clone(),
+        recent.clone(),
+        pinned.clone(),
+        active.clone(),
+        exempt.clone(),
+    ];
+    app.merge_sessions();
+
+    assert!(app.prefs.chats[&app.chat_prefs_path(&stale.path)].archived);
+    assert!(
+        !app.prefs
+            .chats
+            .get(&app.chat_prefs_path(&recent.path))
+            .is_some_and(|m| m.archived)
+    );
+    assert!(!app.prefs.chats[&app.chat_prefs_path(&pinned.path)].archived);
+    assert!(
+        !app.prefs
+            .chats
+            .get(&app.chat_prefs_path(&active.path))
+            .is_some_and(|m| m.archived)
+    );
+    assert!(!app.prefs.chats[&app.chat_prefs_path(&exempt.path)].archived);
+
+    // Turning auto-archive off (0 days) stops archiving new stale chats.
+    app.prefs.auto_archive_days = Some(0);
+    let stale_two = make("stale-two", stale_time);
+    app.local_sessions.push(stale_two.clone());
+    app.merge_sessions();
+    assert!(
+        !app.prefs
+            .chats
+            .get(&app.chat_prefs_path(&stale_two.path))
+            .is_some_and(|m| m.archived)
+    );
+}

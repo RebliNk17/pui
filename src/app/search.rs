@@ -419,13 +419,24 @@ impl Pui {
             self.spotlight.source_changed_at = now;
         }
         let key = (query.clone(), scope, revision);
+        let query_or_scope_changed = self
+            .spotlight
+            .requested
+            .as_ref()
+            .is_none_or(|(q, s, _)| q != &query || *s != scope);
         if self.spotlight.requested.as_ref() != Some(&key) {
             self.spotlight.cancel();
-            self.spotlight.messages = Default::default();
+            // Only clear displayed message hits when the user's query or scope changes.
+            // Background transcript/session updates while Search is open must never wipe
+            // current results and cause the modal to flash or jump in height.
+            if query_or_scope_changed || query.is_empty() || !scope.messages() {
+                self.spotlight.messages = Default::default();
+            }
+            let source_debounce = if query_or_scope_changed { 0.15 } else { 1.0 };
             if query.is_empty() || !scope.messages() {
                 self.spotlight.requested = Some(key);
             } else if now - self.spotlight.changed_at >= 0.15
-                && now - self.spotlight.source_changed_at >= 0.15
+                && now - self.spotlight.source_changed_at >= source_debounce
             {
                 self.spotlight.requested = Some(key);
                 self.spotlight.cancel = Arc::new(AtomicBool::new(false));
@@ -442,7 +453,11 @@ impl Pui {
                     }
                 });
             } else {
-                ctx.request_repaint_after(Duration::from_millis(160));
+                ctx.request_repaint_after(Duration::from_millis(if query_or_scope_changed {
+                    160
+                } else {
+                    350
+                }));
             }
         }
         if let Some(found) = self.spotlight.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {

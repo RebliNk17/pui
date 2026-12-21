@@ -21,6 +21,7 @@ enum SplitAction {
     Swap,
     Focus,
     Close,
+    TogglePicker(egui::Rect),
     Send(String),
     StopSecondary,
 }
@@ -52,21 +53,6 @@ impl SplitView {
 
 pub fn split_view_supported(ctx: &egui::Context) -> bool {
     ctx.screen_rect().width() >= MIN_SPLIT_WINDOW_WIDTH
-}
-
-fn draw_split_icon(ui: &egui::Ui, rect: egui::Rect, color: Color32) {
-    let p = ui.painter();
-    let c = rect.center();
-    let stroke = Stroke::new(1.3, color);
-    let outer = egui::Rect::from_center_size(c, Vec2::new(14.0, 12.0));
-    p.rect_stroke(outer, 2, stroke, egui::StrokeKind::Inside);
-    p.line_segment(
-        [
-            egui::pos2(c.x, outer.top()),
-            egui::pos2(c.x, outer.bottom()),
-        ],
-        stroke,
-    );
 }
 
 impl Pui {
@@ -395,56 +381,6 @@ impl Pui {
         Ok(())
     }
 
-    pub(in crate::app) fn split_view_toolbar_button(&mut self, ui: &mut egui::Ui) {
-        if !split_view_supported(ui.ctx()) {
-            self.split_view.picker_open = false;
-            return;
-        }
-        let colors = theme::palette(ui.ctx());
-        let is_open = self.split_view_visible(ui.ctx());
-        let (rect, response) =
-            ui.allocate_exact_size(Vec2::splat(ui.spacing().interact_size.y), Sense::click());
-        #[cfg(test)]
-        ui.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new("split-view-toolbar-button"), rect);
-        });
-        if is_open || response.hovered() {
-            ui.painter().rect_filled(rect, 7, colors.hover);
-        }
-        draw_split_icon(
-            ui,
-            rect,
-            if is_open || response.hovered() {
-                colors.text
-            } else {
-                colors.muted
-            },
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Split view")
-        });
-        let tip = if is_open {
-            "Close split view · right-click to switch secondary session"
-        } else {
-            "Split view · pin a second session side by side"
-        };
-        let response = response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(tip);
-        if response.clicked() {
-            if is_open {
-                self.split_view.close();
-            } else {
-                self.split_view.picker_anchor = Some(rect);
-                self.split_view.picker_open = !self.split_view.picker_open;
-            }
-        }
-        if response.secondary_clicked() {
-            self.split_view.picker_anchor = Some(rect);
-            self.split_view.picker_open = true;
-        }
-    }
-
     pub(in crate::app) fn split_view_picker_popup(&mut self, ctx: &egui::Context) {
         if !self.split_view.picker_open || !split_view_supported(ctx) {
             return;
@@ -495,10 +431,12 @@ impl Pui {
         let mut close_popup = false;
 
         let popup_width = 280.0_f32;
-        let pos = egui::pos2(
-            (anchor.right() - popup_width).max(12.0),
-            anchor.bottom() + 6.0,
-        );
+        let screen = ctx.screen_rect();
+        let x = anchor
+            .left()
+            .min(screen.right() - popup_width - 12.0)
+            .max(12.0);
+        let pos = egui::pos2(x, anchor.bottom() + 6.0);
         let area = egui::Area::new(egui::Id::new("split-view-picker-popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
@@ -625,6 +563,10 @@ impl Pui {
             SplitAction::Close => {
                 self.split_view.close();
             }
+            SplitAction::TogglePicker(anchor) => {
+                self.split_view.picker_anchor = Some(anchor);
+                self.split_view.picker_open = !self.split_view.picker_open;
+            }
             SplitAction::Send(text) => match self.send_to_split_agent(&target_id, &text) {
                 Ok(()) => {
                     self.split_view.drafts.remove(&target_id);
@@ -686,66 +628,166 @@ impl Pui {
             (title, status_label, dot_color, busy, dialogs, branch)
         };
 
-        // 1. Live Header (42px Quiet Mac bar: title, status dot, Swap, Focus, Close split)
-        egui::TopBottomPanel::top("split-view-header")
+        // 1. Live Header (42px Quiet Mac bar: clickable session title + hover-only vector actions)
+        let header_rect_id = egui::Id::new("split-view-header-rect");
+        let header_focus_id = egui::Id::new("split-view-header-focus");
+        let pointer_in_header = ui
+            .ctx()
+            .data(|d| d.get_temp::<egui::Rect>(header_rect_id))
+            .is_some_and(|r| {
+                ui.ctx()
+                    .input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p)))
+            });
+        let header_focused = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(header_focus_id))
+            .unwrap_or(false);
+        let header_hot = pointer_in_header || header_focused || self.split_view.picker_open;
+        let mut any_header_focus = false;
+
+        let header_panel = egui::TopBottomPanel::top("split-view-header")
             .exact_height(42.0)
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)))
             .show_inside(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if icons::button(ui, Icon::Close, "Close split").clicked() {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let close_resp = split_header_icon_button(
+                        ui,
+                        Icon::Close,
+                        "Close split view",
+                        if header_hot { colors.muted } else { colors.dim },
+                    );
+                    any_header_focus |= close_resp.has_focus();
+                    if close_resp.clicked() {
                         action = SplitAction::Close;
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Focus").size(11.0).color(colors.text))
-                                .fill(colors.surface)
-                                .stroke(Stroke::new(1.0, colors.border))
-                                .corner_radius(6),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Open as primary session and close split view")
-                        .clicked()
-                    {
-                        action = SplitAction::Focus;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Swap").size(11.0).color(colors.text))
-                                .fill(colors.surface)
-                                .stroke(Stroke::new(1.0, colors.border))
-                                .corner_radius(6),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Swap primary and split sessions")
-                        .clicked()
-                    {
-                        action = SplitAction::Swap;
+                    if header_hot {
+                        let focus_resp = split_header_icon_button(
+                            ui,
+                            Icon::Expand,
+                            "Make primary chat",
+                            colors.muted,
+                        );
+                        any_header_focus |= focus_resp.has_focus();
+                        if focus_resp.clicked() {
+                            action = SplitAction::Focus;
+                        }
+                        let swap_resp = split_header_icon_button(
+                            ui,
+                            Icon::Sort,
+                            "Swap sides",
+                            colors.muted,
+                        );
+                        any_header_focus |= swap_resp.has_focus();
+                        if swap_resp.clicked() {
+                            action = SplitAction::Swap;
+                        }
                     }
 
                     ui.add_space(4.0);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 3.5, dot_color);
-                        let hover_meta = match &branch_hint {
-                            Some(wt) => format!("{title} · {status_label} · worktree {wt}"),
-                            None => format!("{title} · {status_label}"),
+                        let avail_w = ui.available_width().max(40.0);
+                        let (title_rect, title_resp) =
+                            ui.allocate_exact_size(Vec2::new(avail_w, 28.0), Sense::click());
+                        any_header_focus |= title_resp.has_focus();
+                        let title_hot = title_resp.hovered()
+                            || title_resp.has_focus()
+                            || self.split_view.picker_open;
+                        if title_hot {
+                            ui.painter().rect_filled(
+                                title_rect,
+                                6,
+                                colors.hover.gamma_multiply(0.65),
+                            );
+                        }
+                        let p = ui.painter();
+                        p.circle_filled(
+                            egui::pos2(title_rect.left() + 8.0, title_rect.center().y),
+                            3.5,
+                            dot_color,
+                        );
+                        let status_galley = p.layout_no_wrap(
+                            status_label.clone(),
+                            FontId::proportional(10.5),
+                            colors.muted,
+                        );
+                        let show_status = status_galley.size().x + 88.0 <= title_rect.width();
+                        let right_reserve = if show_status {
+                            status_galley.size().x + 12.0
+                        } else {
+                            6.0
                         };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&title).size(12.5).strong().color(colors.text),
+                        let title_left = title_rect.left() + 18.0;
+                        let title_max_w =
+                            (title_rect.right() - right_reserve - 16.0 - title_left).max(16.0);
+                        let mut title_job = egui::text::LayoutJob::simple_singleline(
+                            title.clone(),
+                            FontId::proportional(12.5),
+                            colors.text,
+                        );
+                        title_job.wrap.max_width = title_max_w;
+                        title_job.wrap.max_rows = 1;
+                        title_job.wrap.break_anywhere = true;
+                        title_job.wrap.overflow_character = Some('…');
+                        let title_galley = p.layout_job(title_job);
+                        let chev_x = title_left + title_galley.size().x + 8.0;
+                        p.galley(
+                            egui::pos2(
+                                title_left,
+                                title_rect.center().y - title_galley.size().y / 2.0,
+                            ),
+                            title_galley,
+                            colors.text,
+                        );
+                        icons::chevron(
+                            ui,
+                            egui::Rect::from_center_size(
+                                egui::pos2(chev_x, title_rect.center().y),
+                                Vec2::splat(10.0),
+                            ),
+                            true,
+                            if title_hot { colors.muted } else { colors.dim },
+                        );
+                        if show_status {
+                            p.galley(
+                                egui::pos2(
+                                    title_rect.right() - status_galley.size().x - 6.0,
+                                    title_rect.center().y - status_galley.size().y / 2.0,
+                                ),
+                                status_galley,
+                                colors.muted,
+                            );
+                        }
+                        let hover_meta = match &branch_hint {
+                            Some(wt) => format!(
+                                "{title} · {status_label} · worktree {wt}\nClick to switch secondary session"
+                            ),
+                            None => format!(
+                                "{title} · {status_label}\nClick to switch secondary session"
+                            ),
+                        };
+                        title_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("Switch secondary session: {title}"),
                             )
-                            .truncate(),
-                        )
-                        .on_hover_text(hover_meta);
-                        ui.label(RichText::new(&status_label).size(10.5).color(colors.muted));
+                        });
+                        if title_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(hover_meta)
+                            .clicked()
+                        {
+                            action = SplitAction::TogglePicker(title_rect);
+                        }
                     });
                 });
             });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(header_rect_id, header_panel.response.rect);
+            d.insert_temp(header_focus_id, any_header_focus);
+        });
 
         // 2. Compact Composer at the bottom of the split pane
         egui::TopBottomPanel::bottom("split-view-composer-panel")
@@ -934,8 +976,8 @@ impl Pui {
                                     return;
                                 }
 
-                                for msg in &chat.state.messages {
-                                    render_split_message(ui, msg);
+                                for (msg_index, msg) in chat.state.messages.iter().enumerate() {
+                                    render_split_message(ui, target_id, msg_index, msg);
                                 }
 
                                 for pending in &chat.state.pending_messages {
@@ -992,7 +1034,47 @@ impl Pui {
     }
 }
 
-fn render_split_message(ui: &mut egui::Ui, msg: &Message) {
+fn split_header_icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tooltip: &str,
+    rest_color: Color32,
+) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let hot = response.hovered() || response.has_focus();
+    if hot {
+        ui.painter().rect_filled(rect, 6, colors.hover);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            6,
+            Stroke::new(1.0, colors.muted),
+            egui::StrokeKind::Inside,
+        );
+    }
+    icons::draw(ui, rect, icon, if hot { colors.text } else { rest_color });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+fn draw_tool_status_vector(ui: &mut egui::Ui, finished: bool, failed: bool) {
+    let colors = theme::palette(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+    if !finished {
+        ui.painter()
+            .circle_filled(rect.center(), 3.0, colors.accent);
+    } else if failed {
+        ui.painter().circle_filled(rect.center(), 3.0, colors.red);
+    } else {
+        icons::draw(ui, rect, Icon::Check, colors.green);
+    }
+}
+
+fn render_split_message(ui: &mut egui::Ui, target_id: &str, msg_index: usize, msg: &Message) {
     let colors = theme::palette(ui.ctx());
     let is_user = msg.role == "user";
 
@@ -1021,62 +1103,127 @@ fn render_split_message(ui: &mut egui::Ui, msg: &Message) {
 
     ui.vertical(|ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.spacing_mut().item_spacing.y = 5.0;
 
         if !msg.tools.is_empty() {
-            egui::Frame::new()
-                .fill(colors.sidebar)
-                .stroke(Stroke::new(1.0, colors.border.gamma_multiply(0.7)))
-                .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    for tool in &msg.tools {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            let (glyph, tint) = if !tool.finished {
-                                ("•", colors.accent)
-                            } else if tool.failed {
-                                ("!", colors.red)
-                            } else {
-                                ("✓", colors.green)
-                            };
-                            ui.label(RichText::new(glyph).size(11.0).strong().color(tint));
-                            ui.label(
-                                RichText::new(&tool.name)
-                                    .size(11.0)
-                                    .monospace()
-                                    .strong()
-                                    .color(colors.text),
-                            );
-                            let detail = if !tool.path.is_empty() {
-                                tool.path.as_str()
-                            } else if !tool.command.is_empty() {
-                                tool.command.as_str()
-                            } else {
-                                ""
-                            };
-                            if !detail.is_empty() {
-                                let short: String = detail.chars().take(60).collect();
-                                ui.label(
-                                    RichText::new(short)
-                                        .size(10.5)
-                                        .monospace()
-                                        .color(colors.muted),
-                                );
-                            }
-                        });
+            let running_count = msg.tools.iter().filter(|t| !t.finished).count();
+            let failed_count = msg.tools.iter().filter(|t| t.finished && t.failed).count();
+            let tools_id = egui::Id::new(("split-msg-tools", target_id, msg_index));
+            let mut open = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(tools_id))
+                .unwrap_or(running_count > 0);
+
+            let count_label = if msg.tools.len() == 1 {
+                "1 tool call".to_owned()
+            } else {
+                format!("{} tool calls", msg.tools.len())
+            };
+            let summary_text = if running_count > 0 {
+                format!("{count_label} · {running_count} running")
+            } else if failed_count > 0 {
+                format!("{count_label} · {failed_count} failed")
+            } else {
+                count_label
+            };
+            let preview_tool = (!open).then(|| {
+                msg.tools.last().map(|t| {
+                    let detail = if !t.path.is_empty() {
+                        t.path.as_str()
+                    } else if !t.command.is_empty() {
+                        t.command.as_str()
+                    } else {
+                        ""
+                    };
+                    if detail.is_empty() {
+                        t.name.clone()
+                    } else {
+                        let short: String = detail.chars().take(36).collect();
+                        format!("{} {}", t.name, short)
                     }
-                });
+                })
+            });
+
+            let header = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(("split-tools-hdr", msg_index))
+                        .layout(Layout::left_to_right(Align::Center))
+                        .sense(Sense::click()),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (chev_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                        icons::chevron(ui, chev_rect, open, colors.dim);
+                        draw_tool_status_vector(ui, running_count == 0, failed_count > 0);
+                        ui.label(RichText::new(&summary_text).size(11.0).color(
+                            if failed_count > 0 {
+                                colors.red
+                            } else {
+                                colors.muted
+                            },
+                        ));
+                        if let Some(Some(prev)) = preview_tool {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(prev).size(10.5).monospace().color(colors.dim),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    },
+                )
+                .response
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if header.clicked() {
+                open = !open;
+                ui.ctx().data_mut(|d| d.insert_temp(tools_id, open));
+            }
+
+            if open {
+                egui::Frame::new()
+                    .fill(colors.sidebar)
+                    .stroke(Stroke::new(1.0, colors.border.gamma_multiply(0.7)))
+                    .corner_radius(7)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for tool in &msg.tools {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                draw_tool_status_vector(ui, tool.finished, tool.failed);
+                                ui.label(
+                                    RichText::new(&tool.name)
+                                        .size(11.0)
+                                        .monospace()
+                                        .strong()
+                                        .color(colors.text),
+                                );
+                                let detail = if !tool.path.is_empty() {
+                                    tool.path.as_str()
+                                } else if !tool.command.is_empty() {
+                                    tool.command.as_str()
+                                } else {
+                                    ""
+                                };
+                                if !detail.is_empty() {
+                                    let short: String = detail.chars().take(60).collect();
+                                    ui.label(
+                                        RichText::new(short)
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(colors.muted),
+                                    );
+                                }
+                            });
+                        }
+                    });
+            }
         }
 
         if !msg.text.trim().is_empty() {
-            ui.add(
-                egui::Label::new(RichText::new(msg.text.trim()).size(12.5).color(colors.text))
-                    .wrap()
-                    .selectable(true),
-            );
+            crate::markdown::show(ui, msg.text.trim());
         }
         if let Some(err) = &msg.error {
             ui.add(egui::Label::new(RichText::new(err).size(11.5).color(colors.red)).wrap());
@@ -1271,36 +1418,25 @@ mod tests {
         assert_eq!(app.agents.active, primary);
         assert!(app.split_view.open);
 
-        // At 840px (< 900px), top_bar omits the Split view button.
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    Vec2::new(840.0, 700.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| app.top_bar(ctx),
-        );
-        assert!(
-            ctx.data(|d| { d.get_temp::<egui::Rect>(egui::Id::new("split-view-toolbar-button")) })
-                .is_none()
-        );
-
-        // At 1040px (>= 900px), top_bar renders the Split view button inside the bar.
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    Vec2::new(1040.0, 700.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| app.top_bar(ctx),
-        );
-        let btn = ctx
-            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("split-view-toolbar-button")))
-            .expect("Split view toolbar button at >= 900px");
-        assert!(ctx.screen_rect().contains_rect(btn));
+        // Split view is sidebar-only (omitted from the top bar at all widths).
+        for width in [840.0, 1040.0] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.top_bar(ctx),
+            );
+            assert!(
+                ctx.data(|d| {
+                    d.get_temp::<egui::Rect>(egui::Id::new("split-view-toolbar-button"))
+                })
+                .is_none(),
+                "Split view toolbar icon should remain omitted at {width}px"
+            );
+        }
     }
 }

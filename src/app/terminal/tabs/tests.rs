@@ -266,32 +266,39 @@ fn narrow_themes_zoom_left_rail_controls_fit_and_settle() {
             let (_, plus, enabled) = control(&ctx, "terminal-tab-add");
             assert!(!enabled);
             assert!(ctx.screen_rect().contains_rect(plus));
-            let (_, close) = ctx
-                .data(|data| {
-                    data.get_temp::<(egui::Id, egui::Rect)>(egui::Id::new("terminal-tab-close"))
-                })
+            let heading = ctx
+                .data(|data| data.get_temp::<egui::Rect>(egui::Id::new("terminal-heading-bounds")))
                 .unwrap();
-            assert!(ctx.screen_rect().contains_rect(close));
-            let rail = ctx
+            let status_bar = ctx
                 .data(|data| {
-                    data.get_temp::<egui::Rect>(egui::Id::new("terminal-shell-rail-bounds"))
+                    data.get_temp::<egui::Rect>(egui::Id::new("terminal-status-bar-bounds"))
                 })
                 .unwrap();
             let output = ctx
                 .data(|data| data.get_temp::<egui::Rect>(egui::Id::new("terminal-output-bounds")))
                 .unwrap();
             assert!(
-                rail.right() < output.left(),
-                "rail must stay left of PTY: {rail:?} {output:?}"
+                ctx.screen_rect().contains_rect(heading),
+                "top tab bar must fit screen width: {heading:?}"
             );
-            assert!(rail.width() <= 129.0 && output.width() >= 150.0);
-            assert!(plus.left() >= rail.left() && plus.right() <= rail.right());
-            assert!(close.left() >= rail.left() && close.right() <= rail.right());
+            assert!(
+                heading.height() <= 37.0 && status_bar.height() <= 25.0,
+                "compact bars: top={heading:?} bottom={status_bar:?}"
+            );
+            assert!(
+                heading.bottom() <= output.top() + 1.0 && output.bottom() <= status_bar.top() + 1.0,
+                "top bar -> full-width PTY -> status bar ordering: {heading:?} {output:?} {status_bar:?}"
+            );
+            assert!(
+                output.width() >= heading.width() - 24.0,
+                "PTY canvas should span full panel width without a left sidebar: {output:?} {heading:?}"
+            );
+            assert!(plus.top() >= heading.top() && plus.bottom() <= heading.bottom());
             let first = tab_control(&ctx, 0).1;
             let second = tab_control(&ctx, 1).1;
             assert!(
-                (first.left() - second.left()).abs() < 1.0 && second.top() >= first.bottom(),
-                "shell rows must be vertical"
+                (first.top() - second.top()).abs() < 1.0 && second.left() >= first.right(),
+                "shell tabs must be horizontal in the top strip: {first:?} {second:?}"
             );
             assert!(first.height() <= 28.0 && second.height() <= 28.0);
             for index in 0..MAX_TABS {
@@ -305,15 +312,8 @@ fn narrow_themes_zoom_left_rail_controls_fit_and_settle() {
                     })
                     .unwrap();
                 assert!(row.contains_rect(icon) && pos.x > icon.right());
-                assert!(!elided, "shell label must fit icon rail");
+                assert!(!elided, "shell label must fit horizontal tab chip");
             }
-            let heading = ctx
-                .data(|data| data.get_temp::<egui::Rect>(egui::Id::new("terminal-heading-bounds")))
-                .unwrap();
-            assert!(
-                ctx.screen_rect().contains_rect(heading),
-                "header must not grow dock width"
-            );
             assert!(
                 out.viewport_output[&egui::ViewportId::ROOT].repaint_delay > Duration::from_secs(1)
             );

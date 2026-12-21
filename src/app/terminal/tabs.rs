@@ -9,34 +9,34 @@ pub(super) fn consume_activation(ctx: &egui::Context) {
         if space {
             input
                 .events
-                .retain(|event| !matches!(event,egui::Event::Text(text)if text==" "));
+                .retain(|event| !matches!(event, egui::Event::Text(text) if text == " "));
         }
     });
 }
 pub(super) fn poll_tab(tab: &mut Tab) {
-    let Some(rx) = &tab.starting else {
-        return;
-    };
-    match rx.try_recv() {
-        Ok(result) => {
-            match result {
-                Ok(session) => {
-                    let pending = std::mem::take(&mut tab.pending);
-                    if let Err(error) = session.send(pending) {
-                        tab.error = Some(error);
+    if let Some(rx) = &tab.starting {
+        match rx.try_recv() {
+            Ok(result) => {
+                match result {
+                    Ok(session) => {
+                        let pending = std::mem::take(&mut tab.pending);
+                        if let Err(error) = session.send(pending) {
+                            tab.error = Some(error);
+                        }
+                        tab.session = Some(session);
                     }
-                    tab.session = Some(session);
+                    Err(error) => tab.error = Some(error),
                 }
-                Err(error) => tab.error = Some(error),
+                tab.starting = None;
             }
-            tab.starting = None;
+            Err(mpsc::TryRecvError::Disconnected) => {
+                tab.starting = None;
+                tab.error = Some("Could not start terminal.".into());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
         }
-        Err(mpsc::TryRecvError::Disconnected) => {
-            tab.starting = None;
-            tab.error = Some("Could not start terminal.".into());
-        }
-        Err(mpsc::TryRecvError::Empty) => {}
     }
+    blocks::sync_running_block(tab);
 }
 
 impl Terminals {
@@ -53,16 +53,18 @@ impl Terminals {
             .get(&self.root)
             .and_then(Project::active)
             .map(Tab::input_id);
+        let find_id = self.find.open.then(find::TerminalFind::input_id);
         ctx.memory(|memory| {
             memory.focused().map_or_else(
                 || {
                     input.is_some_and(|id| memory.had_focus_last_frame(id))
+                        || find_id.is_some_and(|id| memory.had_focus_last_frame(id))
                         || self
                             .controls
                             .iter()
                             .any(|id| memory.had_focus_last_frame(*id))
                 },
-                |id| Some(id) == input || self.controls.contains(&id),
+                |id| Some(id) == input || Some(id) == find_id || self.controls.contains(&id),
             )
         })
     }
@@ -75,7 +77,7 @@ impl Terminals {
             });
         }
     }
-    fn select_tab(&mut self, ctx: &egui::Context, index: usize) {
+    pub(super) fn select_tab(&mut self, ctx: &egui::Context, index: usize) {
         let Some(project) = self.projects.get_mut(&self.root) else {
             return;
         };
@@ -84,6 +86,7 @@ impl Terminals {
         }
         capture::clear(ctx);
         project.selected = index;
+        self.find.invalidate();
         self.focus = true;
         project.tabs[index].focus(ctx);
     }
@@ -135,6 +138,7 @@ impl Terminals {
             project.selected.min(project.tabs.len().saturating_sub(1))
         };
         capture::clear(ctx);
+        self.find.invalidate();
         // Keep an empty group so a deliberately closed final tab never
         // implicitly spawns on show(), unlike a never-opened project.
         if self.root == root {
@@ -156,6 +160,7 @@ impl Terminals {
         let count = project.map_or(0, |project| project.tabs.len());
         let mut selected = project.map_or(0, |project| project.selected);
         let mut changed = false;
+        let mut open_find = false;
         let toolbar = ctx.memory(|memory| {
             memory.focused().map_or_else(
                 || {
@@ -166,11 +171,16 @@ impl Terminals {
                 |id| self.controls.contains(&id),
             )
         });
+        let find_focused = self.find.open
+            && ctx.memory(|memory| {
+                memory.focused() == Some(find::TerminalFind::input_id())
+                    || memory.had_focus_last_frame(find::TerminalFind::input_id())
+            });
         let mut escaped = false;
         ctx.input_mut(|input| {
             input.events.retain(|event| {
                 let egui::Event::Key {
-                    key: egui::Key::Tab,
+                    key,
                     modifiers,
                     pressed: true,
                     ..
@@ -178,7 +188,18 @@ impl Terminals {
                 else {
                     return true;
                 };
-                if !modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+                if *key == egui::Key::F {
+                    let shortcut = if cfg!(target_os = "macos") {
+                        modifiers.mac_cmd && !modifiers.ctrl && !modifiers.alt && !modifiers.shift
+                    } else {
+                        modifiers.ctrl && modifiers.shift && !modifiers.alt
+                    };
+                    if shortcut {
+                        open_find = true;
+                        return false;
+                    }
+                }
+                if *key != egui::Key::Tab || !modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
                     return true;
                 }
                 if count > 0 {
@@ -194,9 +215,17 @@ impl Terminals {
             // Focused terminal surfaces own these chords before inline approvals.
             input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter);
             input.consume_key(egui::Modifiers::COMMAND, egui::Key::Backspace);
-            escaped = toolbar && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            if toolbar && !find_focused {
+                escaped = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            }
         });
+        if open_find {
+            self.find.open();
+        }
         if escaped && let Some(tab) = self.projects.get(&self.root).and_then(Project::active) {
+            if self.find.open {
+                self.find.close();
+            }
             tab.focus(ctx);
             self.focus = true;
         }
@@ -204,46 +233,64 @@ impl Terminals {
             self.select_tab(ctx, selected);
         }
     }
-    pub(super) fn tab_rail(&mut self, ui: &mut egui::Ui, demo: bool) {
+
+    pub(super) fn top_tab_strip(&mut self, ui: &mut egui::Ui, demo: bool, max_strip_width: f32) {
+        let colors = theme::palette(ui.ctx());
+        let enabled = prompt_ui::keyboard_available(ui) && !egui::Popup::is_any_open(ui.ctx());
         let Some(project) = self.projects.get(&self.root) else {
-            ui.label(theme::small(
-                ui,
-                "Terminal limit reached in this window. Close another shell tab to continue.",
-            ));
+            let can_add = self.can_start();
+            let plus = chrome::new_shell_icon(ui, enabled && can_add);
+            self.controls.push(plus.id);
+            #[cfg(test)]
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(
+                    egui::Id::new("terminal-tab-add"),
+                    (plus.id, plus.rect, plus.enabled()),
+                );
+            });
+            if plus.clicked() {
+                consume_activation(ui.ctx());
+                self.start(ui.ctx(), demo);
+                self.focus = true;
+            }
             return;
         };
+
         let can_add = project.tabs.len() < MAX_TABS && self.total_tabs() < MAX_TOTAL_TABS;
-        let enabled = prompt_ui::keyboard_available(ui) && !egui::Popup::is_any_open(ui.ctx());
+        let can_close_tabs = project.tabs.len() > 1;
         let mut select = None;
         let mut close = None;
-        let mut add = false;
-        ui.spacing_mut().interact_size.y = 26.0;
-        ui.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
-        egui::TopBottomPanel::bottom("terminal-shell-actions")
-            .exact_height(30.0)
-            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(2, 2)))
-            .show_inside(ui, |ui| {
+
+        let scroll_max_w = (max_strip_width - 30.0).max(48.0);
+        egui::ScrollArea::horizontal()
+            .id_salt(("terminal-tabs", &self.root))
+            .max_width(scroll_max_w)
+            .max_height(28.0)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .auto_shrink([true, false])
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().interact_size.y = 24.0;
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let plus = chrome::new_shell(ui, enabled && can_add);
-                    self.controls.push(plus.id);
-                    add = plus.clicked();
-                    let remove = ui
-                        .add_enabled_ui(enabled && project.active().is_some(), |ui| {
-                            icons::button(
-                                ui,
-                                Icon::Close,
-                                "Close selected shell tab · running shells require confirmation",
-                            )
-                        })
-                        .inner;
-                    self.controls.push(remove.id);
-                    for response in [&plus, &remove] {
-                        if response.has_focus() {
+                    for (index, tab) in project.tabs.iter().enumerate() {
+                        let selected = project.selected == index;
+                        let outcome = chrome::tab_chip(ui, tab, selected, can_close_tabs, enabled);
+                        self.controls.push(outcome.response.id);
+                        if let Some(cid) = outcome.close_id {
+                            self.controls.push(cid);
+                        }
+                        if selected && self.focus {
+                            outcome.response.scroll_to_me(Some(Align::Center));
+                        }
+                        if outcome.clicked {
+                            select = Some(index);
+                        }
+                        if outcome.close_clicked {
+                            close = Some((tab.id, tab.running()));
+                        }
+                        if outcome.response.has_focus() {
                             ui.memory_mut(|memory| {
                                 memory.set_focus_lock_filter(
-                                    response.id,
+                                    outcome.response.id,
                                     egui::EventFilter {
                                         escape: true,
                                         ..Default::default()
@@ -251,58 +298,42 @@ impl Terminals {
                                 )
                             });
                         }
-                    }
-                    if remove.clicked() {
-                        close = project.active().map(|tab| (tab.id, tab.running()));
-                    }
-                    #[cfg(test)]
-                    ui.ctx().data_mut(|data| {
-                        data.insert_temp(
-                            egui::Id::new("terminal-tab-add"),
-                            (plus.id, plus.rect, plus.enabled()),
-                        );
-                        data.insert_temp(
-                            egui::Id::new("terminal-tab-close"),
-                            (remove.id, remove.rect),
-                        );
-                    });
-                });
-            });
-        egui::ScrollArea::vertical()
-            .id_salt(("terminal-tabs", &self.root))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                for (index, tab) in project.tabs.iter().enumerate() {
-                    let selected = project.selected == index;
-                    let response = chrome::shell_row(ui, tab, selected, enabled);
-                    self.controls.push(response.id);
-                    if selected && self.focus {
-                        response.scroll_to_me(Some(Align::Center));
-                    }
-                    if response.clicked() {
-                        select = Some(index);
-                    }
-                    if response.has_focus() {
-                        ui.memory_mut(|memory| {
-                            memory.set_focus_lock_filter(
-                                response.id,
-                                egui::EventFilter {
-                                    escape: true,
-                                    ..Default::default()
-                                },
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(
+                                egui::Id::new(("terminal-tab", index)),
+                                (outcome.response.id, outcome.response.rect, tab.id),
                             )
                         });
                     }
-                    #[cfg(test)]
-                    ui.ctx().data_mut(|data| {
-                        data.insert_temp(
-                            egui::Id::new(("terminal-tab", index)),
-                            (response.id, response.rect, tab.id),
-                        )
-                    });
-                }
+                    if project.tabs.is_empty() {
+                        ui.label(RichText::new("No open shells").size(11.0).color(colors.dim));
+                    }
+                });
             });
+
+        let plus = chrome::new_shell_icon(ui, enabled && can_add);
+        self.controls.push(plus.id);
+        if plus.has_focus() {
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    plus.id,
+                    egui::EventFilter {
+                        escape: true,
+                        ..Default::default()
+                    },
+                )
+            });
+        }
+        let add = plus.clicked();
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("terminal-tab-add"),
+                (plus.id, plus.rect, plus.enabled()),
+            );
+        });
+
         if select.is_some() || add || close.is_some() {
             // Enter/Space activating a toolbar button is UI input, never a
             // carriage return/literal space for the newly selected PTY.

@@ -47,12 +47,13 @@ impl Pui {
                         self.attention_button(ui);
                     }
                     let narrow = ui.available_width() < 520.0;
+                    let has_pr_chip = self.active_bound_pr().is_some() || self.pr_pane.open;
                     let right_reserve = if narrow {
                         68.0
-                    } else if split_view::split_view_supported(ctx) {
-                        306.0
+                    } else if has_pr_chip {
+                        270.0
                     } else {
-                        272.0
+                        216.0
                     };
                     let width = (ui.available_width() - right_reserve).max(40.0);
                     self.navigation_header(ui, width);
@@ -61,6 +62,7 @@ impl Pui {
                         return;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
                         if self.loading_chat {
                             ui.label(
                                 RichText::new(if self.preview_partial {
@@ -73,7 +75,13 @@ impl Pui {
                             );
                         }
                         notifications_button = Some(self.notifications_button(ui));
-                        self.split_view_toolbar_button(ui);
+                        // Hairline divider between workspace tools and notifications.
+                        let (sep, _) = ui.allocate_exact_size(Vec2::new(7.0, 16.0), Sense::hover());
+                        ui.painter().vline(
+                            sep.center().x,
+                            sep.y_range(),
+                            Stroke::new(1.0, colors.border.gamma_multiply(0.7)),
+                        );
                         let response = icons::toggle_button(
                             ui,
                             Icon::Terminal,
@@ -114,11 +122,12 @@ impl Pui {
                             self.background_tasks.open = false;
                             self.pr_pane.close();
                         }
+                        let files_or_changes_open = self.files.files_open() || self.inspector_panel;
                         let response = icons::toggle_button(
                             ui,
                             Icon::Folder,
-                            "Browse workspace files",
-                            self.files.files_open(),
+                            "Files & Changes",
+                            files_or_changes_open,
                         );
                         #[cfg(test)]
                         ctx.data_mut(|data| {
@@ -129,32 +138,73 @@ impl Pui {
                             self.factory.open = false;
                             self.automation.open = false;
                             self.diff_rx = None;
-                            self.files.toggle(ctx, &self.prefs.cwd);
                             self.inspector_panel = false;
+                            self.files.toggle(ctx, &self.prefs.cwd);
                             self.background_tasks.open = false;
                             self.pr_pane.close();
-                        }
-                        let response = icons::toggle_button(
-                            ui,
-                            Icon::File,
-                            "Changes · current Git and recorded edits",
-                            self.inspector_panel,
-                        );
-                        if response.clicked() {
-                            self.kanban.open = false;
-                            self.factory.open = false;
-                            self.automation.open = false;
-                            self.files.close();
-                            self.background_tasks.open = false;
-                            self.pr_pane.close();
-                            self.inspector_panel = !self.inspector_panel;
-                            self.prefs.hide_inspector = false;
-                            if self.inspector_panel {
+                            if self.files.files_open() {
                                 self.changes.invalidate();
                                 self.refresh_workspace();
                             }
                         }
-                        self.chat_panels_menu(ui);
+                        let (bg_running, bg_finished) = self.active_background_counts();
+                        let bg_tip = if bg_running > 0 {
+                            format!("Background tasks · {bg_running} running")
+                        } else if bg_finished > 0 {
+                            format!("Background tasks · {bg_finished} finished")
+                        } else {
+                            "Background tasks".into()
+                        };
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Agents,
+                            &bg_tip,
+                            self.background_tasks.open,
+                        );
+                        #[cfg(test)]
+                        ctx.data_mut(|data| {
+                            data.insert_temp(
+                                egui::Id::new("bg-tasks-toolbar-button"),
+                                response.rect,
+                            )
+                        });
+                        if !self.background_tasks.open && bg_running > 0 {
+                            ui.painter().circle_filled(
+                                response.rect.right_top() + egui::vec2(-5.0, 5.0),
+                                3.0,
+                                colors.accent,
+                            );
+                        }
+                        if response.clicked() {
+                            self.toggle_background_tasks_from_toolbar(ctx);
+                        }
+                        let details_active = self.details_panel_visible(ctx);
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Details,
+                            "Session details · ⌘I",
+                            details_active,
+                        );
+                        #[cfg(test)]
+                        ctx.data_mut(|data| {
+                            data.insert_temp(egui::Id::new("details-toolbar-button"), response.rect)
+                        });
+                        if response.clicked() {
+                            self.toggle_details_from_toolbar(ctx);
+                        }
+                        response.context_menu(|ui| self.prefs.cards.menu(ui));
+                        // Pull request tab is hidden completely when the active chat has no PR.
+                        if let Some((num, auto_fix)) =
+                            self.active_bound_pr().map(|b| (b.number, b.auto_fix))
+                        {
+                            self.pr_toolbar_chip(ui, num, auto_fix);
+                        } else if self.pr_pane.open {
+                            let response =
+                                icons::toggle_button(ui, Icon::Branch, "Pull request", true);
+                            if response.clicked() {
+                                self.pr_pane.close();
+                            }
+                        }
                     });
                 });
             });

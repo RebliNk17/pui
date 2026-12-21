@@ -29,9 +29,7 @@ fn bar(
     )
 }
 
-fn click(app: &mut Pui, ctx: &egui::Context, width: f32, label: &str) {
-    let output = bar(app, ctx, width, vec![]);
-    let pos = crate::app::files::tests::text(&output, label);
+fn click_pos(app: &mut Pui, ctx: &egui::Context, width: f32, pos: egui::Pos2) {
     for pressed in [true, false] {
         bar(
             app,
@@ -51,27 +49,51 @@ fn click(app: &mut Pui, ctx: &egui::Context, width: f32, label: &str) {
 }
 
 #[test]
-fn panels_and_compact_views_open_the_same_chat_panes_without_losing_a_draft() {
-    for (width, label) in [(460.0, "Views"), (1280.0, "Panels")] {
-        for mode in [theme::Theme::Light, theme::Theme::Dark] {
-            let ctx = egui::Context::default();
-            let mut app = app(&ctx);
-            mode.apply(&ctx);
-            ctx.style_mut(|s| s.animation_time = 0.0);
-            app.open_factory();
-            app.draft = "Unsent message".into();
-            let chat = app.agents.active.clone();
-            for pane in ["Pull request", "Background tasks"] {
-                bar(&mut app, &ctx, width, vec![]);
-                click(&mut app, &ctx, width, label);
-                bar(&mut app, &ctx, width, vec![]);
-                click(&mut app, &ctx, width, pane);
-                assert!(!app.factory.open);
-                assert_eq!(app.pr_pane.open, pane == "Pull request");
-                assert_eq!(app.background_tasks.open, pane == "Background tasks");
-                assert_eq!(app.agents.active, chat);
-                assert_eq!(app.draft, "Unsent message");
-            }
-        }
+fn toolbar_hides_pr_and_split_view_when_no_pr_exists_and_shows_pr_chip_when_bound() {
+    for mode in [theme::Theme::Light, theme::Theme::Dark] {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        mode.apply(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        app.draft = "Unsent message".into();
+        let chat = app.ensure_agent();
+
+        // No PR bound -> no PR chip and no Split View icon in the top bar.
+        bar(&mut app, &ctx, 1280.0, vec![]);
+        assert!(
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("pr-toolbar-chip")))
+                .is_none(),
+            "PR tab must be completely hidden when there is no PR"
+        );
+        assert!(
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("split-view-toolbar-button")))
+                .is_none(),
+            "Split view icon is sidebar-only"
+        );
+
+        // Background tasks button toggles without losing draft or switching chats.
+        let bg_rect = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("bg-tasks-toolbar-button")))
+            .expect("Background tasks toolbar icon");
+        click_pos(&mut app, &ctx, 1280.0, bg_rect.center());
+        assert!(app.background_tasks.open);
+        assert_eq!(app.agents.active, chat);
+        assert_eq!(app.draft, "Unsent message");
+
+        // Bind a PR -> `#42` chip appears automatically and toggles the PR pane.
+        app.pr_control(
+            &chat,
+            &json!({"action": "pr_bind", "url": "https://github.com/acme/pui/pull/42"}),
+        )
+        .unwrap();
+        app.pr_pane.close();
+        bar(&mut app, &ctx, 1280.0, vec![]);
+        let pr_rect = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("pr-toolbar-chip")))
+            .expect("PR chip must appear when a PR is bound");
+        click_pos(&mut app, &ctx, 1280.0, pr_rect.center());
+        assert!(app.pr_pane.open);
+        assert!(!app.background_tasks.open);
+        assert_eq!(app.draft, "Unsent message");
     }
 }

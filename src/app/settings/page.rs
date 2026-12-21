@@ -99,7 +99,7 @@ impl Page {
     fn keywords(self) -> &'static str {
         match self {
             Self::General => {
-                "steer queue messages enter autocomplete ghost text suggestions context compact tokens worker concurrency worktrees stale cleanup updates auto check download install"
+                "steer queue messages enter autocomplete ghost text suggestions context compact tokens worker concurrency worktrees stale cleanup updates auto check download install auto archive inactive chats days 30"
             }
             Self::Appearance => {
                 "layout sidebar inspector scale zoom reset dark light theme color styles midnight ivory forest sage plum rose classic neutral"
@@ -181,6 +181,11 @@ pub(in crate::app) fn search_entries() -> Vec<SearchEntry> {
             "Messages while working",
             "General",
             "steer queue delivery enter",
+        ),
+        (
+            "Auto-archive inactive chats",
+            "General",
+            "auto archive inactive stale chats days 30",
         ),
         (
             "Status line command",
@@ -1218,6 +1223,42 @@ impl Pui {
             ui.add_space(8.0);
             ui.label(RichText::new(error).size(11.0).color(colors.red));
         }
+        section(ui, "Sessions", "");
+        card(ui, |ui| {
+            let current_days = self.prefs.auto_archive_after_days();
+            let mut enabled = current_days > 0;
+            let mut days = if current_days > 0 {
+                current_days
+            } else {
+                DEFAULT_AUTO_ARCHIVE_DAYS
+            };
+            row(
+                ui,
+                "Auto-archive inactive chats",
+                "Automatically archive inactive chats after this many days. Pinned, open, and manually unarchived chats are kept.",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let was_enabled = enabled;
+                        toggle(ui, &mut enabled, "Auto-archive inactive chats");
+                        let toggled = enabled != was_enabled;
+                        if enabled {
+                            let drag = ui.add(
+                                egui::DragValue::new(&mut days)
+                                    .range(1..=365)
+                                    .suffix(" days"),
+                            );
+                            if drag.changed() || toggled {
+                                self.prefs.auto_archive_days = Some(days.clamp(1, 365));
+                                self.apply_auto_archive_stale_chats();
+                            }
+                        } else if toggled {
+                            self.prefs.auto_archive_days = Some(0);
+                        }
+                    });
+                },
+            );
+        });
         section(ui, "Ultracode & Workflows", "");
         card(ui, |ui| {
             let mut dynamic_enabled = !self.prefs.dynamic_workflows_disabled;

@@ -86,18 +86,14 @@ fn compact_html_eye_toggle_hides_native_preview_and_controls_then_restores() {
                 for _ in 0..3 {
                     draw(&ctx, &mut browser, width, vec![]);
                 }
-                let eye = control(&ctx, "Preview");
-                let console = control(&ctx, "Show console");
-                let size = control(&ctx, "Responsive");
-                assert_eq!(eye.size(), Vec2::splat(28.0));
-                for rect in [eye, console, size, control(&ctx, "Go to address")] {
+                let tools_btn = control(&ctx, "More browser tools");
+                let go = control(&ctx, "Go to address");
+                for rect in [tools_btn, go] {
                     assert!(
                         ctx.screen_rect().contains_rect(rect),
                         "{width} {zoom}: {rect:?}"
                     );
                 }
-                assert!((eye.center().y - console.center().y).abs() < 1.0);
-                assert!(eye.right() < size.left() && size.right() < console.left());
                 let preview = browser.web_preview.as_ref().unwrap().rect;
                 assert!(
                     (preview.left() - super::super::webview::NATIVE_EDGE_INSET).abs() < 1.0
@@ -112,7 +108,6 @@ fn compact_html_eye_toggle_hides_native_preview_and_controls_then_restores() {
                         data.get_temp::<egui::Rect>(egui::Id::new("browser-address-field"))
                     })
                     .unwrap();
-                let go = control(&ctx, "Go to address");
                 assert_eq!(field.height(), 28.0);
                 assert!(field.contains_rect(go));
                 let editor = ctx
@@ -127,6 +122,11 @@ fn compact_html_eye_toggle_hides_native_preview_and_controls_then_restores() {
                     editor.right() <= go.left(),
                     "Address text overlaps Go: {editor:?} / {go:?}"
                 );
+                // Open Tools popover and toggle Preview -> Source.
+                click(&ctx, &mut browser, width, tools_btn.center());
+                draw(&ctx, &mut browser, width, vec![]);
+                let eye = control(&ctx, "Preview");
+                assert_eq!(eye.size(), Vec2::splat(28.0));
                 click(&ctx, &mut browser, width, eye.center());
                 let output = draw(&ctx, &mut browser, width, vec![]);
                 assert!(browser.tabs[0].source);
@@ -140,10 +140,16 @@ fn compact_html_eye_toggle_hides_native_preview_and_controls_then_restores() {
                     })
                     .collect();
                 assert!(texts.contains(&"<!doctype html><h1>Exact source fixture</h1>"));
-                assert!(!texts.iter().any(|t| t.contains("Isolated preview")
-                    || t.contains("Responsive")
-                    || *t == "100%"
-                    || *t == "Fit"));
+                // Toggle back to rendered Preview inside Tools.
+                if !egui::Popup::is_any_open(&ctx) {
+                    click(
+                        &ctx,
+                        &mut browser,
+                        width,
+                        control(&ctx, "More browser tools").center(),
+                    );
+                    draw(&ctx, &mut browser, width, vec![]);
+                }
                 click(&ctx, &mut browser, width, control(&ctx, "Preview").center());
                 draw(&ctx, &mut browser, width, vec![]);
                 assert!(!browser.tabs[0].source);
@@ -217,6 +223,9 @@ fn eye_toggle_keyboard_preserves_chat_draft_busy_state_and_message_count() {
     for _ in 0..3 {
         tests::frame(&ctx, &mut app, vec![]);
     }
+    let tools = control(&ctx, "More browser tools");
+    tests::click(&ctx, &mut app, tools.center());
+    tests::frame(&ctx, &mut app, vec![]);
     let id = ctx
         .data(|data| data.get_temp::<(egui::Id, egui::Rect)>(egui::Id::new("file-preview-toggle")))
         .unwrap()

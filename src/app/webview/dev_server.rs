@@ -770,6 +770,14 @@ enum WorkerEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StatusTone {
+    Idle,
+    Starting,
+    Running,
+    Error,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RunStatus {
     Stopped,
@@ -920,6 +928,38 @@ impl Manager {
 
     pub(super) fn status(&self) -> &RunStatus {
         &self.status
+    }
+
+    pub(super) fn status_summary(&self) -> (String, StatusTone) {
+        match &self.status {
+            RunStatus::Running {
+                name, url: Some(u), ..
+            } => (format!("{name} · {u}"), StatusTone::Running),
+            RunStatus::Running { name, pid, .. } => {
+                (format!("{name} · pid {pid}"), StatusTone::Starting)
+            }
+            RunStatus::Starting { name, .. } => {
+                (format!("{name} · starting…"), StatusTone::Starting)
+            }
+            RunStatus::Exited {
+                name,
+                code: Some(code),
+                ..
+            } if *code != 0 => (format!("{name} · exited ({code})"), StatusTone::Error),
+            RunStatus::Exited {
+                name,
+                error: Some(_),
+                ..
+            } => (format!("{name} · failed"), StatusTone::Error),
+            RunStatus::Exited { name, .. } => (format!("{name} · stopped"), StatusTone::Idle),
+            RunStatus::Stopped => {
+                if let Some(cfg) = self.selected_config() {
+                    (format!("{} · stopped", cfg.badge_label()), StatusTone::Idle)
+                } else {
+                    ("No server configured".into(), StatusTone::Idle)
+                }
+            }
+        }
     }
 
     pub(super) fn is_running(&self) -> bool {

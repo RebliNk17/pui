@@ -280,13 +280,13 @@ fn restored_rail_keeps_compact_geometry_in_narrow_themes_zoom_and_settles_withou
                     },
                 );
             }
-            let rail = ctx
-                .data(|data| {
-                    data.get_temp::<egui::Rect>(egui::Id::new("terminal-shell-rail-bounds"))
-                })
-                .unwrap();
             let heading = ctx
                 .data(|data| data.get_temp::<egui::Rect>(egui::Id::new("terminal-heading-bounds")))
+                .unwrap();
+            let status_bar = ctx
+                .data(|data| {
+                    data.get_temp::<egui::Rect>(egui::Id::new("terminal-status-bar-bounds"))
+                })
                 .unwrap();
             let (_, start) = ctx
                 .data(|data| {
@@ -295,13 +295,13 @@ fn restored_rail_keeps_compact_geometry_in_narrow_themes_zoom_and_settles_withou
                     ))
                 })
                 .unwrap();
-            assert!((104.0..=129.0).contains(&rail.width()));
+            assert!(heading.height() <= 37.0 && status_bar.height() <= 25.0);
             assert!(ctx.screen_rect().contains_rect(heading));
             assert!(
                 ctx.screen_rect().contains_rect(start),
                 "{mode:?}/{zoom}: {start:?}"
             );
-            assert!(start.left() > rail.right());
+            assert!(start.top() > heading.bottom());
             let (_, first, _) = ctx
                 .data(|data| {
                     data.get_temp::<(egui::Id, egui::Rect, u64)>(egui::Id::new(("terminal-tab", 0)))
@@ -313,7 +313,7 @@ fn restored_rail_keeps_compact_geometry_in_narrow_themes_zoom_and_settles_withou
                 })
                 .unwrap();
             assert!(first.height() <= 28.0 && second.height() <= 28.0);
-            assert!(second.top() >= first.bottom());
+            assert!((first.top() - second.top()).abs() < 1.0 && second.left() >= first.right());
             assert!(
                 terminal.projects[root]
                     .tabs

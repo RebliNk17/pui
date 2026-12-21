@@ -869,6 +869,6 @@ fn full_app_custom_editor_keys_preserve_chat_work_draft_and_pending_approval() {
             Some("http://localhost:3000/custom-fixture")
         );
         let output = frame(&ctx, &mut app, vec![]);
-        text(&output, "Responsive");
+        text(&output, "Tools");
     }
 }

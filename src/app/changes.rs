@@ -354,6 +354,62 @@ impl Changes {
         expanded
     }
 
+    /// Renders Changes embedded inside the unified `Files | Changes` pane, keeping all
+    /// repository dialogs, inline review comments, and diff controls active.
+    pub(super) fn show_embedded(
+        &mut self,
+        ui: &mut egui::Ui,
+        cwd: &std::path::Path,
+        session: &str,
+        workspace: &Workspace,
+        recorded: (&[RecordedFile], u64),
+        loading: bool,
+    ) {
+        let ctx = ui.ctx().clone();
+        let (outputs, revision) = recorded;
+        if self.identity.0 != cwd || self.identity.1 != session {
+            self.close_branches(&ctx);
+        }
+        self.bind(cwd, session);
+        if self.review_comments.bind(cwd, session, revision)
+            && let Some(document) = &mut self.review
+            && document.3
+        {
+            document.2.stale_comments();
+        }
+        self.conflict.begin_rows();
+        self.bind_inline_revision(&ctx, outputs, revision);
+        let wt_popup_open = egui::Popup::is_id_open(&ctx, egui::Id::new("changes-worktrees-popup"));
+        self.worktrees.poll(&ctx, workspace, wt_popup_open);
+        let inspected_ws = self.worktrees.inspected.clone();
+        let active_workspace = inspected_ws.as_ref().unwrap_or(workspace);
+        let saved_writable = self.index_writable;
+        if inspected_ws.is_some() {
+            self.index_writable = false;
+        }
+        self.bind_inline_git(active_workspace);
+        self.poll_git_files(&ctx, active_workspace);
+        self.poll_inline_diffs();
+        self.poll_branches(active_workspace);
+        self.index_actions.controls.clear();
+        self.contents(ui, active_workspace, outputs, loading, revision);
+        self.index_writable = saved_writable;
+        self.repo_sheet_dialog(&ctx, active_workspace, loading);
+        self.index_dialog(&ctx);
+        self.restore_dialog(&ctx);
+        self.commit_dialog(&ctx);
+        self.conflict_dialog(&ctx);
+        self.initialize_dialog(&ctx);
+        self.clone_dialog(&ctx);
+        self.fetch_dialog(&ctx);
+        self.identity_setup_dialog(&ctx);
+        self.operation_dialog(&ctx);
+        self.stash_dialog(&ctx);
+        self.recovery_manager_dialog(&ctx);
+        self.push_dialog(&ctx);
+        self.create_branch_dialog(&ctx);
+    }
+
     fn contents(
         &mut self,
         ui: &mut egui::Ui,

@@ -80,8 +80,8 @@ fn notifications_separate_session_updates_from_connection_help() {
         "Chat notices",
         "Session update",
         "Connection warning",
-        "MCP connection help",
-        "/mcp",
+        "MCP connections",
+        "Manage MCPs…",
         "Clear all",
     ] {
         assert!(
@@ -95,12 +95,25 @@ fn notifications_separate_session_updates_from_connection_help() {
     let output = settle(&ctx, &mut app);
     let text = labels(&output);
     assert!(text.iter().any(|(s, _)| s == "Session update"));
-    assert!(!text.iter().any(|(s, _)| s == "MCP connection help"));
+    assert!(!text.iter().any(|(s, _)| s == "MCP connections"));
 
     app.state.add_diagnostic("Extension failed to load".into());
     let text = labels(&settle(&ctx, &mut app));
     assert!(text.iter().any(|(s, _)| s == "Pi / extensions"));
-    assert!(!text.iter().any(|(s, _)| s == "MCP connection help"));
+    assert!(!text.iter().any(|(s, _)| s == "MCP connections"));
+
+    // MCP sign-in notice surfaces a direct in-app Sign in button (never a CLI /mcp prompt).
+    app.state.add_diagnostic(
+        "MCP servers need attention:\n  LaunchDarkly_feature_management: needs sign-in\nRun /mcp to fix."
+            .into(),
+    );
+    let text = labels(&settle(&ctx, &mut app));
+    assert!(
+        text.iter()
+            .any(|(s, _)| s == "Sign in · LaunchDarkly_feature_management"),
+        "expected direct Sign in button in notices: {text:?}"
+    );
+    assert!(!text.iter().any(|(s, _)| s.contains("Run /mcp to fix")));
 }
 
 #[test]

@@ -148,9 +148,17 @@ struct Preferences {
     environments: Vec<environments::Environment>,
     git_accounts: Vec<crate::git_env::GitAccount>,
     active_environment_id: Option<String>,
+    /// Auto-archive inactive saved chats older than N days (`None` = default 30, `Some(0)` = off).
+    auto_archive_days: Option<u32>,
 }
 
+pub(super) const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 30;
+
 impl Preferences {
+    pub(super) fn auto_archive_after_days(&self) -> u32 {
+        self.auto_archive_days.unwrap_or(DEFAULT_AUTO_ARCHIVE_DAYS)
+    }
+
     fn startup_session(&self, options: &Options) -> Option<PathBuf> {
         if options.demo {
             return None;
@@ -1702,6 +1710,7 @@ impl Pui {
                             if settled_clean && !self.demo && !self.is_mirror() {
                                 self.files.on_agent_turn_settled(&self.state.messages);
                             }
+                            self.terminals.clear_agent_driving();
                         }
                     }
                     if success
@@ -1790,6 +1799,50 @@ impl Pui {
         }
         combined.sort_by_key(|s| std::cmp::Reverse(s.modified));
         self.sessions = combined;
+        self.apply_auto_archive_stale_chats();
+    }
+
+    pub(super) fn apply_auto_archive_stale_chats(&mut self) {
+        if self.demo {
+            return;
+        }
+        let days = self.prefs.auto_archive_after_days();
+        if days == 0 {
+            return;
+        }
+        let Some(cutoff) =
+            std::time::SystemTime::now().checked_sub(Duration::from_secs(u64::from(days) * 86_400))
+        else {
+            return;
+        };
+        let active_path = self.state.session_file.as_deref().map(PathBuf::from);
+        let live_paths: Vec<PathBuf> = self
+            .agents
+            .nodes
+            .values()
+            .filter_map(|n| n.path.clone())
+            .collect();
+        let sessions = self.sessions.clone();
+        for session in &sessions {
+            if session.modified == std::time::SystemTime::UNIX_EPOCH || session.modified >= cutoff {
+                continue;
+            }
+            if active_path
+                .as_deref()
+                .is_some_and(|p| sidebar_tree::same_path(p, &session.path))
+                || live_paths
+                    .iter()
+                    .any(|p| sidebar_tree::same_path(p, &session.path))
+            {
+                continue;
+            }
+            let key = self.chat_prefs_path(&session.path);
+            let meta = self.prefs.chats.entry(key).or_default();
+            if meta.pinned || meta.archived || meta.hidden || meta.auto_archive_exempt {
+                continue;
+            }
+            meta.archived = true;
+        }
     }
 
     pub(super) fn refresh_cloud_sessions(&mut self, force: bool) {
@@ -3312,8 +3365,30 @@ impl eframe::App for Pui {
             } else if terminal_expanded {
                 true
             } else if self.files.is_open() {
-                self.files
-                    .show(ctx, &self.prefs.cwd, &mut self.prefs.table_headers)
+                let review_owner = self.review_comment_owner();
+                let changes_count = self.workspace.files.len().max(self.outputs.len());
+                let cwd = self.prefs.cwd.clone();
+                let loading = self.workspace_rx.is_some();
+                let workspace = &self.workspace;
+                let outputs = &self.outputs;
+                let output_revision = self.output_revision;
+                let changes = &mut self.changes;
+                self.files.show_with_changes(
+                    ctx,
+                    &cwd,
+                    &mut self.prefs.table_headers,
+                    changes_count,
+                    |ui| {
+                        changes.show_embedded(
+                            ui,
+                            &cwd,
+                            &review_owner,
+                            workspace,
+                            (outputs, output_revision),
+                            loading,
+                        );
+                    },
+                )
             } else if self.background_tasks.open {
                 self.background_tasks_panel(ctx)
             } else if self.pr_pane.open {
@@ -3340,6 +3415,9 @@ impl eframe::App for Pui {
             };
             if self.changes.take_close() {
                 self.inspector_panel = false;
+                if self.files.is_changes_mode() {
+                    self.files.close();
+                }
                 context_capture::clear_source(ctx);
             }
             if self.changes.take_refresh() {

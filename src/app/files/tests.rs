@@ -93,7 +93,7 @@ pub(super) fn settle(browser: &mut Browser) {
 }
 
 #[test]
-fn docked_tree_is_right_of_preview_and_reads_only_clicked_files_while_busy() {
+fn docked_tree_is_left_of_preview_toggles_cleanly_and_reads_only_clicked_files_while_busy() {
     for theme in [theme::Theme::Light, theme::Theme::Dark] {
         let ctx = egui::Context::default();
         let mut app = app(&ctx);
@@ -105,18 +105,47 @@ fn docked_tree_is_right_of_preview_and_reads_only_clicked_files_while_busy() {
         let output = frame(&ctx, &mut app, vec![]);
         click(&ctx, &mut app, folder(&output));
         assert!(app.files.is_open());
+        assert!(
+            app.files.tree_open,
+            "Opening Files must show the left explorer tree by default"
+        );
         settle(&mut app.files);
         frame(&ctx, &mut app, vec![]);
         let output = frame(&ctx, &mut app, vec![]);
         let file_entry = text(&output, "README.md");
-        assert!(text(&output, "Open files appear here").x < file_entry.x);
-        assert!(text(&output, "Choose a workspace file to preview it.").x < file_entry.x);
+        assert!(
+            file_entry.x < text(&output, "Open files appear here").x,
+            "File tree must be on the left of preview"
+        );
+        assert!(file_entry.x < text(&output, "Choose a workspace file to preview it.").x);
         assert!(app.files.tabs.is_empty());
         assert_eq!(
             app.files.directories.len(),
             1,
             "Collapsed folders must not be scanned"
         );
+        // Toggle file explorer must hide and restore the tree even with no file selected.
+        assert!(app.files.selected.is_none());
+        let toggle_tree = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(egui::Id::new((
+                    "browser-control",
+                    "Toggle file explorer",
+                )))
+            })
+            .expect("Toggle file explorer control")
+            .center();
+        click(&ctx, &mut app, toggle_tree);
+        assert!(!app.files.tree_open);
+        let hidden_output = frame(&ctx, &mut app, vec![]);
+        assert!(
+            !hidden_output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains("README.md"))),
+            "Explorer tree must hide when toggled off with no file selected"
+        );
+        click(&ctx, &mut app, toggle_tree);
+        assert!(app.files.tree_open);
+        frame(&ctx, &mut app, vec![]);
+        let output = frame(&ctx, &mut app, vec![]);
         click(&ctx, &mut app, text(&output, "README.md"));
         settle(&mut app.files);
         frame(&ctx, &mut app, vec![]);
@@ -144,6 +173,95 @@ fn docked_tree_is_right_of_preview_and_reads_only_clicked_files_while_busy() {
         app.files.close_tab(0);
         assert!(app.files.selected.is_none());
         assert!(app.files.tabs.is_empty());
+    }
+}
+
+#[test]
+fn unified_files_and_changes_segmented_toggle_switches_modes_and_hides_tree() {
+    for mode in [theme::Theme::Light, theme::Theme::Dark] {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        mode.apply(&ctx);
+        let root = fixture();
+        let mut browser = Browser::default();
+        browser.toggle(&ctx, &root);
+        settle(&mut browser);
+        let draw = |ctx: &egui::Context, browser: &mut Browser, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(680.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        browser.contents_with_changes(ui, &mut TableHeaders::default(), 3, |ui| {
+                            ui.label("Changes body fixture");
+                        });
+                    });
+                },
+            )
+        };
+        let mut output = egui::FullOutput::default();
+        for _ in 0..2 {
+            output = draw(&ctx, &mut browser, vec![]);
+        }
+        assert_eq!(browser.pane_mode(), PaneMode::Files);
+        assert!(!browser.is_changes_mode());
+        text(&output, "Files");
+        text(&output, "Changes (3)");
+        text(&output, "README.md");
+        assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains("Changes body fixture"))));
+        let changes_btn = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("browser-control", "Changes"))))
+            .expect("Changes segment")
+            .center();
+        for pressed in [true, false] {
+            let _ = draw(
+                &ctx,
+                &mut browser,
+                vec![
+                    egui::Event::PointerMoved(changes_btn),
+                    egui::Event::PointerButton {
+                        pos: changes_btn,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(browser.is_changes_mode());
+        let output = draw(&ctx, &mut browser, vec![]);
+        text(&output, "Changes body fixture");
+        assert!(!output.shapes.iter().any(
+            |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains("README.md"))
+        ));
+        let files_btn = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("browser-control", "Files"))))
+            .expect("Files segment")
+            .center();
+        for pressed in [true, false] {
+            let _ = draw(
+                &ctx,
+                &mut browser,
+                vec![
+                    egui::Event::PointerMoved(files_btn),
+                    egui::Event::PointerButton {
+                        pos: files_btn,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(browser.pane_mode(), PaneMode::Files);
+        let output = draw(&ctx, &mut browser, vec![]);
+        text(&output, "README.md");
     }
 }
 
@@ -335,9 +453,17 @@ fn browser_chrome_has_one_address_row_and_switches_tabs_in_narrow_panels() {
             assert!((first.y - second.y).abs() < 1.0);
             let preview = browser.web_preview.as_ref().unwrap();
             assert!(
-                preview.rect.top() < 165.0,
-                "chrome grew too tall at {width}: {:?}",
+                preview.rect.top() < 96.0,
+                "2-row browser chrome grew too tall at {width}: {:?}",
                 preview.rect
+            );
+            assert!(
+                ctx.read_response(egui::Id::new("browser-dev-header"))
+                    .is_none()
+            );
+            assert!(
+                ctx.read_response(egui::Id::new("browser-device-toolbar"))
+                    .is_none()
             );
             for tip in [
                 "Back",
@@ -516,6 +642,16 @@ fn local_html_uses_browser_tabs_and_retains_file_selection_and_source() {
         );
         assert!(app.files.web_preview.as_ref().unwrap().url.is_none());
         assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text.contains("Search files"))));
+        let tools = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(egui::Id::new((
+                    "browser-control",
+                    "More browser tools",
+                )))
+            })
+            .unwrap();
+        click(&ctx, &mut app, tools.center());
+        frame(&ctx, &mut app, vec![]);
         let preview = ctx
             .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("browser-control", "Preview"))))
             .unwrap();
@@ -1015,4 +1151,72 @@ fn blocks_sensitive_binary_oversized_missing_and_symlinked_files() {
             .entries
             .is_empty()
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn browser_tools_popover_exposes_viewport_dev_server_and_checks_in_two_row_chrome() {
+    for mode in [theme::Theme::Light, theme::Theme::Dark] {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        mode.apply(&ctx);
+        let root = fixture();
+        let mut browser = Browser::default();
+        browser
+            .open_target(&ctx, &root, "http://localhost:3000")
+            .unwrap();
+        let draw = |ctx: &egui::Context, browser: &mut Browser, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(620.0, 960.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| browser.contents(ui, &mut TableHeaders::default()));
+                },
+            )
+        };
+        for _ in 0..2 {
+            let _ = draw(&ctx, &mut browser, vec![]);
+        }
+        let tools = ctx
+            .data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new(("browser-control", "More browser tools")))
+            })
+            .expect("Tools button")
+            .center();
+        for pressed in [true, false] {
+            let _ = draw(
+                &ctx,
+                &mut browser,
+                vec![
+                    egui::Event::PointerMoved(tools),
+                    egui::Event::PointerButton {
+                        pos: tools,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let _ = draw(&ctx, &mut browser, vec![]);
+        let output = draw(&ctx, &mut browser, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        for needle in [
+            "Viewport",
+            "Responsive · fill pane",
+            "Dev Server",
+            "Checks & Inspection",
+            "Auto-verify changes",
+            "Chrome DevTools",
+        ] {
+            text(&output, needle);
+        }
+    }
 }

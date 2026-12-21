@@ -219,6 +219,9 @@ pub(super) struct SideSessionReport {
 pub(super) struct Agents {
     pub nodes: BTreeMap<String, Node>,
     pub factory_runs: BTreeMap<String, FactoryLaunchContext>,
+    /// Optional image/file attachments queued for a spawned worker's initial prompt
+    /// (for example 2× / 3× parallel worktree attempts with attached screenshots).
+    pub(super) task_images: BTreeMap<String, Vec<crate::media::Attachment>>,
     pub(super) parked: BTreeMap<String, Chat>,
     recent_roots: std::collections::VecDeque<String>,
     pub active: String,
@@ -1890,6 +1893,47 @@ impl Pui {
         Ok(id)
     }
 
+    fn terminal_control(&mut self, source: &str, request: &Value) -> Result<Value, String> {
+        let node = self.agents.nodes.get(source);
+        if node.is_some_and(|n| n.cloud_host.is_some()) {
+            return Err("Built-in Terminal control is only available for local sessions.".into());
+        }
+        let root = node
+            .map(|n| n.cwd.clone())
+            .unwrap_or_else(|| self.prefs.cwd.clone());
+        match protocol::string(request, "action") {
+            "terminal_list" => Ok(self.terminals.agent_list_tabs(&root)),
+            "terminal_read" => {
+                let tab_id = request.get("tab_id").and_then(Value::as_str);
+                let max_lines = request
+                    .get("max_lines")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(120);
+                self.terminals.agent_read_tab(&root, tab_id, max_lines)
+            }
+            "terminal_send" => {
+                if self.agent_settings(source).permission == settings::PermissionMode::Plan {
+                    return Err("Plan mode cannot send input to the terminal.".into());
+                }
+                if node.is_some_and(|n| n.access == "read-only") {
+                    return Err("Read-only workers cannot send input to the terminal.".into());
+                }
+                let tab_id = request.get("tab_id").and_then(Value::as_str);
+                let input = protocol::string(request, "input");
+                let submit = request
+                    .get("submit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let ctx = self.ctx.clone();
+                let demo = self.demo;
+                self.terminals
+                    .agent_send_tab(&ctx, &root, tab_id, input, submit, demo)
+            }
+            _ => Err("Unknown terminal control action".into()),
+        }
+    }
+
     pub(super) fn agent_control(&mut self, source: &str, request: &Value) -> Result<Value, String> {
         let action = protocol::string(request, "action");
         match action {
@@ -1897,6 +1941,9 @@ impl Pui {
                 self.automation_control(source, request)
             }
             "bg_bash" | "bg_tasks" => self.background_tasks_control(source, request),
+            "terminal_list" | "terminal_read" | "terminal_send" => {
+                self.terminal_control(source, request)
+            }
             "pr_status" | "pr_bind" | "pr_autofix" => self.pr_control(source, request),
             "turn_update_plan" | "turn_wrap_up" | "turn_propose_session" => {
                 self.turn_ux_control(source, request)
@@ -3046,6 +3093,7 @@ impl Pui {
             if session_path.is_some() {
                 let _ = client.send(protocol::command("get_entries"));
             }
+            let task_images = self.agents.task_images.remove(&id).unwrap_or_default();
             let node = self.agents.nodes.get_mut(&id).unwrap();
             let task = if node.factory_owner.is_some() {
                 task
@@ -3054,7 +3102,17 @@ impl Pui {
                     "Parent agent {parent} assigned this bounded task:\n{task}\n\nReturn a concise completion summary, files changed/findings, verification evidence, unresolved blockers. No progress chatter."
                 )
             };
-            if let Err(err) = client.send(json!({"type":"prompt","message":task})) {
+            let prompt_record = if task_images.is_empty() {
+                json!({"type":"prompt","message":task})
+            } else {
+                run_status::WaitingMessage {
+                    text: task,
+                    images: task_images,
+                    mode: settings::DeliveryMode::Steer,
+                }
+                .rpc_record("prompt")
+            };
+            if let Err(err) = client.send(prompt_record) {
                 node.failure = Some(err);
                 node.stopped = true;
                 node.settled = true;

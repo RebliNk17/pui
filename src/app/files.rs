@@ -127,11 +127,19 @@ impl SavedLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PaneMode {
+    #[default]
+    Files,
+    Changes,
+}
+
 #[derive(Default)]
 pub(super) struct Browser {
     open: bool,
     expanded: bool,
     browser_mode: bool,
+    pane_mode: PaneMode,
     tree_open: bool,
     focus_address: bool,
     input_focus: bool,
@@ -362,6 +370,8 @@ impl Browser {
         self.open = saved.open;
         self.expanded = saved.expanded;
         self.browser_mode = saved.browser_mode;
+        self.pane_mode = PaneMode::Files;
+        self.tree_open = saved.open && !saved.browser_mode && saved.selected.is_none();
         self.web.set_auto_verify(saved.auto_verify);
         self.restored = pending.then_some(saved);
     }
@@ -421,6 +431,55 @@ impl Browser {
 
     pub(super) fn browser_open(&self) -> bool {
         self.open && self.browser_mode
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn pane_mode(&self) -> PaneMode {
+        self.pane_mode
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_pane_mode(&mut self, mode: PaneMode) {
+        self.pane_mode = mode;
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn is_changes_mode(&self) -> bool {
+        self.open && !self.browser_mode && self.pane_mode == PaneMode::Changes
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_changes_mode(&mut self, changes: bool) {
+        self.pane_mode = if changes {
+            PaneMode::Changes
+        } else {
+            PaneMode::Files
+        };
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn open_changes(&mut self, ctx: &egui::Context, root: &Path) {
+        if self.root == root {
+            self.activate_restored_tabs(ctx);
+        }
+        self.workspace(ctx, root);
+        self.web.hide();
+        self.browser_mode = false;
+        self.pane_mode = PaneMode::Changes;
+        self.open = true;
+        self.address_error = None;
+        self.focus_address = false;
+        self.input_focus = false;
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn toggle_changes(&mut self, ctx: &egui::Context, root: &Path) {
+        if self.is_changes_mode() {
+            self.close();
+            return;
+        }
+        self.open_changes(ctx, root);
+        self.expanded = false;
     }
 
     pub(super) fn active_browser_key(&self) -> Option<&str> {
@@ -532,6 +591,14 @@ impl Browser {
         Some((display, selected_path.clone(), excerpt))
     }
 
+    pub(super) fn native_browser_focused(&self) -> bool {
+        self.open && self.web.native_page_focused()
+    }
+
+    pub(super) fn browser_edit(&mut self, edit: super::webview::EditAction) {
+        self.web.edit_action(edit);
+    }
+
     pub(super) fn focused(&self, ctx: &egui::Context) -> bool {
         let composer_focused = ctx.memory(|m| m.has_focus(egui::Id::new("composer")));
         self.browser_open()
@@ -592,7 +659,10 @@ impl Browser {
     }
 
     fn toggle_pane(&mut self, ctx: &egui::Context, root: &Path, browser: bool) {
-        if self.open && self.browser_mode == browser {
+        if self.open
+            && self.browser_mode == browser
+            && (browser || self.pane_mode == PaneMode::Files)
+        {
             self.close();
             return;
         }
@@ -602,6 +672,10 @@ impl Browser {
         self.workspace(ctx, root);
         self.web.hide();
         self.browser_mode = browser;
+        if !browser {
+            self.pane_mode = PaneMode::Files;
+            self.tree_open = true;
+        }
         self.open = true;
         self.expanded = false;
         self.address_error = None;
@@ -729,6 +803,7 @@ impl Browser {
         selection.store(ctx);
         self.browser_mode = is_html(&path) && !source;
         if !self.browser_mode {
+            self.pane_mode = PaneMode::Files;
             self.selected = Some(path.clone());
         }
         let key = path.display().to_string();
@@ -891,7 +966,11 @@ impl Browser {
         path_menu::clear(ctx);
     }
     pub(super) fn context_inputs(&mut self, ctx: &egui::Context, visible: bool, enabled: bool) {
-        let showing = visible && self.open && !self.browser_mode && self.restored.is_none();
+        let showing = visible
+            && self.open
+            && !self.browser_mode
+            && self.pane_mode == PaneMode::Files
+            && self.restored.is_none();
         path_menu::inputs(ctx, &self.root, showing);
         for tab in &mut self.tabs {
             if (!showing || Some(&tab.path) != self.selected.as_ref())
@@ -932,13 +1011,14 @@ impl Browser {
         }
         self.open
             && !self.browser_mode
+            && self.pane_mode == PaneMode::Files
             && self.tabs.iter().any(|tab| {
                 Some(&tab.path) == self.selected.as_ref()
                     && matches!(&tab.content, Some(Ok(Content::Table(preview))) if preview.export_owns_keyboard(ctx))
             })
     }
     pub(super) fn svg_owns_keyboard(&self, ctx: &egui::Context) -> bool {
-        self.open && !self.browser_mode && self.tabs.iter().any(|tab| Some(&tab.path)==self.selected.as_ref() && matches!(&tab.content,Some(Ok(Content::Svg(preview))) if preview.owns_keyboard(ctx)))
+        self.open && !self.browser_mode && self.pane_mode == PaneMode::Files && self.tabs.iter().any(|tab| Some(&tab.path)==self.selected.as_ref() && matches!(&tab.content,Some(Ok(Content::Svg(preview))) if preview.owns_keyboard(ctx)))
     }
     pub(super) fn begin_frame(&mut self) {
         self.web_preview = None;
@@ -1046,11 +1126,26 @@ impl Browser {
     }
 
     /// Returns true only when this frame used the central workspace (expanded mode).
+    #[cfg(test)]
     pub(super) fn show(
         &mut self,
         ctx: &egui::Context,
         root: &Path,
         tables: &mut TableHeaders,
+    ) -> bool {
+        self.show_with_changes(ctx, root, tables, 0, |_| {})
+    }
+
+    /// Unified Files & Changes dock render entry point. When `PaneMode::Changes`
+    /// is active (and not in Browser mode), renders `render_changes` inside the
+    /// same docked pane below the shared `Files | Changes (N)` header.
+    pub(super) fn show_with_changes(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        tables: &mut TableHeaders,
+        changes_count: usize,
+        render_changes: impl FnOnce(&mut egui::Ui),
     ) -> bool {
         if !self.open {
             if let Some(ready_url) = self.web.poll_dev_server() {
@@ -1068,7 +1163,9 @@ impl Browser {
         if expanded {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(colors.bg))
-                .show(ctx, |ui| self.contents(ui, tables));
+                .show(ctx, |ui| {
+                    self.contents_with_changes(ui, tables, changes_count, render_changes)
+                });
         } else {
             let available = ctx.available_rect();
             if available.width() < 700.0 {
@@ -1077,14 +1174,18 @@ impl Browser {
                     .height_range(140.0..=(available.height() - 240.0).max(140.0))
                     .resizable(true)
                     .frame(egui::Frame::new().fill(colors.bg))
-                    .show(ctx, |ui| self.contents(ui, tables));
+                    .show(ctx, |ui| {
+                        self.contents_with_changes(ui, tables, changes_count, render_changes)
+                    });
             } else {
                 egui::SidePanel::right("workspace-files-dock")
                     .default_width((available.width() * 0.52).clamp(320.0, 760.0))
                     .width_range(280.0..=(available.width() - 320.0).max(280.0))
                     .resizable(true)
                     .frame(egui::Frame::new().fill(colors.bg))
-                    .show(ctx, |ui| self.contents(ui, tables));
+                    .show(ctx, |ui| {
+                        self.contents_with_changes(ui, tables, changes_count, render_changes)
+                    });
             }
         }
         expanded
@@ -1096,6 +1197,17 @@ impl Browser {
         root: &Path,
         tables: &mut TableHeaders,
     ) {
+        self.show_inside_with_changes(ui, root, tables, 0, |_| {});
+    }
+
+    pub(super) fn show_inside_with_changes(
+        &mut self,
+        ui: &mut egui::Ui,
+        root: &Path,
+        tables: &mut TableHeaders,
+        changes_count: usize,
+        render_changes: impl FnOnce(&mut egui::Ui),
+    ) {
         if self.root == root {
             self.activate_restored_tabs(ui.ctx());
         }
@@ -1104,10 +1216,21 @@ impl Browser {
         #[cfg(test)]
         ui.ctx()
             .data_mut(|data| data.insert_temp(egui::Id::new("btw-workspace-rect"), ui.max_rect()));
-        self.contents(ui, tables);
+        self.contents_with_changes(ui, tables, changes_count, render_changes);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn contents(&mut self, ui: &mut egui::Ui, tables: &mut TableHeaders) {
+        self.contents_with_changes(ui, tables, 0, |_| {});
+    }
+
+    fn contents_with_changes(
+        &mut self,
+        ui: &mut egui::Ui,
+        tables: &mut TableHeaders,
+        changes_count: usize,
+        render_changes: impl FnOnce(&mut egui::Ui),
+    ) {
         let rect = ui.max_rect();
         self.pane_rect = Some(rect);
         if let Some(pos) =
@@ -1121,10 +1244,16 @@ impl Browser {
         }
         let colors = theme::palette(ui.ctx());
         let ctx = ui.ctx().clone();
-        self.chrome(ui);
+        self.chrome_with_changes(ui, changes_count);
+        if !self.browser_mode && self.pane_mode == PaneMode::Changes {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().inner_margin(0))
+                .show_inside(ui, render_changes);
+            return;
+        }
         let tree_width = (ui.available_width() * 0.38).clamp(170.0, 300.0);
-        if !self.browser_mode && (self.selected.is_none() || self.tree_open) {
-            egui::SidePanel::right("files-tree")
+        if !self.browser_mode && self.tree_open {
+            egui::SidePanel::left("files-tree")
                 .default_width(tree_width)
                 .width_range(150.0..=(ui.available_width() * 0.65).max(150.0))
                 .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 16)))
@@ -1245,7 +1374,21 @@ impl Browser {
             return;
         }
         let selected = self.selected.as_ref() == Some(&entry.path);
-        if selected || response.hovered() {
+        let row_hovered = response.hovered() || ui.rect_contains_pointer(rect);
+        let copy_path = entry
+            .blocked
+            .is_none()
+            .then(|| {
+                entry
+                    .path
+                    .strip_prefix(&self.root)
+                    .ok()
+                    .and_then(|rel| rel.to_str())
+                    .filter(|s| !s.is_empty() && s.len() <= 16 * 1024)
+            })
+            .flatten();
+        let show_copy = row_hovered && copy_path.is_some() && rect.width() >= 96.0;
+        if selected || row_hovered {
             ui.painter().rect_filled(
                 rect,
                 4,
@@ -1295,7 +1438,8 @@ impl Browser {
                 colors.text
             },
         );
-        job.wrap.max_width = (rect.right() - x - 40.0).max(20.0);
+        let right_reserve = if show_copy { 64.0 } else { 40.0 };
+        job.wrap.max_width = (rect.right() - x - right_reserve).max(20.0);
         job.wrap.max_rows = 1;
         let galley = ui.painter().layout_job(job);
         ui.painter().galley(
@@ -1303,6 +1447,39 @@ impl Browser {
             galley,
             colors.text,
         );
+        let mut copy_clicked = false;
+        if show_copy && let Some(rel) = copy_path {
+            let copy_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - 12.0, rect.center().y),
+                Vec2::splat(18.0),
+            );
+            let copy_resp = ui.interact(
+                copy_rect,
+                ui.make_persistent_id(("workspace-file-copy", &self.root, &entry.path)),
+                Sense::click(),
+            );
+            if copy_resp.hovered() {
+                ui.painter().rect_filled(copy_rect, 4, colors.bg);
+            }
+            icons::draw(
+                ui,
+                copy_rect.shrink(2.0),
+                Icon::Copy,
+                if copy_resp.hovered() {
+                    colors.text
+                } else {
+                    colors.muted
+                },
+            );
+            if copy_resp
+                .on_hover_text("Copy relative path")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                ui.ctx().copy_text(rel.to_owned());
+                copy_clicked = true;
+            }
+        }
         let response = response.on_hover_text(
             entry
                 .blocked
@@ -1318,7 +1495,8 @@ impl Browser {
             )
         });
         self.path_context_menu(&response, &entry.path);
-        if entry.blocked.is_none()
+        if !copy_clicked
+            && entry.blocked.is_none()
             && response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()

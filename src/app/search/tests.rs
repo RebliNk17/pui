@@ -321,6 +321,34 @@ fn spotlight_keyboard_opens_setting_and_backdrop_cancels_without_navigation() {
     assert_eq!(app.settings_view.location(), "Appearance");
 }
 #[test]
+fn background_revision_updates_keep_current_message_results_visible_without_flicker() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    app.search = "litellm".into();
+    let rev = app.search_revision();
+    app.spotlight.requested = Some(("litellm".into(), Scope::All, rev));
+    app.spotlight.messages.hits.push(Hit {
+        candidate: app.search_candidates().remove(0),
+        detail: "models syncing from litellm".into(),
+        kind: Kind::Message,
+        message: Some(Locator {
+            role: "assistant".into(),
+            timestamp: 1,
+            fingerprint: 42,
+        }),
+        attention: None,
+    });
+    // Simulate a live streaming token arriving in a chat while Search is open.
+    app.state.prose_revision += 1;
+    app.refresh_search(&ctx);
+    assert_eq!(
+        app.spotlight.messages.hits.len(),
+        1,
+        "background streaming updates must not wipe displayed Search results"
+    );
+}
+
+#[test]
 fn live_branch_revision_and_visibility_changes_invalidate_workers() {
     let ctx = egui::Context::default();
     let mut app = app(&ctx);

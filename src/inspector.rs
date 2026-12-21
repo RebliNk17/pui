@@ -1,6 +1,6 @@
 //! Compact session sections: collapse, hide and drag to reorder.
 use crate::icons::{self, Icon};
-use eframe::egui::{self, Align, Layout, Sense, Stroke, Vec2};
+use eframe::egui::{self, Sense, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -168,15 +168,17 @@ pub fn stack_actions<'a>(
                 ui.horizontal(|ui| {
                     let button = header_action(card);
                     let gear = button.is_none() && !collapsed && card == Card::Connectors;
-                    let button_width = 46.0;
+                    let grip_width = 18.0;
+                    let button_width = 44.0;
                     let gear_width = 22.0;
+                    let spacing_x = ui.spacing().item_spacing.x;
                     let label_width = (ui.available_width()
-                        - 20.0
-                        - ui.spacing().item_spacing.x
+                        - grip_width
+                        - spacing_x
                         - if button.is_some() {
-                            button_width + ui.spacing().item_spacing.x
+                            button_width + spacing_x
                         } else if gear {
-                            gear_width + ui.spacing().item_spacing.x
+                            gear_width + spacing_x
                         } else {
                             0.0
                         })
@@ -219,13 +221,17 @@ pub fn stack_actions<'a>(
                             Vec2::splat(12.0),
                         ),
                         !collapsed,
-                        colors.dim,
+                        if response.hovered() || response.has_focus() {
+                            colors.muted
+                        } else {
+                            colors.dim
+                        },
                     );
                     if collapsed && button.is_none() {
                         let text = summary(card);
                         // Keep all collapsed right-hand summaries (and the Context ring)
                         // aligned to one exact right edge (`rect.right()`), strictly to the
-                        // left of `grip_rect` so the 6-dot move handle never overlaps `64%`.
+                        // left of `grip_rect` so the hover-only move handle never overlaps `64%`.
                         if let Some(fraction) = context_fraction.filter(|_| card == Card::Context) {
                             context_ring(ui, rect, fraction, &text);
                         } else {
@@ -267,33 +273,72 @@ pub fn stack_actions<'a>(
                         }
                     }
                     response.context_menu(|ui| layout.menu(ui));
+                    let mut action_hot = false;
                     if let Some(label) = button {
-                        let response = ui.add_sized(
-                            [button_width, crate::theme::COMPACT_HEIGHT],
-                            egui::Button::new(egui::RichText::new(label).size(11.0)),
+                        let (btn_rect, btn_resp) = ui.allocate_exact_size(
+                            Vec2::new(button_width, crate::theme::COMPACT_HEIGHT),
+                            Sense::click(),
                         );
+                        let btn_resp = btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let hot = btn_resp.hovered() || btn_resp.has_focus();
+                        action_hot = hot;
+                        if hot {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_center_size(
+                                    btn_rect.center(),
+                                    Vec2::new(button_width, 22.0),
+                                ),
+                                5,
+                                colors.hover,
+                            );
+                        }
+                        let text_color = if hot { colors.text } else { colors.muted };
+                        let galley = ui.painter().layout_no_wrap(
+                            label.to_owned(),
+                            egui::FontId::proportional(11.0),
+                            text_color,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                btn_rect.right() - galley.size().x - 6.0,
+                                btn_rect.center().y - galley.size().y / 2.0,
+                            ),
+                            galley,
+                            text_color,
+                        );
+                        btn_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+                        });
                         #[cfg(test)]
                         ui.ctx().data_mut(|d| {
                             d.insert_temp(
                                 egui::Id::new(("inspector-header-action", card)),
-                                response.rect,
+                                btn_rect,
                             )
                         });
-                        if response.clicked() {
+                        if btn_resp.clicked() {
                             action = Some(card);
                         }
-                    } else if gear
-                        && icons::button(ui, Icon::Settings, "Manage connectors").clicked()
-                    {
-                        action = Some(card);
+                    } else if gear {
+                        let gear_resp = icons::button(ui, Icon::Settings, "Manage connectors");
+                        action_hot = gear_resp.hovered() || gear_resp.has_focus();
+                        if gear_resp.clicked() {
+                            action = Some(card);
+                        }
                     }
                     let (grip_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(20.0, crate::theme::COMPACT_HEIGHT),
+                        Vec2::new(grip_width, crate::theme::COMPACT_HEIGHT),
                         Sense::hover(),
                     );
                     let grip = ui.interact(grip_rect, id.with("grip"), Sense::click_and_drag());
-                    if response.hovered() || grip.hovered() || grip.has_focus() || dragging {
-                        icons::draw(ui, grip_rect, Icon::Grip, colors.dim);
+                    let grip_hot = grip.hovered() || grip.has_focus() || dragging;
+                    if response.hovered() || response.has_focus() || action_hot || grip_hot {
+                        let tint = if grip_hot {
+                            colors.muted
+                        } else {
+                            colors.dim.gamma_multiply(0.85)
+                        };
+                        icons::draw(ui, grip_rect, Icon::Grip, tint);
                     }
                     #[cfg(test)]
                     ui.ctx().data_mut(|d| {
@@ -349,7 +394,15 @@ pub fn stack_actions<'a>(
                     });
                 });
                 if collapsed && header_action(card).is_some() {
-                    ui.add(egui::Label::new(crate::theme::small(ui, summary(card))).truncate());
+                    let summary_text = summary(card);
+                    if !summary_text.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(20.0);
+                            ui.add(
+                                egui::Label::new(crate::theme::small(ui, summary_text)).truncate(),
+                            );
+                        });
+                    }
                 }
                 if !collapsed {
                     ui.add_space(4.0);
@@ -403,7 +456,7 @@ pub fn stack_actions<'a>(
             ui.painter().hline(
                 rect.x_range(),
                 rect.center().y,
-                Stroke::new(1.0, colors.border),
+                Stroke::new(1.0, colors.border.gamma_multiply(0.75)),
             );
         }
     }
@@ -459,15 +512,44 @@ fn context_ring(ui: &egui::Ui, row: egui::Rect, fraction: f32, text: &str) {
 
 pub fn detail(ui: &mut egui::Ui, label: &str, value: &str) {
     let colors = crate::theme::palette(ui.ctx());
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(10.0).color(colors.muted));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(
-                egui::Label::new(egui::RichText::new(value).size(10.0).color(colors.text))
-                    .truncate(),
-            );
-        });
-    });
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(40.0), 18.0),
+        Sense::hover(),
+    );
+    let painter = ui.painter();
+    let label_galley = painter.layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(10.5),
+        colors.muted,
+    );
+    let max_val_w = (rect.width() - label_galley.size().x - 10.0).max(16.0);
+    let mut val_job = egui::text::LayoutJob::simple_singleline(
+        value.to_owned(),
+        egui::FontId::proportional(10.5),
+        colors.text,
+    );
+    val_job.wrap.max_width = max_val_w;
+    val_job.wrap.max_rows = 1;
+    val_job.wrap.break_anywhere = true;
+    val_job.wrap.overflow_character = Some('…');
+    let val_galley = painter.layout_job(val_job);
+    let elided = val_galley.elided;
+    painter.galley(
+        egui::pos2(rect.left(), rect.center().y - label_galley.size().y / 2.0),
+        label_galley,
+        colors.muted,
+    );
+    painter.galley(
+        egui::pos2(
+            rect.right() - val_galley.size().x,
+            rect.center().y - val_galley.size().y / 2.0,
+        ),
+        val_galley,
+        colors.text,
+    );
+    if elided {
+        response.on_hover_text(value);
+    }
 }
 
 #[cfg(test)]

@@ -195,7 +195,7 @@ fn toolbar_terminal_docks_without_changing_chat_and_preserves_projects() {
         assert!(
             output.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(text)
-                if text.galley.job.text == "Terminal" && text.pos.y > 400.0)
+                if text.galley.job.text == "Shell 1" && text.pos.y > 400.0)
             }),
             "The terminal panel should remain docked below chat, independently of its breadcrumb"
         );
@@ -266,7 +266,66 @@ fn toolbar_terminal_docks_without_changing_chat_and_preserves_projects() {
         app.terminals.expanded = true;
         let output = frame(&ctx, &mut app, vec![]);
         assert!(app.terminals.is_open());
-        assert!(text(&output, "Terminal").y < 100.0);
+        assert!(text(&output, "Shell 1").y < 100.0);
         assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains("Design preview · example conversation"))));
     }
+}
+
+#[test]
+fn find_in_terminal_matches_case_insensitively_and_navigates() {
+    let mut parser = vt100::Parser::new(8.try_into().unwrap(), 40.try_into().unwrap(), 50);
+    parser.process(b"Alpha line one\r\nbeta line\r\nALPHA line two\r\n");
+    let mut finder = find::TerminalFind::default();
+    finder.open();
+    finder.query = "alpha".into();
+    finder.sync(1, 1, &mut parser);
+    assert_eq!(finder.matches.len(), 2);
+    assert_eq!(finder.active, 1);
+    finder.prev();
+    assert_eq!(finder.active, 0);
+    finder.next();
+    assert_eq!(finder.active, 1);
+    finder.close();
+    assert!(!finder.open);
+    assert!(finder.matches.is_empty());
+}
+
+#[test]
+fn command_block_observation_captures_normal_commands_and_ignores_alt_screen_tuis() {
+    let mut parser = vt100::Parser::new(8.try_into().unwrap(), 40.try_into().unwrap(), 50);
+    parser.process(b"$ ");
+    let mut buf = String::new();
+    assert_eq!(
+        blocks::observe_user_input(&mut buf, parser.screen(), b"cargo test\r"),
+        Some("cargo test".into())
+    );
+    // Enter alternate screen (e.g. vim / htop): Enter must not create bogus command blocks.
+    parser.process(b"\x1b[?1049h");
+    assert!(parser.screen().alternate_screen());
+    assert_eq!(
+        blocks::observe_user_input(&mut buf, parser.screen(), b":wq\r"),
+        None
+    );
+}
+
+#[test]
+fn agent_driving_banner_take_over_pauses_agent_and_focuses_shell() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let root = app.prefs.cwd.clone();
+    app.terminals.toggle(&ctx, &root, true);
+    app.terminals
+        .projects
+        .get_mut(&root)
+        .unwrap()
+        .active_mut()
+        .unwrap()
+        .agent_driving = true;
+    let out = frame(&ctx, &mut app, vec![]);
+    let take_over = text(&out, "Take over");
+    click(&ctx, &mut app, take_over);
+    let tab = app.terminals.projects[&root].active().unwrap();
+    assert!(!tab.agent_driving);
+    assert!(tab.agent_paused);
+    assert!(app.terminals.focused(&ctx));
 }

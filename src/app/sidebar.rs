@@ -19,6 +19,9 @@ pub(super) struct ChatPrefs {
     pub(super) project: Option<PathBuf>,
     pub(super) pinned: bool,
     pub(super) archived: bool,
+    /// Set when the user explicitly unarchives a chat so time-based auto-archive leaves it alone.
+    #[serde(default)]
+    pub(super) auto_archive_exempt: bool,
     pub(super) hidden: bool,
     pub(super) section: Option<String>,
     pub(super) parent_session: Option<PathBuf>,
@@ -77,8 +80,6 @@ impl ChatPrefs {
 enum Action {
     Rename(PathBuf),
     Move(PathBuf),
-    Export(PathBuf),
-    Hide(PathBuf),
     Restore(PathBuf),
     Delete(deletion::Target),
     Open(usize),
@@ -577,23 +578,6 @@ impl Pui {
                         self.prefs.chats.entry(path).or_default().project = Some(folder);
                     }
                 }
-                Action::Export(path) => {
-                    if let Some(dest) = rfd::FileDialog::new()
-                        .set_file_name("session.md")
-                        .save_file()
-                    {
-                        match sessions::export_markdown(&path, &dest) {
-                            Ok(()) => {
-                                self.state.notice = Some("Exported session as Markdown.".into())
-                            }
-                            Err(error) => self.state.error = Some(error),
-                        }
-                    }
-                }
-                Action::Hide(path) => {
-                    let path = self.chat_prefs_path(&path);
-                    self.prefs.chats.entry(path).or_default().hidden = true;
-                }
                 Action::Restore(path) => {
                     let path = self.chat_prefs_path(&path);
                     self.prefs.chats.entry(path).or_default().hidden = false;
@@ -919,45 +903,78 @@ impl Pui {
                             }
                             let mut contents = |ui: &mut egui::Ui| {
                                 theme::menu_controls(ui);
+                                ui.set_min_width(204.0);
+                                let mut had_primary = false;
+                                if let Some(path) = &branch.path {
+                                    let prefs_path = self.chat_prefs_path(path);
+                                    let meta = self.prefs.chats.entry(prefs_path).or_default();
+                                    if menu_keys::icon_row(
+                                        ui,
+                                        Icon::ArrowUp,
+                                        if meta.pinned { "Unpin" } else { "Pin" },
+                                        None,
+                                        None,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        meta.pinned = !meta.pinned;
+                                        ui.close();
+                                    }
+                                    had_primary = true;
+                                }
                                 if let sidebar_tree::Target::Agent(agent_id) = &branch.target {
                                     let can_split = split_view::split_view_supported(ui.ctx())
                                         && agent_id != &self.agents.active;
-                                    if ui
-                                        .add_enabled(
-                                            can_split,
-                                            egui::Button::new("Open in split view"),
-                                        )
-                                        .on_disabled_hover_text(
-                                            "Requires window width ≥ 900px and a non-primary session",
+                                    if can_split
+                                        && menu_keys::icon_row(
+                                            ui,
+                                            Icon::Sidebar,
+                                            "Open in split view",
+                                            None,
+                                            None,
+                                            false,
                                         )
                                         .clicked()
                                     {
                                         action = Some(Action::SplitAgent(agent_id.clone()));
                                         ui.close();
                                     }
+                                    had_primary |= can_split;
                                 } else if let sidebar_tree::Target::Session(idx) = &branch.target {
                                     let can_split = split_view::split_view_supported(ui.ctx())
                                         && !selected;
-                                    if ui
-                                        .add_enabled(
-                                            can_split,
-                                            egui::Button::new("Open in split view"),
-                                        )
-                                        .on_disabled_hover_text(
-                                            "Requires window width ≥ 900px and a non-primary session",
+                                    if can_split
+                                        && menu_keys::icon_row(
+                                            ui,
+                                            Icon::Sidebar,
+                                            "Open in split view",
+                                            None,
+                                            None,
+                                            false,
                                         )
                                         .clicked()
                                     {
                                         action = Some(Action::SplitSession(*idx));
                                         ui.close();
                                     }
+                                    had_primary |= can_split;
                                 }
-                                if ui
-                                    .button("Send to Software Factory")
-                                    .on_hover_text(
-                                        "Turn this session into an executable Software Factory intent (with option to archive the original chat)",
-                                    )
-                                    .clicked()
+                                if had_primary {
+                                    ui.separator();
+                                }
+                                if menu_keys::icon_row(
+                                    ui,
+                                    Icon::Spark,
+                                    "Send to Software Factory",
+                                    None,
+                                    None,
+                                    false,
+                                )
+                                .on_hover_text(
+                                    "Turn this session into an executable Software Factory intent (with option to archive the original chat)",
+                                )
+                                .clicked()
                                 {
                                     let agent_id = match &branch.target {
                                         sidebar_tree::Target::Agent(id) => Some(id.clone()),
@@ -974,26 +991,30 @@ impl Pui {
                                 if let Some(path) = &branch.path {
                                     let prefs_path = self.chat_prefs_path(path);
                                     let meta = self.prefs.chats.entry(prefs_path).or_default();
-                                    if ui
-                                        .button(if meta.pinned { "Unpin" } else { "Pin" })
-                                        .clicked()
-                                    {
-                                        meta.pinned = !meta.pinned;
-                                        ui.close();
-                                    }
                                     if depth == 0
                                         && !matches!(
                                             branch.target,
                                             sidebar_tree::Target::Task(_, _)
                                         )
                                     {
+                                        ui.separator();
                                         sections::assignment_menu(
                                             ui,
                                             &self.prefs.sidebar_view.sections,
                                             meta,
                                         );
                                     }
-                                    if meta.hidden && ui.button("Restore chat").clicked() {
+                                    if meta.hidden
+                                        && menu_keys::icon_row(
+                                            ui,
+                                            Icon::Check,
+                                            "Restore chat",
+                                            None,
+                                            None,
+                                            false,
+                                        )
+                                        .clicked()
+                                    {
                                         action = Some(Action::Restore(path.clone()));
                                         ui.close();
                                     }
@@ -1485,23 +1506,46 @@ impl Pui {
         let mut action = None;
         let mut menu_contents = |ui: &mut egui::Ui| {
             theme::menu_controls(ui);
-            ui.set_min_width(200.0);
+            ui.set_min_width(210.0);
             let shortcut = menu_keys::read(ui);
+            // Group 1: Primary chat actions (Rename, Pin/Unpin, Split view when applicable).
+            if menu_keys::button(ui, Icon::Edit, "Rename", egui::Key::R, shortcut, false) {
+                action = Some(Action::Rename(path.clone()));
+                ui.close();
+            }
+            if menu_keys::button(
+                ui,
+                Icon::ArrowUp,
+                if meta.pinned { "Unpin" } else { "Pin" },
+                egui::Key::P,
+                shortcut,
+                false,
+            ) {
+                meta.pinned = !meta.pinned;
+                ui.close();
+            }
             let can_split = split_view::split_view_supported(ui.ctx()) && !selected;
-            if ui
-                .add_enabled(can_split, egui::Button::new("Open in split view"))
-                .on_disabled_hover_text("Requires window width ≥ 900px and a non-primary session")
-                .clicked()
+            if can_split
+                && menu_keys::icon_row(ui, Icon::Sidebar, "Open in split view", None, None, false)
+                    .clicked()
             {
                 action = Some(Action::SplitSession(index));
                 ui.close();
             }
-            if ui
-                .button("Send to Software Factory")
-                .on_hover_text(
-                    "Turn this session into an executable Software Factory intent (with option to archive the original chat)",
-                )
-                .clicked()
+            // Group 2: Workflow handoff.
+            ui.separator();
+            if menu_keys::icon_row(
+                ui,
+                Icon::Spark,
+                "Send to Software Factory",
+                None,
+                None,
+                false,
+            )
+            .on_hover_text(
+                "Turn this session into an executable Software Factory intent (with option to archive the original chat)",
+            )
+            .clicked()
             {
                 action = Some(Action::SendToFactory {
                     title: title.clone(),
@@ -1511,23 +1555,18 @@ impl Pui {
                 });
                 ui.close();
             }
-            if menu_keys::button(ui, "Rename", egui::Key::R, shortcut) {
-                action = Some(Action::Rename(path.clone()));
-                ui.close();
-            }
-            if menu_keys::button(
+            // Group 3: Organization (Move to project, Move to section).
+            ui.separator();
+            if menu_keys::icon_row(
                 ui,
-                if meta.pinned { "Unpin" } else { "Pin" },
-                egui::Key::P,
+                Icon::Folder,
+                "Move to project…",
+                Some(egui::Key::M),
                 shortcut,
-            ) {
-                meta.pinned = !meta.pinned;
-                ui.close();
-            }
-            if ui
-                .add(egui::Button::new("Move to project…").shortcut_text("M"))
-                .on_hover_text("Organize in Pui; does not change Pi's working directory")
-                .clicked()
+                false,
+            )
+            .on_hover_text("Organize in Pui; does not change Pi's working directory")
+            .clicked()
                 || shortcut == Some(egui::Key::M)
             {
                 action = Some(Action::Move(path.clone()));
@@ -1536,18 +1575,11 @@ impl Pui {
             if section_root {
                 sections::assignment_menu(ui, sections, meta);
             }
-            if menu_keys::button(ui, "Copy session path", egui::Key::C, shortcut) {
-                ui.ctx().copy_text(path.display().to_string());
-                ui.close();
-            }
-            self.prefs.transcript_view.menu(ui);
-            if menu_keys::button(ui, "Export as Markdown", egui::Key::E, shortcut) {
-                action = Some(Action::Export(path.clone()));
-                ui.close();
-            }
+            // Group 4: Lifecycle (Archive / Restore if previously hidden).
             ui.separator();
             if menu_keys::button(
                 ui,
+                Icon::File,
                 if meta.archived {
                     "Unarchive"
                 } else {
@@ -1555,35 +1587,37 @@ impl Pui {
                 },
                 egui::Key::A,
                 shortcut,
+                false,
             ) {
-                meta.archived = !meta.archived;
-                ui.close();
-            }
-            if meta.hidden {
-                if menu_keys::button(ui, "Restore chat", egui::Key::H, shortcut) {
-                    action = Some(Action::Restore(path.clone()));
-                    ui.close();
+                let was_archived = meta.archived;
+                meta.archived = !was_archived;
+                if was_archived {
+                    meta.auto_archive_exempt = true;
                 }
-            } else if ui
-                .add_enabled(
-                    !meta.pinned,
-                    egui::Button::new(egui::RichText::new("Hide from Pui").color(colors.red))
-                        .shortcut_text("H"),
-                )
-                .on_hover_text("Does not delete your Pi session file")
-                .on_disabled_hover_text("Unpin this chat before hiding it")
-                .clicked()
-                || (!meta.pinned && shortcut == Some(egui::Key::H))
-            {
-                action = Some(Action::Hide(path.clone()));
                 ui.close();
             }
+            if meta.hidden
+                && menu_keys::button(
+                    ui,
+                    Icon::Check,
+                    "Restore chat",
+                    egui::Key::H,
+                    shortcut,
+                    false,
+                )
+            {
+                action = Some(Action::Restore(path.clone()));
+                ui.close();
+            }
+            // Group 5: Destructive delete isolated at bottom.
             ui.separator();
             if menu_keys::button(
                 ui,
-                RichText::new("Delete chat…").color(colors.red),
+                Icon::Trash,
+                "Delete chat…",
                 egui::Key::D,
                 shortcut,
+                true,
             ) {
                 action = Some(Action::Delete(deletion::Target::Chat(path.clone())));
                 ui.close();

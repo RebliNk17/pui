@@ -10,6 +10,8 @@ pub(super) enum Command {
     NewChat,
     NewWindow,
     OpenProject,
+    ExportMarkdown,
+    CopySessionPath,
     Close,
     Quit,
     Undo,
@@ -59,6 +61,8 @@ impl Command {
         Self::NewChat,
         Self::NewWindow,
         Self::OpenProject,
+        Self::ExportMarkdown,
+        Self::CopySessionPath,
         Self::Close,
         Self::Quit,
         Self::Undo,
@@ -119,6 +123,7 @@ impl Command {
             Self::NewChat => (M::COMMAND, Key::N),
             Self::NewWindow => (M::COMMAND | M::SHIFT, Key::N),
             Self::OpenProject => (M::COMMAND, Key::O),
+            Self::ExportMarkdown => (M::COMMAND | M::SHIFT, Key::E),
             Self::Close => (M::COMMAND, Key::W),
             Self::Quit => (M::COMMAND, Key::Q),
             Self::Undo => (M::COMMAND, Key::Z),
@@ -199,6 +204,9 @@ pub(super) const GROUPS: &[(&str, &[Entry])] = &[
             A("New Window", Command::NewWindow),
             S,
             A("Open Project…", Command::OpenProject),
+            S,
+            A("Export Chat as Markdown…", Command::ExportMarkdown),
+            A("Copy Session Path", Command::CopySessionPath),
             S,
             A("Close Window", Command::Close),
         ],
@@ -284,12 +292,14 @@ pub(super) struct MenuState {
     pub changes: bool,
     pub terminal: bool,
     pub terminal_focused: bool,
+    pub browser_focused: bool,
     pub text_focused: bool,
     pub composer_focused: bool,
     pub text_selected: bool,
     pub fullscreen: bool,
     pub zoom: f32,
     pub transcript_view: crate::transcript::View,
+    pub has_session_file: bool,
 }
 impl MenuState {
     pub fn checked(self, command: Command) -> Option<bool> {
@@ -321,12 +331,18 @@ impl MenuState {
                 Command::Inspector => self.inspector_available,
                 Command::Bold | Command::Italic | Command::Underline => self.composer_focused,
                 Command::Undo | Command::Redo | Command::SelectAll => {
-                    self.text_focused && !self.terminal_focused
+                    self.browser_focused || (self.text_focused && !self.terminal_focused)
                 }
-                Command::Cut => self.text_focused && self.text_selected && !self.terminal_focused,
-                Command::Paste => self.text_focused || self.terminal_focused,
+                Command::Cut => {
+                    self.browser_focused
+                        || (self.text_focused && self.text_selected && !self.terminal_focused)
+                }
+                Command::Paste => {
+                    self.browser_focused || self.text_focused || self.terminal_focused
+                }
                 Command::ZoomIn => self.zoom < 1.4,
                 Command::ZoomOut => self.zoom > 0.8,
+                Command::ExportMarkdown | Command::CopySessionPath => self.has_session_file,
                 _ => true,
             }
     }
