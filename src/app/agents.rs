@@ -945,6 +945,19 @@ impl Pui {
                 self.connect(&self.ctx.clone(), self.agents.nodes[id].path.clone());
             }
         }
+        if self.state.messages.is_empty()
+            && self.preview_rx.is_none()
+            && let Some(path) = self.agents.nodes[id].path.clone()
+            && path.is_file()
+        {
+            let (tx, rx) = mpsc::channel();
+            self.preview_rx = Some(rx);
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::history::load(&path));
+                ctx.request_repaint();
+            });
+        }
         self.evict_idle_parked_roots();
         self.workspace_rx = None;
         self.workspace = Workspace::default();

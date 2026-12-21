@@ -860,11 +860,9 @@ impl Pui {
                     // Allocate the action first, from the shared right edge. A
                     // long connector name may elide but can never move Reconnect.
                     let width = ui.available_width();
-                    let height = ui.spacing().interact_size.y.max(28.0);
-                    let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-                    let action_width = 66.0_f32.min(width * 0.45);
-                    let action_rect = egui::Rect::from_min_max(
-                        egui::pos2(row.right() - action_width, row.top()), row.max);
+                    let height = ui.spacing().interact_size.y.max(24.0);
+                    let (row, row_resp) =
+                        ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
                     let reconnected = self.resource_reload.connector_reconnected(&conn.name);
                     let pending = self.resource_reload.connector_connecting(&conn.name);
                     let needs_login = !reconnected
@@ -872,46 +870,143 @@ impl Pui {
                             .error
                             .as_deref()
                             .is_some_and(resource_reload::connector_needs_login);
-                    let action_label = if pending {
-                        "Connecting…"
+                    let action_width = if pending {
+                        72.0_f32.min(width * 0.45)
                     } else if needs_login {
-                        "Sign in"
+                        52.0_f32.min(width * 0.45)
                     } else {
-                        "Reconnect"
+                        22.0
                     };
+                    let action_rect = egui::Rect::from_min_max(
+                        egui::pos2(row.right() - action_width, row.top()),
+                        row.max,
+                    );
+                    let row_hovered = row_resp.hovered()
+                        || ui.ctx().input(|i| {
+                            i.pointer
+                                .hover_pos()
+                                .is_some_and(|p| row.contains(p))
+                        });
+                    if row_hovered {
+                        ui.painter()
+                            .rect_filled(row.expand2(egui::vec2(4.0, 0.0)), 4, colors.hover);
+                    }
                     let tip = if needs_login {
                         "Sign in to this OAuth MCP connector in your browser (/mcp login) without restarting the chat."
                     } else {
                         "Reconnect only this connector without restarting the chat. Active requests using it may fail; configuration is not reloaded."
                     };
-                    let action = ui.scope_builder(egui::UiBuilder::new().max_rect(action_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
-                        ui.add_enabled(blocked.is_none(),
-                            egui::Button::new(RichText::new(action_label).size(10.5)
-                                .color(if conn.error.is_some() && !reconnected { colors.amber } else { colors.muted }))
-                                .frame(false))
-                    }).inner.on_hover_text(blocked.unwrap_or(tip))
+                    let action = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(action_rect)
+                                .layout(Layout::right_to_left(Align::Center)),
+                            |ui| {
+                                if pending {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new(
+                                            RichText::new("Connecting…")
+                                                .size(10.5)
+                                                .color(colors.amber),
+                                        )
+                                        .frame(false),
+                                    )
+                                } else if needs_login {
+                                    ui.add_enabled(
+                                        blocked.is_none(),
+                                        egui::Button::new(
+                                            RichText::new("Sign in")
+                                                .size(10.5)
+                                                .color(colors.amber),
+                                        )
+                                        .frame(false),
+                                    )
+                                } else {
+                                    let (btn_rect, btn_resp) = ui.allocate_exact_size(
+                                        Vec2::new(22.0, height),
+                                        if blocked.is_none() {
+                                            Sense::click()
+                                        } else {
+                                            Sense::hover()
+                                        },
+                                    );
+                                    let show_icon = row_hovered || btn_resp.has_focus();
+                                    if show_icon {
+                                        let icon_col = if blocked.is_some() {
+                                            colors.dim.gamma_multiply(0.5)
+                                        } else if btn_resp.hovered() || btn_resp.has_focus() {
+                                            colors.text
+                                        } else {
+                                            colors.muted
+                                        };
+                                        icons::draw(
+                                            ui,
+                                            egui::Rect::from_center_size(
+                                                btn_rect.center(),
+                                                Vec2::splat(13.0),
+                                            ),
+                                            Icon::Refresh,
+                                            icon_col,
+                                        );
+                                    }
+                                    btn_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                }
+                            },
+                        )
+                        .inner
+                        .on_hover_text(blocked.unwrap_or(tip))
                         .on_disabled_hover_text(blocked.unwrap_or("Reconnect unavailable."));
-                    if action.clicked() { connector_action = Some((conn.name.clone(), needs_login)); }
+                    if action.clicked() {
+                        connector_action = Some((conn.name.clone(), needs_login));
+                    }
                     let dot_center = row.left_center() + egui::vec2(4.0, 0.0);
-                    ui.painter().circle_filled(dot_center, 3.0,
-                        if pending || (conn.error.is_some() && !reconnected) { colors.amber } else if self.connected { colors.green } else { colors.dim });
+                    ui.painter().circle_filled(
+                        dot_center,
+                        3.0,
+                        if pending || (conn.error.is_some() && !reconnected) {
+                            colors.amber
+                        } else if self.connected {
+                            colors.green
+                        } else {
+                            colors.dim
+                        },
+                    );
                     let name_rect = egui::Rect::from_min_max(
                         egui::pos2(row.left() + 16.0, row.top()),
-                        egui::pos2((action_rect.left() - 8.0).max(row.left() + 16.0), row.bottom()));
-                    let mut job = egui::text::LayoutJob::simple_singleline(conn.name.clone(), FontId::proportional(11.5), colors.text);
+                        egui::pos2((action_rect.left() - 8.0).max(row.left() + 16.0), row.bottom()),
+                    );
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        conn.name.clone(),
+                        FontId::proportional(11.5),
+                        colors.text,
+                    );
                     job.wrap.max_width = name_rect.width();
                     job.wrap.max_rows = 1;
                     job.wrap.break_anywhere = true;
                     let galley = ui.painter().layout_job(job);
                     let elided = galley.elided;
                     ui.painter().with_clip_rect(name_rect).galley(
-                        name_rect.left_center() - egui::vec2(0.0, galley.size().y / 2.0), galley, colors.text);
-                    let label = ui.interact(name_rect, ui.id().with("connector-name"), Sense::hover());
-                    if let Some(error) = &conn.error && !reconnected { label.on_hover_text(error); }
-                    else if elided { label.on_hover_text(&conn.name); }
+                        name_rect.left_center() - egui::vec2(0.0, galley.size().y / 2.0),
+                        galley,
+                        colors.text,
+                    );
+                    let label =
+                        ui.interact(name_rect, ui.id().with("connector-name"), Sense::hover());
+                    if let Some(error) = &conn.error
+                        && !reconnected
+                    {
+                        label.on_hover_text(error);
+                    } else if elided {
+                        label.on_hover_text(&conn.name);
+                    }
                     #[cfg(test)]
                     ui.ctx().data_mut(|data| {
-                        data.insert_temp(egui::Id::new(("connector-row", conn.name.as_str())), (row, name_rect, action.rect, elided));
+                        data.insert_temp(
+                            egui::Id::new(("connector-row", conn.name.as_str())),
+                            (row, name_rect, action.rect, elided),
+                        );
                     });
                 });
             }
@@ -922,7 +1017,6 @@ impl Pui {
                     self.request_connector_reconnect(&name);
                 }
             }
-            ui.label(theme::small(ui, "Reconnect affects one connector, not the chat. Use /reload when idle to load configuration changes."));
         }
     }
 
@@ -1086,6 +1180,23 @@ impl Pui {
                         !self.state.ready(),
                         self.state.session_file.as_deref().unwrap_or("new"),
                     );
+                } else if self.state.messages.is_empty()
+                    && self.state.pending_messages.is_empty()
+                    && !self.new_chat
+                    && (self.loading_chat
+                        || self.preview_rx.is_some()
+                        || self.pending_session.is_some())
+                {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.35).max(40.0));
+                        ui.spinner();
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Loading conversation…")
+                                .size(13.0)
+                                .color(colors.muted),
+                        );
+                    });
                 } else if self.state.messages.is_empty() && self.state.pending_messages.is_empty() {
                     let width = ui.available_width();
                     let pad = ((width - 720.0) / 2.0).max(30.0);

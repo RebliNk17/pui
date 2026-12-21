@@ -903,7 +903,8 @@ impl Pui {
                             }
                             let mut contents = |ui: &mut egui::Ui| {
                                 theme::menu_controls(ui);
-                                ui.set_min_width(204.0);
+                                ui.set_width(214.0);
+                                ui.set_max_width(214.0);
                                 let mut had_primary = false;
                                 if let Some(path) = &branch.path {
                                     let prefs_path = self.chat_prefs_path(path);
@@ -1506,7 +1507,8 @@ impl Pui {
         let mut action = None;
         let mut menu_contents = |ui: &mut egui::Ui| {
             theme::menu_controls(ui);
-            ui.set_min_width(210.0);
+            ui.set_width(214.0);
+            ui.set_max_width(214.0);
             let shortcut = menu_keys::read(ui);
             // Group 1: Primary chat actions (Rename, Pin/Unpin, Split view when applicable).
             if menu_keys::button(ui, Icon::Edit, "Rename", egui::Key::R, shortcut, false) {

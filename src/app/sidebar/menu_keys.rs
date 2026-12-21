@@ -53,8 +53,8 @@ pub(super) fn icon_row(
     danger: bool,
 ) -> egui::Response {
     let colors = theme::palette(ui.ctx());
-    let width = ui.available_width().max(180.0);
-    let height = 25.0;
+    let width = ui.available_width().clamp(170.0, 214.0);
+    let height = 26.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let hot = response.hovered() || response.has_focus();
     if hot {

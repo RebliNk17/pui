@@ -709,7 +709,7 @@ impl BrowserView {
         let has_dot = self.dev_server.is_running() || self.auto_verify.enabled;
         let compact = row_width < 230.0;
         let inspect_w = if can_inspect { 32.0 } else { 0.0 };
-        inspect_w + chrome::tools_button_width(has_dot, compact) + 4.0
+        inspect_w + chrome::tools_button_width(has_dot, compact) + 14.0
     }
 
     #[cfg(test)]

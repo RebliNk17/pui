@@ -158,10 +158,22 @@ pub fn stack_actions<'a>(
         let drag_layer = egui::LayerId::new(egui::Order::Tooltip, id);
         let layer = if dragging { drag_layer } else { ui.layer_id() };
         let source = ui.scope_builder(egui::UiBuilder::new().id_salt(card).layer_id(layer), |ui| {
-            let frame = egui::Frame::new().fill(if dragging { colors.surface } else { colors.bg });
+            let inner_w = (width - 20.0).max(40.0);
+            let frame = egui::Frame::new()
+                .fill(colors.surface)
+                .stroke(Stroke::new(
+                    1.0,
+                    if dragging {
+                        colors.accent.gamma_multiply(0.55)
+                    } else {
+                        colors.border.gamma_multiply(0.85)
+                    },
+                ))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(10, 6));
             frame.show(ui, |ui| {
-                ui.set_width(width);
-                ui.set_max_width(width);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.spacing_mut().interact_size.y = 20.0;
                 ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
@@ -406,7 +418,7 @@ pub fn stack_actions<'a>(
                 }
                 if !collapsed {
                     ui.add_space(4.0);
-                    let inner_width = width.max(40.0);
+                    let inner_width = (width - 20.0).max(40.0);
                     ui.set_width(inner_width);
                     ui.set_max_width(inner_width);
                     contents(ui, card);
@@ -452,12 +464,7 @@ pub fn stack_actions<'a>(
             dropped = Some((*payload, card));
         }
         if index + 1 < visible.len() {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), Sense::hover());
-            ui.painter().hline(
-                rect.x_range(),
-                rect.center().y,
-                Stroke::new(1.0, colors.border.gamma_multiply(0.75)),
-            );
+            ui.add_space(7.0);
         }
     }
     if let Some((source, target)) = dropped.or(move_by) {
@@ -671,8 +678,8 @@ mod tests {
             layout.collapsed.insert(Card::Environment);
             let collapsed = render(&mut layout, true);
             assert!(
-                (collapsed - (crate::theme::COMPACT_HEIGHT + 8.0)).abs() < 1.0,
-                "Collapsed section must contain only its header and item spacing: {collapsed}"
+                (collapsed - (crate::theme::COMPACT_HEIGHT + 20.0)).abs() < 3.0,
+                "Collapsed card must contain only its header, card margin, and spacing: {collapsed}"
             );
             assert_eq!(renders, 2, "Collapsed content must not be rendered");
         }
@@ -957,12 +964,17 @@ mod tests {
                                 .all(|(_, r)| r.left() >= environment.right() + 7.0),
                             "Long status must not collide with its title: {labels:?}"
                         );
-                        assert_eq!(lines, 6, "one rule between each visible section");
+                        assert_eq!(
+                            lines, 0,
+                            "A2 uses rounded cards instead of flat horizontal rules"
+                        );
                         assert!(
-                            !rects
+                            rects
                                 .iter()
-                                .any(|r| r.stroke.width > 0.0 && r.rect.height() > 20.0),
-                            "section boxes must not return"
+                                .filter(|r| r.stroke.width > 0.0 && r.rect.height() > 20.0)
+                                .count()
+                                >= 7,
+                            "each visible A2 section renders inside a rounded card"
                         );
                         let colors = crate::theme::palette(&ctx);
                         let fills: Vec<_> = arcs
