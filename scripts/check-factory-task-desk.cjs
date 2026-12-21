@@ -14,15 +14,16 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(pathToFileURL(file).href);
     const button = (name) => page.getByRole('button', { name, exact: true });
-    const nav = name => page.getByRole('navigation', {name:'Factory navigation'}).getByRole('button', {name,exact:true});
+    const settings = async name => { await button('Workspace settings').click(); await page.locator(`[data-pick="${name}"]`).click(); };
+    const back = async () => { if(!await button('Back to tasks').isVisible()) await button('Back to list').click(); await button('Back to tasks').click(); };
     const choose = async (id,name) => { await page.locator('#'+id).click(); await page.getByRole('option',{name,exact:true}).click(); };
     const sim = async (kind) => {
-      await button('Test restart').click();
+      await settings('Demo controls'); await button('Test restart').click();
       await choose('labtype',kind);
       await button('Run simulation').click();
     };
     const reset = async () => {
-      await button('Reset demo').click();
+      await settings('Demo controls'); await button('Reset demo').click();
       await page.locator('#sheet').getByRole('button', { name: 'Reset demo', exact: true }).click();
     };
     assert.equal(await page.locator('h1').textContent(), 'Vulnerabilities Fixer');
@@ -74,32 +75,51 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     assert.deepEqual(await page.evaluate(() => [current().status,current().retries]), ['blocked',2]);
     await reset(); await button('Recovery settings').click();
     await page.locator('#pa').uncheck(); await page.locator('#pw').uncheck(); await button('Save settings').click();
-    await nav('Tasks').click(); await sim('Worker exits unexpectedly');
+    await back(); await sim('Worker exits unexpectedly');
     assert.equal(await page.evaluate(() => current().status), 'interrupted');
     await page.reload(); assert.equal(await page.evaluate(() => current().status), 'interrupted');
     await button('Resume Evaluate').click(); assert.equal(await page.evaluate(() => current().tries[3]), 2);
-    await nav('Tickets').click(); await page.locator('[data-pick="FAC-44"]').click();
-    await button('Draft task from ticket').click(); await page.locator('#nc').fill('Report shows the owner.');
-    await page.locator('#sheet summary').filter({hasText:'Design documents & coding rules'}).click();
-    for (const [i,doc] of ['PRD','HLD','LLD'].entries()) await page.locator('#doc'+i).fill('docs/collection/'+doc+'.md');
+    assert.equal(await page.locator('#destinations,[role=tablist]').count(),0);
+    await button('New task').click();
+    await page.locator('#sheet summary').filter({hasText:'From Jira'}).click();
+    await choose('ticketSource','FAC-44 · Include owners in reports');
+    assert.equal(await page.locator('#nt').inputValue(),'Include owners in reports');
+    await page.locator('#nc').fill('Report shows the owner.');
+    const prd=Buffer.from('Ship Collection products. <button>Not markup</button>');
+    const pdf=Buffer.from('%PDF-1.4\nExample HLD\n%%EOF');
+    const upload = (name, mimeType, buffer) => ({name,mimeType,buffer});
+    await page.locator('#fileInput').setInputFiles([upload('PRD.md','text/markdown',prd),upload('HLD.pdf','application/pdf',pdf),upload('unused.txt','text/plain',Buffer.from('Discard'))]);
+    await button('Remove unused.txt').click();
+    await page.locator('#fileInput').setInputFiles(upload('PRD.md','text/markdown',prd));
+    await page.getByText('PRD.md: name already attached.').waitFor();
+    await page.locator('#fileInput').setInputFiles(upload('oversize.pdf','application/pdf',Buffer.alloc(2*1024*1024+1)));
+    await page.getByText('oversize.pdf: larger than 2 MiB.').waitFor();
+    await page.locator('#dropzone').evaluate(el=>{const dt=new DataTransfer();dt.items.add(new File(['Split data and UI.'],'LLD.txt',{type:'text/plain'}));el.dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true,cancelable:true}));});
+    await button('Remove LLD.txt').waitFor();
+    assert.equal(await page.locator('#draftFileList .file-row').count(),3);
     await page.locator('#designRules').fill('Keep domain logic outside the view.');
     await button('Add to queue').click(); assert.equal(await page.locator('h1').textContent(),'Include owners in reports');
-    assert.equal(await page.evaluate(() => current().status), 'queued');
-    await page.locator('#brief > summary').click();
-    assert.match(await page.locator('#brief').innerText(),/docs\/collection\/LLD.md/);
-    assert.match(await page.locator('#brief').innerText(),/Keep domain logic outside the view/);
+    await page.reload();
+    const stored=await page.evaluate(()=>({status:current().status,source:current().source,roles:current().files.map(f=>f.role),data:current().files.map(f=>f.base64)}));
+    assert.equal(stored.status,'queued'); assert.equal(stored.source,'FAC-44'); assert.deepEqual(stored.roles,['PRD','HLD','LLD']);
+    assert.equal(stored.data[0],prd.toString('base64'));assert.equal(stored.data[1],pdf.toString('base64'));
+    await button('3 attached files').click(); assert.match(await page.locator('#brief').innerText(),/Keep domain logic outside the view/);
+    const prdRow=page.locator('#brief .file-row').filter({hasText:'PRD.md'});
+    await prdRow.getByRole('button',{name:'Read',exact:true}).click();
+    assert.equal(await page.locator('#sheet pre').textContent(),prd.toString());assert.equal(await page.locator('#sheet pre button').count(),0);
+    await button('Close').click();
+    const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#brief .file-row').filter({hasText:'HLD.pdf'}).getByRole('button',{name:'Download',exact:true}).click()]);
+    assert.equal(download.suggestedFilename(),'HLD.pdf');assert.deepEqual(fs.readFileSync(await download.path()),pdf);
     await page.locator('#find').fill('Normalize'); assert.equal(await page.locator('[data-pick]').count(), 1);
-    for (const [dest, names] of [['Library',['Repository context','Stage instructions','Blueprints']],['Policies',['Recovery','Approval & limits','Stage permissions','Automatic triggers']],['Activity',['all','Human','Agent','System']]]) {
-      await nav(dest).click();
-      for (const name of names) {
+    await button('Workspace settings').click();
+    for (const name of ['Repository context','Stage instructions','Blueprints','Recovery','Approval & limits','Stage permissions','Automatic triggers','Workspace audit']) {
         await page.locator(`[data-pick="${name}"]`).click(); assert.ok(await page.locator('h1').isVisible());
         if (name === 'Repository context') for (const action of ['Add decision', 'Add service']) {
           const gap = await button(action).evaluate(el => el.getBoundingClientRect().top - el.previousElementSibling.getBoundingClientRect().bottom);
           assert.ok(gap >= 12 && gap < 18, `${action}: expected a 12px divider gap, measured ${gap}`);
         }
-      }
     }
-    await page.setViewportSize({ width: 390, height: 844 }); await nav('Tasks').click();
+    await page.setViewportSize({ width: 390, height: 844 }); await back();
     assert.equal(await page.locator('#find').inputValue(), 'Normalize');
     await page.locator('#find').fill('');
     assert.ok(await page.locator('#find').evaluate(el => el.offsetWidth > 100 && el.getBoundingClientRect().right < document.querySelector('#filter').getBoundingClientRect().left));
@@ -109,9 +129,15 @@ const file = path.resolve(__dirname, '../docs/mockups/software-factory-task-desk
     const opaque = await browser.newPage(); opaque.on('pageerror', e => errors.push(e.message));
     await opaque.route('http://factory.test/**', route => route.fulfill({contentType:'text/html', body:route.request().url().endsWith('/preview') ? fs.readFileSync(file,'utf8') : '<iframe sandbox="allow-scripts" src="/preview" style="width:1100px;height:800px"></iframe>'}));
     await opaque.goto('http://factory.test/');
-    const f = opaque.frameLocator('iframe'); await f.getByRole('button',{name:'Test restart',exact:true}).click();
+    const f = opaque.frameLocator('iframe');
+    await f.getByRole('button',{name:'New task',exact:true}).click();
+    await f.getByText(/Session only: this viewer blocks/).waitFor();
+    await f.locator('#fileInput').setInputFiles(upload('sample.txt','text/plain',Buffer.from('opaque test')));
+    await f.getByRole('button',{name:'Remove sample.txt'}).waitFor();await f.getByRole('button',{name:'Close',exact:true}).click();
+    await f.getByRole('button',{name:'Workspace settings',exact:true}).click();await f.locator('[data-pick="Demo controls"]').click();
+    await f.getByRole('button',{name:'Test restart',exact:true}).click();
     await f.getByRole('button',{name:'Run simulation',exact:true}).click(); await f.getByText('Evaluate is running',{exact:true}).waitFor();
     assert.deepEqual(errors, []);
-    console.log('Passed: desktop selection; restart/reconnect, automatic continuation and release consent; retry ceiling and unsafe states; policy persistence; intake, navigation, mobile and opaque preview.');
+    console.log('Passed: desktop selection; restart/reconnect, automatic continuation and release consent; retry ceiling and unsafe states; policy persistence; single-screen navigation; Jira drafts, attachment picker/drop, validation, reload, safe text preview, byte-identical download, mobile and opaque preview.');
   } finally { await browser.close(); }
 })().catch(e => { console.error(e);process.exitCode=1; });
