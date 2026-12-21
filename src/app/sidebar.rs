@@ -8,7 +8,7 @@ mod dates;
 mod disclosure_tests;
 mod menu_keys;
 pub(super) mod sections;
-const ROW_HEIGHT: f32 = 28.0;
+const ROW_HEIGHT: f32 = 34.0;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -190,7 +190,39 @@ impl Pui {
                     .show_inside(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.add(egui::Separator::default().spacing(1.0));
-                        self.usage.footer(ui, self.demo);
+                        let mut open_settings = false;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let footer_w = (ui.available_width() - 32.0).max(80.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(footer_w, 36.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    self.usage.footer(ui, self.demo);
+                                },
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icons::toggle_button(
+                                    ui,
+                                    Icon::Settings,
+                                    "Settings · ⌘,",
+                                    self.settings_open,
+                                )
+                                .clicked()
+                                {
+                                    open_settings = true;
+                                }
+                            });
+                        });
+                        if open_settings {
+                            self.settings_open = !self.settings_open;
+                            if self.settings_open {
+                                self.kanban.open = false;
+                                self.factory.open = false;
+                                self.automation.open = false;
+                                self.tasks.open = false;
+                            }
+                        }
                     });
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
@@ -252,7 +284,7 @@ impl Pui {
                             .max_height(scroll_max_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 if !pinned.is_empty() {
                                     ui.label(theme::caption(ui, "PINNED"));
                                     for branch in &pinned {
@@ -2280,7 +2312,7 @@ mod tests {
             click_control(&ctx, &mut app, 1);
             assert!(app.search_open && !app.focus_search);
             let (output, _) = controls_frame(&ctx, &mut app, vec![]);
-            assert!(label_rect(&output, "Search everything…").is_some());
+            assert!(label_rect(&output, "Search chats, messages, settings, files…").is_some());
             controls_frame(&ctx, &mut app, vec![egui::Event::Text("sidebar".into())]);
             assert_eq!(app.search, "sidebar");
             controls_frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
@@ -2296,7 +2328,7 @@ mod tests {
             assert!(app.search_open && !app.focus_search);
             controls_frame(&ctx, &mut app, vec![egui::Event::Text("shortcut".into())]);
             assert_eq!(app.search, "shortcut");
-            click_label(&ctx, &mut app, "Close");
+            click_label(&ctx, &mut app, "ESC");
             assert!(!app.search_open && app.search.is_empty());
         }
     }
@@ -2741,13 +2773,8 @@ mod tests {
                 frame(&ctx, &mut app, vec![]);
             }
             let title = labels.iter().find(|(s, _)| s == "Agents board").unwrap().1;
-            let navigation = [
-                "Agents board",
-                "Software Factory",
-                "Scheduled tasks",
-                "Settings",
-            ]
-            .map(|label| labels.iter().find(|(s, _)| s == label).unwrap().1);
+            let navigation = ["Agents board", "Software Factory", "Scheduled tasks"]
+                .map(|label| labels.iter().find(|(s, _)| s == label).unwrap().1);
             assert!(!labels.iter().any(|(s, _)| s == "Search sessions"));
             let heading = labels.iter().find(|(s, _)| s == "SESSIONS").unwrap().1;
             assert!(!labels.iter().any(|(s, _)| matches!(

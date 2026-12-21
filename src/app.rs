@@ -2312,7 +2312,6 @@ impl Pui {
         self.restart_recovery(ui);
         self.history_draft_recovery(ui);
         self.recover_shared_draft(ui);
-        self.waiting_messages(ui);
         self.agent_question(ui);
         let settings_before = self.prefs.settings.clone();
         self.permission_confirmation(ui);
@@ -2326,15 +2325,16 @@ impl Pui {
         egui::Frame::new()
             .fill(colors.sidebar)
             .stroke(Stroke::new(1.0, colors.border))
-            .corner_radius(18)
+            .corner_radius(14)
             .inner_margin(egui::Margin {
                 left: 14,
                 right: 10,
-                top: 12,
+                top: 10,
                 bottom: 7,
             })
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
+                self.waiting_messages(ui);
                 self.draft_images.show(ui);
                 self.context_chips(ui);
                 self.recall_width = ui.available_width();
@@ -2527,85 +2527,58 @@ impl Pui {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let busy = !self.state.ready();
+                        let has_payload = !self.draft.trim().is_empty()
+                            || self.context_chips.has_quotes()
+                            || self.draft_images.ready();
                         let enabled = !self.loading_chat
                             && self.history_pending.is_none()
                             && !self.restoring_code()
-                            && (!self.draft.trim().is_empty()
-                                || self.context_chips.has_quotes()
-                                || self.draft_images.ready())
+                            && has_payload
                             && (self.draft_images.is_empty() || self.draft_images.ready())
                             && !self.demo;
-                        let (rect, response) =
-                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-                        #[cfg(test)]
-                        ctx.data_mut(|d| d.insert_temp(composer_text::widget_id(ctx, "composer-send-rect"), rect));
-                        let response = if enabled {
-                            response.on_hover_cursor(egui::CursorIcon::PointingHand)
-                        } else {
-                            response
-                        };
-                        ui.painter().rect_filled(
-                            rect,
-                            9,
-                            if enabled {
-                                colors.accent
-                            } else {
-                                colors.surface
-                            },
-                        );
-                        icons::draw(
-                            ui,
-                            rect,
-                            Icon::ArrowUp,
-                            if enabled { colors.bg } else { colors.dim },
-                        );
-                        response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                enabled,
-                                "Send message",
-                            )
-                        });
-                        if response
-                            .on_hover_text({
-                                let command = if ctx.os() == egui::os::OperatingSystem::Mac {
-                                    "⌘"
+                        // Single-slot Stop vs Send/Queue swap: when working with an empty draft,
+                        // Stop cleanly replaces Send; typing hides Stop and restores Queue ↑.
+                        if busy && !has_payload {
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                            #[cfg(test)]
+                            ctx.data_mut(|d| {
+                                d.insert_temp(
+                                    composer_text::widget_id(ctx, "composer-send-rect"),
+                                    rect,
+                                )
+                            });
+                            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                rect,
+                                9,
+                                colors.red.linear_multiply(if response.hovered() {
+                                    0.28
                                 } else {
-                                    "Ctrl+"
-                                };
-                                if busy {
-                                    format!(
-                                        "{} · Enter\n{command}Enter to {}\nShift+Enter for a new line",
-                                        self.prefs.settings.delivery.label(),
-                                        self.prefs.settings.delivery.opposite().label().to_lowercase()
-                                    )
-                                } else {
-                                    "Send · Enter\nShift+Enter for a new line".to_owned()
-                                }
-                            })
-                            .clicked()
-                            && enabled
-                        {
-                            submit = true;
-                        }
-                        if busy {
-                            let stop = icons::button(
-                                ui,
-                                Icon::Stop,
-                                "Stop · Escape (also clears waiting messages)",
+                                    0.16
+                                }),
                             );
-                            stop.widget_info(|| {
+                            ui.painter().rect_stroke(
+                                rect,
+                                9,
+                                Stroke::new(1.0, colors.red.linear_multiply(0.5)),
+                                egui::StrokeKind::Inside,
+                            );
+                            icons::draw(ui, rect, Icon::Stop, colors.red);
+                            response.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button,
                                     true,
                                     "Stop agent",
                                 )
                             });
-                            if stop.clicked() {
+                            let response = response
+                                .on_hover_text("Stop · Escape (also clears waiting messages)");
+                            if response.clicked() {
                                 self.stop();
                             }
                             if self.has_tree() {
-                                stop.context_menu(|ui| {
+                                response.context_menu(|ui| {
                                     theme::menu_controls(ui);
                                     if ui.button("Stop tree").clicked() {
                                         let active = self.agents.active.clone();
@@ -2614,9 +2587,69 @@ impl Pui {
                                     }
                                 });
                             }
+                        } else {
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                            #[cfg(test)]
+                            ctx.data_mut(|d| {
+                                d.insert_temp(
+                                    composer_text::widget_id(ctx, "composer-send-rect"),
+                                    rect,
+                                )
+                            });
+                            let response = if enabled {
+                                response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            } else {
+                                response
+                            };
+                            ui.painter().rect_filled(
+                                rect,
+                                9,
+                                if enabled {
+                                    colors.accent
+                                } else {
+                                    colors.surface
+                                },
+                            );
+                            icons::draw(
+                                ui,
+                                rect,
+                                Icon::ArrowUp,
+                                if enabled { colors.bg } else { colors.dim },
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    enabled,
+                                    "Send message",
+                                )
+                            });
+                            if response
+                                .on_hover_text({
+                                    let command = if ctx.os() == egui::os::OperatingSystem::Mac {
+                                        "⌘"
+                                    } else {
+                                        "Ctrl+"
+                                    };
+                                    if busy {
+                                        format!(
+                                            "{} · Enter\n{command}Enter to {}\nShift+Enter for a new line · Esc to stop",
+                                            self.prefs.settings.delivery.label(),
+                                            self.prefs.settings.delivery.opposite().label().to_lowercase()
+                                        )
+                                    } else {
+                                        "Send · Enter\nShift+Enter for a new line".to_owned()
+                                    }
+                                })
+                                .clicked()
+                                && enabled
+                            {
+                                submit = true;
+                            }
                         }
-                        self.composer_context_ring(ui);
                         self.composer_mic_button(ui, ctx);
+                        self.composer_context_ring(ui);
+                        self.composer_branch_pill(ui, ctx);
                     });
                 });
             });

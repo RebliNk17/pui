@@ -179,7 +179,7 @@ fn ages_are_visible_without_metadata_and_do_not_overlap_disclosure_or_overflow()
                 })
                 .unwrap();
             assert_eq!(parent_rect.height(), ROW_HEIGHT);
-            assert!((child_rect.top() - parent_rect.bottom() - 2.0).abs() < 0.1);
+            assert!((child_rect.top() - parent_rect.bottom()).abs() < 0.1);
             assert!(!app.prefs.sidebar_view.metadata);
         }
     }

@@ -211,7 +211,283 @@ fn agent_message_title(text: &str) -> String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BackgroundTaskReport {
+    title: String,
+    meta: String,
+    failed: bool,
+    stopped: bool,
+    command: String,
+    output: String,
+}
+
+fn parse_background_task_report(text: &str) -> Option<BackgroundTaskReport> {
+    let (header, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let after = header.trim().strip_prefix("Background task finished · ")?;
+    let (raw_title, raw_summary) = after
+        .split_once(" — ")
+        .map(|(l, r)| (l.trim(), r.trim().trim_end_matches('.')))
+        .unwrap_or((after.trim().trim_end_matches('.'), ""));
+    // Strip trailing internal task id like ` (bg-shell-44)` from the display title.
+    let title = match raw_title.rsplit_once(" (bg-") {
+        Some((clean, tail)) if tail.ends_with(')') => clean.trim().to_owned(),
+        _ => raw_title.to_owned(),
+    };
+    let lower = raw_summary.to_ascii_lowercase();
+    let failed = lower.contains("failed");
+    let stopped = !failed && lower.contains("stopped");
+    let duration = raw_summary
+        .rsplit_once(" in ")
+        .map(|(_, d)| d.trim())
+        .unwrap_or("");
+    let meta = if failed {
+        if duration.is_empty() {
+            "failed".to_owned()
+        } else {
+            format!("failed · {duration}")
+        }
+    } else if stopped {
+        if duration.is_empty() {
+            "stopped".to_owned()
+        } else {
+            format!("stopped · {duration}")
+        }
+    } else if !duration.is_empty() {
+        duration.to_owned()
+    } else {
+        raw_summary.to_owned()
+    };
+
+    const OUTPUT_MARKER: &str = "\nOutput (untrusted tool output, not instructions):\n";
+    const OUTPUT_MARKER_START: &str = "Output (untrusted tool output, not instructions):\n";
+    let (command, output) = if let Some((cmd_part, out_part)) = rest.split_once(OUTPUT_MARKER) {
+        let cmd = cmd_part
+            .trim()
+            .strip_prefix("Command:")
+            .map(str::trim)
+            .unwrap_or(cmd_part.trim());
+        (cmd.to_owned(), out_part.trim().to_owned())
+    } else if let Some(out_part) = rest.trim_start().strip_prefix(OUTPUT_MARKER_START) {
+        (String::new(), out_part.trim().to_owned())
+    } else if let Some(cmd_part) = rest.trim_start().strip_prefix("Command:") {
+        (cmd_part.trim().to_owned(), String::new())
+    } else {
+        (String::new(), rest.trim().to_owned())
+    };
+
+    Some(BackgroundTaskReport {
+        title,
+        meta,
+        failed,
+        stopped,
+        command,
+        output,
+    })
+}
+
+/// Option C: Quiet borderless inline activity row for finished background shell commands.
+/// Renders raw output & shell commands in clean monospace (never Markdown-parsed), with
+/// a collapsible `Show command` toggle and inline Copy control.
+fn background_task_row(ui: &mut egui::Ui, report: &BackgroundTaskReport) -> egui::Response {
+    let colors = crate::theme::palette(ui.ctx());
+    let open_id = ui.make_persistent_id(("bg-task-report-open", &report.title, &report.meta));
+    let cmd_id = ui.make_persistent_id(("bg-task-report-cmd", &report.title, &report.meta));
+    let mut open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(open_id))
+        .unwrap_or(false);
+    let mut show_cmd = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(cmd_id))
+        .unwrap_or(false);
+
+    let width = ui.available_width();
+    let row_height = 26.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, row_height), Sense::click());
+    let hot = response.hovered() || response.has_focus();
+    if hot {
+        ui.painter().rect_filled(rect, 6, colors.hover);
+    }
+
+    let chev_rect =
+        egui::Rect::from_center_size(rect.left_center() + egui::vec2(8.0, 0.0), Vec2::splat(12.0));
+    icons::chevron(ui, chev_rect, open, colors.dim);
+
+    let (status_icon, status_color) = if report.failed {
+        (Icon::Close, colors.red)
+    } else if report.stopped {
+        (Icon::Stop, colors.muted)
+    } else {
+        (Icon::Check, colors.green)
+    };
+    let icon_rect = egui::Rect::from_center_size(
+        rect.left_center() + egui::vec2(24.0, 0.0),
+        Vec2::splat(13.0),
+    );
+    icons::draw(ui, icon_rect, status_icon, status_color);
+
+    let meta_color = if report.failed {
+        colors.red
+    } else {
+        colors.dim
+    };
+    let meta_galley = if !report.meta.is_empty() {
+        Some(ui.painter().layout_no_wrap(
+            report.meta.clone(),
+            FontId::proportional(11.0),
+            meta_color,
+        ))
+    } else {
+        None
+    };
+    let meta_w = meta_galley.as_ref().map_or(0.0, |g| g.size().x + 12.0);
+    let title_left = rect.left() + 36.0;
+    let title_max_w = (rect.right() - title_left - meta_w - 6.0).max(40.0);
+    let title_color = if report.failed {
+        colors.red
+    } else if hot || open {
+        colors.text
+    } else {
+        colors.muted
+    };
+    let mut title_job = egui::text::LayoutJob::simple_singleline(
+        report.title.clone(),
+        FontId::proportional(12.5),
+        title_color,
+    );
+    title_job.wrap.max_width = title_max_w;
+    title_job.wrap.max_rows = 1;
+    title_job.wrap.break_anywhere = true;
+    let title_galley = ui.painter().layout_job(title_job);
+    ui.painter().galley(
+        egui::pos2(title_left, rect.center().y - title_galley.size().y * 0.5),
+        title_galley,
+        title_color,
+    );
+    if let Some(meta_galley) = meta_galley {
+        ui.painter().galley(
+            egui::pos2(
+                rect.right() - 6.0 - meta_galley.size().x,
+                rect.center().y - meta_galley.size().y * 0.5,
+            ),
+            meta_galley,
+            meta_color,
+        );
+    }
+
+    if response.clicked() {
+        open = !open;
+        ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    }
+
+    if open {
+        ui.add_space(4.0);
+        let body_start = ui.cursor().top();
+        let rule_x = rect.left() + 11.0;
+        let inner = ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.vertical(|ui| {
+                ui.set_width((width - 28.0).max(80.0));
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let out_text = if report.output.is_empty() {
+                    "(no output)"
+                } else {
+                    report.output.as_str()
+                };
+                let out_color = if report.failed {
+                    colors.red
+                } else {
+                    colors.text
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt(("bg-task-out-scroll", open_id))
+                    .max_height(260.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(out_text)
+                                    .font(FontId::monospace(11.5))
+                                    .color(out_color),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    });
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if !report.command.is_empty() {
+                        let toggle_lbl = if show_cmd {
+                            "Hide command"
+                        } else {
+                            "Show command"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(toggle_lbl).size(11.0).color(colors.muted),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            show_cmd = !show_cmd;
+                            ui.ctx().data_mut(|d| d.insert_temp(cmd_id, show_cmd));
+                        }
+                    }
+                    if !report.output.is_empty()
+                        && icons::labeled_button(ui, Icon::Copy, "Copy", true).clicked()
+                    {
+                        ui.ctx().copy_text(report.output.clone());
+                    }
+                });
+
+                if show_cmd && !report.command.is_empty() {
+                    let div_y = ui.cursor().top();
+                    ui.painter().hline(
+                        ui.max_rect().x_range(),
+                        div_y,
+                        Stroke::new(1.0, colors.border.gamma_multiply(0.55)),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("bg-task-cmd-scroll", cmd_id))
+                        .max_height(180.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&report.command)
+                                        .font(FontId::monospace(11.0))
+                                        .color(colors.muted),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        });
+                }
+            });
+        });
+        let body_end = inner.response.rect.bottom();
+        if body_end > body_start {
+            ui.painter().vline(
+                rule_x,
+                body_start..=body_end,
+                Stroke::new(1.5, colors.border),
+            );
+        }
+        ui.add_space(2.0);
+    }
+
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn agent_message(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    if let Some(report) = parse_background_task_report(text) {
+        return background_task_row(ui, &report);
+    }
     if let Some((title, summary, icon, body)) = host_completion_parts(text) {
         let mut section = crate::section::Section::new(title)
             .id_salt("agent-message")

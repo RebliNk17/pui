@@ -118,6 +118,16 @@ pub fn build_profile(
     build_profile_with_ssh_key(workspace, mode, tmpdir, home, None)
 }
 
+const MACOS_TCC_HOME_DIRS: &[&str] = &[
+    "Pictures",
+    "Music",
+    "Movies",
+    "Library/Calendars",
+    "Library/Contacts",
+    "Library/Mail",
+    "Library/Messages",
+];
+
 pub fn build_profile_with_ssh_key(
     workspace: &Path,
     mode: Mode,
@@ -160,6 +170,14 @@ pub fn build_profile_with_ssh_key(
         for file in SENSITIVE_HOME_FILES {
             let target = canonicalize_path(&canon_home.join(file));
             out.push_str(&format!("  (literal \"{}\")\n", sb_path(&target)));
+        }
+        // Block macOS personal media/PIM folders unless the workspace itself lives inside them,
+        // preventing child processes from triggering Photos / Apple Music / Contacts TCC popups.
+        for dir in MACOS_TCC_HOME_DIRS {
+            let target = canonicalize_path(&canon_home.join(dir));
+            if !canon_workspace.starts_with(&target) {
+                out.push_str(&format!("  (subpath \"{}\")\n", sb_path(&target)));
+            }
         }
         out.push_str(")\n");
 

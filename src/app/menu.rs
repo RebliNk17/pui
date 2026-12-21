@@ -450,12 +450,6 @@ impl Pui {
                     Command::Automation,
                     state.automation,
                 ),
-                (
-                    "Settings",
-                    Icon::Settings,
-                    Command::Settings,
-                    self.settings_open,
-                ),
             ] {
                 if command == Command::Automation && !self.prefs.sidebar_view.scheduled {
                     continue;

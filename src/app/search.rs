@@ -14,6 +14,7 @@ mod index;
 mod tests;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
 pub(super) enum Scope {
     #[default]
     All,
@@ -22,6 +23,7 @@ pub(super) enum Scope {
     Settings,
     Files,
 }
+#[allow(dead_code)]
 impl Scope {
     const ALL: [Self; 5] = [
         Self::All,
@@ -575,35 +577,26 @@ impl Pui {
         self.refresh_search(ctx);
         let mut activate = None;
         let mut close = false;
-        let response = prompt_ui::modal(ctx, egui::Id::new("spotlight-search"), 560.0, |ui| {
+        let response = prompt_ui::modal(ctx, egui::Id::new("spotlight-search"), 580.0, |ui| {
             let colors = theme::palette(ctx);
-            close |= prompt_ui::close(ui);
-            prompt_ui::heading(
-                ui,
-                if self.spotlight.scope == Scope::Files {
-                    "Quick Open"
-                } else {
-                    "Search"
-                },
-                "",
-            );
-            ui.add_space(4.0);
             // Reserve navigation keys before TextEdit can treat them as caret
             // movement or submit them to a previously focused control.
             let up = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
             let down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
             let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            // Input IS the header (native macOS Spotlight style — no redundant "Search" title or Close button).
             ui.horizontal(|ui| {
                 icons::inline(ui, Icon::Search, colors.muted);
-                let width = ui.available_width();
+                let esc_w = 34.0;
+                let width = (ui.available_width() - esc_w).max(80.0);
                 let input = ui.add_sized(
-                    [width, 32.0],
+                    [width, 34.0],
                     egui::TextEdit::singleline(&mut self.search)
                         .id(egui::Id::new("spotlight-query"))
                         .hint_text(if self.spotlight.scope == Scope::Files {
-                            "Filename or path initials, optionally :line"
+                            "Quick open filename or path initials, optionally :line"
                         } else {
-                            "Search everything…"
+                            "Search chats, messages, settings, files…"
                         })
                         .char_limit(256)
                         .font(FontId::proportional(15.0))
@@ -618,18 +611,41 @@ impl Pui {
                     self.spotlight.selected = 0;
                     self.refresh_search(ctx);
                 }
-            });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for scope in Scope::ALL {
-                    if theme::choice(ui, self.spotlight.scope == scope, scope.label()).clicked() {
-                        self.spotlight.scope = scope;
-                        self.spotlight.selected = 0;
-                        self.refresh_search(ctx);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (rect, esc) = ui.allocate_exact_size(Vec2::new(34.0, 22.0), Sense::click());
+                    if esc.hovered() {
+                        ui.painter().rect_filled(rect, 5, colors.hover);
                     }
-                }
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "ESC",
+                        FontId::proportional(10.5),
+                        if esc.hovered() {
+                            colors.text
+                        } else {
+                            colors.dim
+                        },
+                    );
+                    if esc
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Close (Esc)")
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
             });
+            // Hairline flush divider right under the search header.
+            let sep_y = ui.cursor().top();
+            ui.painter().line_segment(
+                [
+                    egui::pos2(ui.cursor().left(), sep_y),
+                    egui::pos2(ui.cursor().left() + ui.available_width(), sep_y),
+                ],
+                Stroke::new(1.0, colors.border),
+            );
+            ui.add_space(1.0);
             let mut moved = false;
             if prompt_ui::keyboard_available(ui) {
                 for (pressed, forward) in [(down, true), (up, false)] {
@@ -644,7 +660,11 @@ impl Pui {
                     activate = self.spotlight.hits.get(self.spotlight.selected).cloned();
                 }
             }
-            let max_height = (ctx.screen_rect().height() - 310.0).clamp(70.0, 330.0);
+            let max_height = (ctx.screen_rect().height() - 260.0).clamp(110.0, 360.0);
+            let viewport_top = ui.cursor().top();
+            let viewport_left = ui.cursor().left();
+            let viewport_width = ui.available_width();
+            let mut sticky_group: Option<&'static str> = None;
             egui::ScrollArea::vertical()
                 .id_salt("spotlight-results")
                 .max_height(max_height)
@@ -652,6 +672,7 @@ impl Pui {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     if self.spotlight.hits.is_empty() {
+                        ui.add_space(10.0);
                         ui.add(
                             egui::Label::new(theme::small(
                                 ui,
@@ -671,8 +692,33 @@ impl Pui {
                             ))
                             .wrap(),
                         );
+                        ui.add_space(6.0);
                     }
+                    let mut last_kind: Option<Kind> = None;
                     for (index, hit) in self.spotlight.hits.iter().enumerate() {
+                        if last_kind != Some(hit.kind) {
+                            last_kind = Some(hit.kind);
+                            let group_label = match hit.kind {
+                                Kind::Chat => "CHATS",
+                                Kind::Message => "MESSAGES",
+                                Kind::Setting => "SETTINGS",
+                                Kind::File => "FILES",
+                            };
+                            let (hdr_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 24.0),
+                                Sense::hover(),
+                            );
+                            if hdr_rect.top() <= viewport_top + 1.0 {
+                                sticky_group = Some(group_label);
+                            }
+                            ui.painter().text(
+                                egui::pos2(hdr_rect.left() + 8.0, hdr_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                group_label,
+                                FontId::new(10.0, egui::FontFamily::Name("body-bold".into())),
+                                colors.dim,
+                            );
+                        }
                         let selected = self.spotlight.selected == index;
                         let response = result_row(ui, hit, selected);
                         #[cfg(test)]
@@ -694,6 +740,25 @@ impl Pui {
                         }
                     }
                 });
+            // Paint flush opaque sticky section header at viewport_top (zero text bleed-through!).
+            if let Some(group_label) = sticky_group {
+                let sticky_rect = egui::Rect::from_min_size(
+                    egui::pos2(viewport_left, viewport_top),
+                    Vec2::new(viewport_width, 24.0),
+                );
+                ui.painter().rect_filled(sticky_rect, 0, colors.sidebar);
+                ui.painter().line_segment(
+                    [sticky_rect.left_bottom(), sticky_rect.right_bottom()],
+                    Stroke::new(1.0, colors.border),
+                );
+                ui.painter().text(
+                    egui::pos2(sticky_rect.left() + 8.0, sticky_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    group_label,
+                    FontId::new(10.0, egui::FontFamily::Name("body-bold".into())),
+                    colors.dim,
+                );
+            }
             if self.spotlight.scope == Scope::Files {
                 ui.add(
                     egui::Label::new(theme::small(
@@ -715,15 +780,32 @@ impl Pui {
             if let Some(notice) = &self.spotlight.notice {
                 ui.add(egui::Label::new(theme::small(ui, notice)).wrap());
             }
-            ui.separator();
-            prompt_ui::footer(ui, |ui| {
-                if prompt_ui::button(ui, "Close", prompt_ui::Button::Secondary, true).clicked() {
-                    close = true;
-                }
-                ui.add(
-                    egui::Label::new(theme::small(ui, "↑ ↓ select · Enter open · Esc close"))
-                        .truncate(),
-                );
+            ui.add_space(4.0);
+            let foot_y = ui.cursor().top();
+            ui.painter().line_segment(
+                [
+                    egui::pos2(ui.cursor().left(), foot_y),
+                    egui::pos2(ui.cursor().left() + ui.available_width(), foot_y),
+                ],
+                Stroke::new(1.0, colors.border),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::small(
+                    ui,
+                    format!(
+                        "{} {}",
+                        self.spotlight.hits.len(),
+                        if self.spotlight.hits.len() == 1 {
+                            "result"
+                        } else {
+                            "results"
+                        }
+                    ),
+                ));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(theme::small(ui, "↑ ↓ select · Enter open · Esc close"));
+                });
             });
         });
         if response.should_close() || close {
