@@ -243,8 +243,9 @@ fn read_session(path: &Path, modified: SystemTime) -> Option<Session> {
                 })
             });
         }
-        if initial_title.is_none() {
-            initial_title = stored_initial_title(&entry);
+        // The generated title follows its placeholder in the same file.
+        if initial_title.is_none() || entry["data"]["generated"] == true {
+            initial_title = stored_initial_title(&entry).or(initial_title);
         }
         if parent.is_none() {
             parent = stored_parent(&entry);
@@ -905,6 +906,17 @@ mod tests {
             serde_json::json!({"type":"session_info","name":"Wrong generated name"}),
         ]);
         assert_eq!(session.title, "Fix Hebrew sidebar");
+    }
+    #[test]
+    fn stored_generated_title_replaces_its_placeholder() {
+        let marker = |title: &str, generated: bool| serde_json::json!({"type":"custom","customType":"pui.initial-title.v1","data":{"version":1,"title":title,"sessionId":"first","initialRequest":"a".repeat(64),"generated":generated}});
+        let session = fixture(&[
+            marker("The session naming is not working", false),
+            serde_json::json!({"type":"message","message":{"role":"user","content":"The session naming is not working well"}}),
+            marker("Session naming quality", true),
+            marker("Later placeholder", false),
+        ]);
+        assert_eq!(session.title, "Session naming quality");
     }
     #[test]
     fn project_subfolders_resolve_to_repository_folder() {

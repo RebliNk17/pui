@@ -190,3 +190,39 @@ fn reused_switch_clears_initial_request_and_id_before_late_metadata_and_reconnec
         Some("Target original title")
     );
 }
+
+#[test]
+fn generated_title_replaces_the_pinned_placeholder_but_never_a_manual_rename() {
+    let mut app = app();
+    let path = PathBuf::from("/fixture/first.jsonl");
+    app.state = state(path.to_str().unwrap(), "");
+    app.state.session_id = Some("first-id".into());
+    app.state.title_request = Some("a".repeat(64));
+    app.sessions = vec![saved(path.to_str().unwrap(), "New conversation")];
+    let status = |title: &str, generated: bool| {
+        let data = json!({"version":1,"sessionFile":"/fixture/first.jsonl","sessionId":"first-id","title":title,"initialRequest":"a".repeat(64),"generated":generated});
+        json!({"type":"extension_ui_request","method":"setStatus","statusKey":"pui-initial-title","statusText":data.to_string()})
+    };
+    app.state
+        .apply(status("The session naming is not working", false));
+    app.update_session_title();
+    assert_eq!(
+        app.prefs.chats[&path].initial_title.as_deref(),
+        Some("The session naming is not working")
+    );
+    app.state.apply(status("Session naming quality", true));
+    app.update_session_title();
+    app.refresh_session_titles();
+    assert_eq!(
+        app.prefs.chats[&path].initial_title.as_deref(),
+        Some("Session naming quality")
+    );
+    assert_eq!(app.sessions[0].title, "Session naming quality");
+    assert_eq!(
+        app.session_title(&app.sessions[0]),
+        "Session naming quality"
+    );
+    app.prefs.chats.get_mut(&path).unwrap().title = Some("My name".into());
+    app.update_session_title();
+    assert_eq!(app.session_title(&app.sessions[0]), "My name");
+}

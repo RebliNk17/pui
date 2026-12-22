@@ -596,6 +596,7 @@ impl Pui {
                     session_file: record.path.display().to_string(),
                     title: record.name.clone(),
                     initial_request: None,
+                    generated: false,
                 }),
                 ..Default::default()
             };

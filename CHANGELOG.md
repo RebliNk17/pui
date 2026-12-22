@@ -5,6 +5,10 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ## [Unreleased]
 
+### Changed
+
+- **Chat names:** new chats now get a short generated title instead of the opening words of the first message. Those words show for a moment while a small model from the chat's own provider writes the title in the background; renames always win.
+
 ## [1.1.1] - 2026-11-24
 
 ### Changed
