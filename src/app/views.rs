@@ -231,7 +231,17 @@ impl Pui {
                         bottom: 12,
                     }),
             )
-            .show(ctx, |ui| self.inspector_contents(ui));
+            .show(ctx, |ui| {
+                // Only dragging the edge may resize this pane, never its contents.
+                let rect = ui.available_rect_before_wrap();
+                let mut contents = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                self.inspector_contents(&mut contents);
+                ui.advance_cursor_after_rect(rect);
+            });
     }
 
     pub(super) fn inspector_contents(&mut self, ui: &mut egui::Ui) {

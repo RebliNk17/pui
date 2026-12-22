@@ -158,7 +158,9 @@ pub fn stack_actions<'a>(
         let drag_layer = egui::LayerId::new(egui::Order::Tooltip, id);
         let layer = if dragging { drag_layer } else { ui.layer_id() };
         let source = ui.scope_builder(egui::UiBuilder::new().id_salt(card).layer_id(layer), |ui| {
-            let inner_w = (width - 20.0).max(40.0);
+            // 10px padding and a 1px border on each side. Missing the border made every card 2px
+            // wider than the last, until the stack pushed the whole pane wider on each repaint.
+            let inner_w = (width - 22.0).max(40.0);
             let frame = egui::Frame::new()
                 .fill(colors.surface)
                 .stroke(Stroke::new(
@@ -182,7 +184,7 @@ pub fn stack_actions<'a>(
                     let gear = button.is_none() && !collapsed && card == Card::Connectors;
                     let grip_width = 18.0;
                     let button_width = 44.0;
-                    let gear_width = 22.0;
+                    let gear_width = ui.spacing().interact_size.y;
                     let spacing_x = ui.spacing().item_spacing.x;
                     let label_width = (ui.available_width()
                         - grip_width
@@ -410,9 +412,8 @@ pub fn stack_actions<'a>(
                 });
                 if !collapsed {
                     ui.add_space(4.0);
-                    let inner_width = (width - 20.0).max(40.0);
-                    ui.set_width(inner_width);
-                    ui.set_max_width(inner_width);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
                     contents(ui, card);
                 }
             });
@@ -822,6 +823,45 @@ mod tests {
             Card::Environment,
             "drag should move Environment below another card"
         );
+    }
+    #[test]
+    fn many_cards_never_widen_a_side_panel_while_it_repaints() {
+        for collapsed in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut layout = CardLayout::default();
+            layout.hidden.clear();
+            if collapsed {
+                layout.collapsed.extend(Card::ALL);
+            }
+            let mut widths = vec![];
+            for _ in 0..30 {
+                let _ = ctx.run(Default::default(), |ctx| {
+                    let panel = egui::SidePanel::right("details-growth")
+                        .default_width(300.0)
+                        .width_range(220.0..=600.0)
+                        .show(ctx, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width() - 12.0);
+                                    stack(
+                                        ui,
+                                        &mut layout,
+                                        |_| "1".into(),
+                                        None,
+                                        None,
+                                        |ui, _| {
+                                            detail(ui, "Branch", "a-long-branch-name-that-is-cut");
+                                        },
+                                    );
+                                });
+                        });
+                    widths.push(panel.response.rect.width());
+                });
+            }
+            assert!(widths.iter().all(|w| *w == widths[0]), "{widths:?}");
+        }
     }
     #[test]
     fn collapsed_summary_shares_the_title_row_with_the_header_action() {
