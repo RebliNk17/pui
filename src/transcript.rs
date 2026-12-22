@@ -681,6 +681,12 @@ impl Transcript {
         }
         if let Some(jump) = self.jump.take() {
             area = area.vertical_scroll_offset(jump).stick_to_bottom(false);
+        } else if self.viewport > 0.0
+            && self.viewport != content.height()
+            && self.total - self.viewport - self.scroll < 1.0
+        {
+            // egui re-sticks a frame late. Follow a resizing composer in the same frame.
+            area = area.vertical_scroll_offset((self.total - content.height()).max(0.0));
         }
         self.rendered = 0;
         let mut markers = Vec::new();

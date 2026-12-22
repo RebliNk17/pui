@@ -1,6 +1,7 @@
 //! Per-turn UX surfaces above the composer: live plan strip, wrap-up next-step
 //! box, and inline session proposal cards. Presentation follows Quiet Mac
 //! primitives in `prompt_ui`.
+mod plan_strip;
 use super::*;
 use std::collections::HashSet;
 
@@ -40,6 +41,7 @@ pub(super) struct TurnPlan {
     pub(super) title: Option<String>,
     pub(super) steps: Vec<PlanStep>,
     pub(super) expanded: bool,
+    pub(super) finished_open: bool,
 }
 
 impl TurnPlan {
@@ -179,6 +181,7 @@ fn preview_brief(brief: &str, max_chars: usize) -> String {
 enum TurnUxAction {
     None,
     TogglePlan,
+    ToggleFinished,
     DismissWrapUp,
     WrapUpReply(usize),
     StartProposal(String),
@@ -240,10 +243,12 @@ impl Pui {
                 }
                 let turn_ux = self.turn_ux_for_mut(source);
                 let expanded = turn_ux.plan.as_ref().is_some_and(|p| p.expanded);
+                let finished_open = turn_ux.plan.as_ref().is_some_and(|p| p.finished_open);
                 let plan = TurnPlan {
                     title,
                     steps,
                     expanded,
+                    finished_open,
                 };
                 let (completed, total) = plan.counts();
                 turn_ux.plan = Some(plan);
@@ -459,6 +464,7 @@ impl Pui {
                 },
             ],
             expanded: true,
+            finished_open: false,
         });
         self.turn_ux.wrap_up = Some(WrapUpBox {
             recap: "Added OS-level macOS Seatbelt sandboxing (Standard & Strict modes) for both foreground bash and background shell commands, plus kernel enforcement tests. Local commits are ready on master.".into(),
@@ -532,6 +538,17 @@ impl Pui {
         self.state.transcript_revision += 1;
     }
 
+    /// Call right before laying out the bottom panel that contains `turn_ux_strip`.
+    pub(super) fn prepare_turn_ux(&self, ui: &egui::Ui, panel: egui::Id) {
+        plan_strip::prepare(
+            ui.ctx(),
+            self.turn_ux.plan.as_ref(),
+            &self.agents.active,
+            panel,
+            ui.available_height(),
+        );
+    }
+
     pub(super) fn turn_ux_strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if !self.turn_ux.has_visible_content() {
             return;
@@ -547,8 +564,10 @@ impl Pui {
         let mut action = TurnUxAction::None;
 
         if let Some(plan) = &self.turn_ux.plan {
-            if render_plan_strip(ui, plan) {
-                action = TurnUxAction::TogglePlan;
+            match plan_strip::show(ui, plan, &self.agents.active) {
+                Some(plan_strip::Click::Plan) => action = TurnUxAction::TogglePlan,
+                Some(plan_strip::Click::Finished) => action = TurnUxAction::ToggleFinished,
+                None => {}
             }
             ui.add_space(6.0);
         }
@@ -626,6 +645,11 @@ impl Pui {
             TurnUxAction::TogglePlan => {
                 if let Some(plan) = &mut self.turn_ux.plan {
                     plan.expanded = !plan.expanded;
+                }
+            }
+            TurnUxAction::ToggleFinished => {
+                if let Some(plan) = &mut self.turn_ux.plan {
+                    plan.finished_open = !plan.finished_open;
                 }
             }
             TurnUxAction::DismissWrapUp => {
@@ -723,203 +747,6 @@ impl Pui {
             }
         }
     }
-}
-
-fn draw_step_indicator(ui: &mut egui::Ui, status: StepStatus, colors: &theme::Palette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-    match status {
-        StepStatus::Completed => {
-            icons::draw(ui, rect.shrink(1.0), Icon::Check, colors.green);
-        }
-        StepStatus::InProgress => {
-            ui.painter()
-                .circle_filled(rect.center(), 3.8, colors.accent);
-        }
-        StepStatus::Blocked => {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "!",
-                FontId::proportional(11.5),
-                colors.red,
-            );
-        }
-        StepStatus::Pending => {
-            ui.painter()
-                .circle_stroke(rect.center(), 3.6, Stroke::new(1.2_f32, colors.dim));
-        }
-    }
-}
-
-fn render_plan_strip(ui: &mut egui::Ui, plan: &TurnPlan) -> bool {
-    let colors = theme::palette(ui.ctx());
-    let (done, total) = plan.counts();
-    let all_done = plan.all_completed();
-    let active = plan.active_step();
-    let mut toggled = false;
-
-    egui::Frame::new()
-        .fill(colors.sidebar)
-        .stroke(Stroke::new(1.0_f32, colors.border.linear_multiply(0.75)))
-        .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let narrow = ui.available_width() < 380.0;
-            let header =
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .id_salt("turn-ux-plan-header")
-                        .sense(Sense::click()),
-                    |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
-                            let right_reserve = if narrow { 46.0 } else { 98.0 };
-                            let label_w = (ui.available_width() - right_reserve - 20.0).max(48.0);
-                            draw_step_indicator(
-                                ui,
-                                if all_done {
-                                    StepStatus::Completed
-                                } else {
-                                    active.map(|s| s.status).unwrap_or(StepStatus::Pending)
-                                },
-                                colors,
-                            );
-                            let summary = if all_done {
-                                plan.title.as_deref().unwrap_or("Plan completed").to_owned()
-                            } else if let Some(step) = active {
-                                step.label.clone()
-                            } else {
-                                plan.title.clone().unwrap_or_else(|| "Plan".into())
-                            };
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(label_w, 18.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new(summary).size(11.5).color(
-                                            if all_done { colors.muted } else { colors.text },
-                                        ))
-                                        .truncate(),
-                                    );
-                                },
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (chev_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                                icons::chevron(ui, chev_rect, plan.expanded, colors.muted);
-                                if !narrow {
-                                    let bar_w =
-                                        40.0_f32.min((ui.available_width() - 36.0).max(20.0));
-                                    let (bar_rect, _) = ui
-                                        .allocate_exact_size(Vec2::new(bar_w, 3.5), Sense::hover());
-                                    ui.painter().rect_filled(bar_rect, 2, colors.border);
-                                    if total > 0 && done > 0 {
-                                        let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
-                                        let fill_rect = egui::Rect::from_min_size(
-                                            bar_rect.min,
-                                            Vec2::new(
-                                                (bar_rect.width() * frac).max(3.0),
-                                                bar_rect.height(),
-                                            ),
-                                        );
-                                        ui.painter().rect_filled(
-                                            fill_rect,
-                                            2,
-                                            if all_done {
-                                                colors.green
-                                            } else {
-                                                colors.accent
-                                            },
-                                        );
-                                    }
-                                }
-                                ui.label(
-                                    RichText::new(format!("{done}/{total}"))
-                                        .size(11.0)
-                                        .color(colors.muted),
-                                );
-                            });
-                        });
-                    },
-                );
-            let resp = header
-                .response
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            resp.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::Button,
-                    true,
-                    if plan.expanded {
-                        "Collapse plan"
-                    } else {
-                        "Expand plan"
-                    },
-                )
-            });
-            if resp.clicked() {
-                toggled = true;
-            }
-
-            let open_t = ui.ctx().animate_bool_with_time_and_easing(
-                egui::Id::new("turn-ux-plan-anim"),
-                plan.expanded,
-                0.22,
-                egui::emath::easing::cubic_out,
-            );
-            if open_t > 0.01 {
-                ui.add_space(5.0 * open_t);
-                let (sep, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(sep, 0, colors.border.gamma_multiply(open_t));
-                ui.add_space(5.0 * open_t);
-                let est_full_h = ((plan.steps.len() as f32) * 24.0
-                    + if plan.title.is_some() { 24.0 } else { 0.0 }
-                    + 6.0)
-                    .min(190.0);
-                let animated_h = (est_full_h * open_t).max(1.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("turn-ux-plan-steps")
-                    .max_height(animated_h)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if let Some(title) = &plan.title {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(title).size(11.5).strong().color(colors.muted),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(4.0);
-                        }
-                        ui.spacing_mut().item_spacing.y = 5.0;
-                        for step in &plan.steps {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 7.0;
-                                draw_step_indicator(ui, step.status, colors);
-                                let text = match step.status {
-                                    StepStatus::InProgress => RichText::new(&step.label)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(colors.text),
-                                    StepStatus::Completed => {
-                                        RichText::new(&step.label).size(12.0).color(colors.muted)
-                                    }
-                                    StepStatus::Blocked => {
-                                        RichText::new(&step.label).size(12.0).color(colors.red)
-                                    }
-                                    StepStatus::Pending => {
-                                        RichText::new(&step.label).size(12.0).color(colors.muted)
-                                    }
-                                };
-                                ui.add(egui::Label::new(text).wrap());
-                            });
-                        }
-                    });
-            }
-        });
-    toggled
 }
 
 enum WrapUpEvent {
@@ -1711,6 +1538,105 @@ mod tests {
     }
 
     #[test]
+    fn plan_opens_on_the_current_step_and_the_composer_never_moves() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = test_app(&ctx);
+        let source = app.agents.active.clone();
+        app.agent_control(
+            &source,
+            &json!({
+                "action": "turn_update_plan",
+                "title": "Ship it",
+                "steps": [
+                    { "id": "a", "label": "First done", "status": "completed" },
+                    { "id": "b", "label": "Second done", "status": "completed" },
+                    { "id": "c", "label": "Working on it", "status": "in_progress" },
+                    { "id": "d", "label": "Coming next", "status": "pending" }
+                ]
+            }),
+        )
+        .unwrap();
+        let size = Vec2::new(900.0, 700.0);
+        let top = |labels: &[(String, egui::Rect)], needle: &str| {
+            labels
+                .iter()
+                .filter(|(text, _)| text == needle)
+                .map(|(_, rect)| rect.top())
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        for _ in 0..4 {
+            render_frame(&ctx, &mut app, size, vec![]);
+        }
+        let composer = |ctx: &egui::Context| {
+            ctx.read_response(composer_text::widget_id(ctx, "composer"))
+                .unwrap()
+                .rect
+                .top()
+        };
+        let panel = || {
+            egui::containers::panel::PanelState::load(&ctx, egui::Id::new("composer-v2"))
+                .unwrap()
+                .rect
+        };
+        app.state.messages = (0..40)
+            .map(|i| Message {
+                role: "user".into(),
+                text: format!("line {i}"),
+                ..Default::default()
+            })
+            .collect();
+        app.state.transcript_revision += 1;
+        for _ in 0..4 {
+            render_frame(&ctx, &mut app, size, vec![]);
+        }
+        let last_message = |labels: &[(String, egui::Rect)]| top(labels, "line 39") - panel().top();
+        let resting = last_message(&render_frame(&ctx, &mut app, size, vec![]));
+        assert!(resting.is_finite());
+        let (still, closed) = (composer(&ctx), panel().height());
+        let mut heights = vec![closed];
+        for finished in [false, true] {
+            let plan = app.turn_ux.plan.as_mut().unwrap();
+            plan.expanded = true;
+            plan.finished_open = finished;
+            for _ in 0..24 {
+                let labels = render_frame(&ctx, &mut app, size, vec![]);
+                assert!((composer(&ctx) - still).abs() < 0.51, "composer moved");
+                assert!(
+                    (last_message(&labels) - resting).abs() < 1.01,
+                    "the chat must move together with the strip"
+                );
+                heights.push(panel().height());
+            }
+        }
+        assert!(
+            heights.windows(2).all(|h| h[1] >= h[0] - 0.01),
+            "{heights:?}"
+        );
+        // Header 38 stays; body is 3 + (current + next + fold) + both finished + 9.
+        assert!((heights[24] - closed - 90.0).abs() < 0.6, "{heights:?}");
+        assert!((heights[48] - closed - 142.0).abs() < 0.6, "{heights:?}");
+        let labels = render_frame(&ctx, &mut app, size, vec![]);
+        let order = ["Working on it", "Coming next", "2 finished", "First done"]
+            .map(|label| top(&labels, label));
+        assert!(
+            order.windows(2).all(|y| (y[1] - y[0] - 26.0).abs() < 1.0),
+            "{order:?}"
+        );
+        // Closing halfway through opening continues from where it is.
+        app.turn_ux.plan.as_mut().unwrap().expanded = false;
+        for _ in 0..4 {
+            render_frame(&ctx, &mut app, size, vec![]);
+        }
+        let halfway = panel().height();
+        assert!(halfway > closed && halfway < heights[48]);
+        app.turn_ux.plan.as_mut().unwrap().expanded = true;
+        render_frame(&ctx, &mut app, size, vec![]);
+        assert!((panel().height() - halfway).abs() < 1.0);
+        assert!((composer(&ctx) - still).abs() < 0.51);
+    }
+
+    #[test]
     fn wrap_up_quick_reply_sends_prompt_and_clears_completed_plan() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
@@ -2015,7 +1941,8 @@ mod tests {
                 let screen = ctx.screen_rect();
                 for needle in [
                     "1/4",
-                    "Inspect RPC bridge",
+                    "1 finished",
+                    "Verify blocked state",
                     "Build Option 1 + fix gap",
                     "Fix bottom gap only first",
                     "Benchmark startup time",

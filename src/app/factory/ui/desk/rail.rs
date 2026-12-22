@@ -12,17 +12,7 @@ pub(super) fn tone(s: TaskState, c: &theme::Palette) -> Color32 {
 }
 
 pub(super) fn allow_motion(ui: &egui::Ui) -> bool {
-    if ui.style().animation_time <= 0. {
-        return false;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        true
-    }
+    ui.style().animation_time > 0. && theme::allow_motion(ui.ctx())
 }
 pub(super) fn status_icon(
     ui: &egui::Ui,

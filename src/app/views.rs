@@ -1095,6 +1095,7 @@ impl Pui {
                             });
                         });
                 }
+                self.prepare_turn_ux(ui, egui::Id::new("composer-v2"));
                 egui::TopBottomPanel::bottom("composer-v2")
                     .show_separator_line(false)
                     .frame(

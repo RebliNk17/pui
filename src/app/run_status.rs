@@ -588,6 +588,8 @@ impl Pui {
             egui::ScrollArea::vertical()
                 .id_salt(("queued-messages-scroll", &path))
                 .max_height(animated_h)
+                // The default minimum of 64 made the drawer jump open.
+                .min_scrolled_height(0.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;

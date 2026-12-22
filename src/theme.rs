@@ -270,6 +270,20 @@ fn install_style(ctx: &egui::Context, mode: Theme, theme: egui::Theme, colors: &
 
 /// Tiny status indicators need more color and area than text in light mode.
 /// Keep dark-mode colors/geometry unchanged and preserve each semantic hue.
+/// False when animations are off or macOS "Reduce motion" is on.
+pub fn allow_motion(ctx: &egui::Context) -> bool {
+    if ctx.style().animation_time <= 0.0 {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
 pub fn status_dot(ui: &egui::Ui, center: egui::Pos2, color: Color32, radius: f32) {
     let colors = palette(ui.ctx());
     let (color, radius) = if ui.ctx().theme() == egui::Theme::Light {
