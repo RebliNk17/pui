@@ -527,11 +527,14 @@ fn toolbar_control(ui: &mut Ui, icon: Icon, tip: &str, selection: Option<bool>) 
             egui::StrokeKind::Inside,
         );
     }
+    let enabled = ui.is_enabled();
     draw(
         ui,
         rect,
         icon,
-        if selected {
+        if !enabled {
+            colors.dim.gamma_multiply(0.45)
+        } else if selected {
             colors.accent
         } else if hot {
             colors.text
@@ -540,17 +543,18 @@ fn toolbar_control(ui: &mut Ui, icon: Icon, tip: &str, selection: Option<bool>) 
         },
     );
     response.widget_info(|| match selection {
-        Some(active) => egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            active,
-            tip,
-        ),
-        None => egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip),
+        Some(active) => {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, active, tip)
+        }
+        None => egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tip),
     });
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
+    if enabled {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip)
+    } else {
+        response
+    }
 }
 
 /// Compact icon + label action with one hit target and no font-symbol fallback.

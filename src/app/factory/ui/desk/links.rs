@@ -106,7 +106,9 @@ impl Pui {
                         icons::button(ui, Icon::Plus, "Connect tasks…")
                     })
                     .inner
-                    .on_disabled_hover_text("Create another task that has not started first.");
+                    .on_disabled_hover_text(
+                        "Create another draft or queued task first to link dependencies.",
+                    );
                 if plus.clicked()
                     && let (Some(source), Some(target)) = (source, target)
                 {
