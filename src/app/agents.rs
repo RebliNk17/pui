@@ -763,7 +763,18 @@ impl Pui {
                     worktree: n.worktree.clone(),
                 })
             });
-        for record in live {
+        for mut record in live {
+            // A parent that was not loaded this run is unknown here, not removed.
+            if record.parent.is_none()
+                && let Some(saved) = retained.get(&record.id)
+                && saved.path == record.path
+                && saved
+                    .parent
+                    .as_ref()
+                    .is_some_and(|parent| !self.agents.nodes.contains_key(parent))
+            {
+                record.parent = saved.parent.clone();
+            }
             retained.insert(record.id.clone(), record);
         }
         retained.into_values().collect()
@@ -3294,6 +3305,9 @@ impl Pui {
                 "get_available_thinking_levels",
             ] {
                 let _ = client.send(protocol::command(kind));
+            if !node.background && node.factory_owner.is_none() {
+                launch.parent_session = self.parent_session_path(parent);
+            }
             }
             if session_path.is_some() {
                 let _ = client.send(protocol::command("get_entries"));

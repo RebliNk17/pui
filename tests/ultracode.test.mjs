@@ -4,7 +4,7 @@ import { readFile, mkdtemp, mkdir, writeFile, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-async function host(readonly = false, taskRole = '') {
+async function host(readonly = false, taskRole = '', sessionManager = undefined) {
   // Only type annotations/import resolution differ from the Pi extension host.
   const { stripTypeScriptTypes } = await import('node:module');
   let raw = await readFile(new URL('../scripts/ultracode.ts', import.meta.url), 'utf8');
@@ -22,10 +22,10 @@ async function host(readonly = false, taskRole = '') {
   }
   const source = stripTypeScriptTypes(raw.replace('import { Type } from "typebox";', 'const Type = new Proxy({}, { get: () => (...args) => ({args}) });'));
   const { default: extension, ULTRACODE_GUIDANCE } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
-  const tools = new Map(), commands = new Map(), events = new Map(), statuses = [], messages = [], requests = [];
+  const tools = new Map(), commands = new Map(), events = new Map(), statuses = [], messages = [], requests = [], entries = [];
   let active=['read', 'bash', 'subagent', 'mcp__agents__spawn_agent'];
-  const pi = {appendEntry:()=>{},getAllTools:()=>[{name:"codemode"}],getActiveTools:()=>active,setActiveTools:tools=>{active=tools;}, registerCommand: (n, v) => commands.set(n, v), registerTool: t => tools.set(t.name, t), on: (n, f) => { const prev=events.get(n); events.set(n, prev ? async (...args) => { const first=await prev(...args); if(n==='before_agent_start' && first?.systemPrompt) args[0]={...args[0],systemPrompt:first.systemPrompt}; return await f(...args) ?? first; } : f); }, sendMessage: (...args) => messages.push(args) };
-  const ctx = { modelRegistry:{getAvailable:()=>[]}, ui: { setStatus: (...args) => statuses.push(args), input: async (...args) => { requests.push(args); return JSON.stringify({ agent_id: 'agent-2' }); } } };
+  const pi = {appendEntry:(...args)=>{entries.push(args)},getAllTools:()=>[{name:"codemode"}],getActiveTools:()=>active,setActiveTools:tools=>{active=tools;}, registerCommand: (n, v) => commands.set(n, v), registerTool: t => tools.set(t.name, t), on: (n, f) => { const prev=events.get(n); events.set(n, prev ? async (...args) => { const first=await prev(...args); if(n==='before_agent_start' && first?.systemPrompt) args[0]={...args[0],systemPrompt:first.systemPrompt}; return await f(...args) ?? first; } : f); }, sendMessage: (...args) => messages.push(args) };
+  const ctx = { ...(sessionManager ? { sessionManager } : {}), modelRegistry:{getAvailable:()=>[]}, ui: { setStatus: (...args) => statuses.push(args), input: async (...args) => { requests.push(args); return JSON.stringify({ agent_id: 'agent-2' }); } } };
   const old = process.env.PUI_AGENT_ACCESS, oldRole = process.env.PUI_TASK_ROLE, oldSettings = process.env.PUI_SETTINGS;
   process.env.PUI_AGENT_ACCESS = readonly ? 'read-only' : 'worktree'; process.env.PUI_TASK_ROLE = taskRole;
   // Hermetic: a host Pui chat's own settings (mode, picker scope) must not leak in.
@@ -38,7 +38,7 @@ async function host(readonly = false, taskRole = '') {
     if (oldRole === undefined) delete process.env.PUI_TASK_ROLE; else process.env.PUI_TASK_ROLE = oldRole;
   }
   await events.get('session_start')({}, ctx);
-  return { tools, commands, events, statuses, messages, requests, ctx, ULTRACODE_GUIDANCE, active: () => active };
+  return { tools, commands, events, statuses, messages, requests, entries, ctx, ULTRACODE_GUIDANCE, active: () => active };
 }
 test('Factory Q&A claims a live nonce and calls only the pinned registry model, without a stage turn or tools', async()=>{
   const h=await host(true), run=h.commands.get('pui-factory-question-v1').handler;
@@ -62,6 +62,17 @@ test('native Settings forwards the classifier override without changing the conv
   assert.equal(h.requests.length,0);assert.equal(h.messages.length,0);
   const prompt=await h.events.get('before_agent_start')({systemPrompt:'base'});
   assert.match(prompt.systemPrompt,/Pui Auto mode/);assert.match(prompt.systemPrompt,/use pui_spawn_agent/);
+});
+test('a new worker records its parent once in its own session, never in a later or existing one', async () => {
+  process.env.PUI_PARENT_SESSION = '/sessions/parent.jsonl';
+  let h; try { h = await host(); } finally { delete process.env.PUI_PARENT_SESSION; }
+  assert.deepEqual(h.entries, [], 'no session manager, nothing recorded');
+  process.env.PUI_PARENT_SESSION = '/sessions/parent.jsonl';
+  const start = async entries => { const x = await host(false, '', { getEntries: () => entries, getBranch: () => [] }); await x.events.get('session_start')({}, x.ctx); return x.entries.filter(([type]) => type === 'pui.parent-session.v1'); };
+  try {
+    assert.deepEqual(await start([]), [['pui.parent-session.v1', { version: 1, parentSession: '/sessions/parent.jsonl' }]]);
+    assert.deepEqual(await start([{ type: 'message' }]), []);
+  } finally { delete process.env.PUI_PARENT_SESSION; }
 });
 test('Ultracode does not silently change model thinking or spawn a team', async () => {
   const h = await host();

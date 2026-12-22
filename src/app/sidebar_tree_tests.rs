@@ -189,6 +189,19 @@ fn fork_parent_metadata_survives_cleanup_and_invalidates_cached_tree() {
 }
 
 #[test]
+fn unloaded_parent_link_is_not_erased_when_saving() {
+    let mut app = fixture();
+    let root = app.agents.active.clone();
+    let child = app.agents.nodes[&root].children[0].clone();
+    app.prefs.agent_tree = app.agent_records();
+    app.agents.nodes.remove(&root);
+    app.agents.nodes.get_mut(&child).unwrap().parent = None;
+    let saved = app.agent_records();
+    let record = saved.iter().find(|r| r.id == child).unwrap();
+    assert_eq!(record.parent.as_deref(), Some(root.as_str()));
+}
+
+#[test]
 fn pinned_and_hidden_descendants_are_reachable_once_without_their_parent() {
     let mut app = fixture();
     let hidden_path = app.sessions[0].path.clone();

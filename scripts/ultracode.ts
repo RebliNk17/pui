@@ -107,6 +107,15 @@ export default function puiExtension(pi: any) {
     const controls = taskRole ? (taskRole==="builder" ? ["pui_run_check"] : []) : readonly ? ["pui_agents", "pui_message_agent", "pui_pr_status"] : orchestrationTools;
     pi.setActiveTools([...new Set([...tools, ...controls, ...(enabled && pi.getAllTools().some((tool: any) => tool.name === "codemode") ? ["codemode"] : [])])]);
   };
+  // Record a new worker's parent in its own session, once: later sessions in this process are not its children.
+  let parentSession = process.env.PUI_PARENT_SESSION;
+  pi.on("session_start", (_event: any, ctx: any) => {
+    const parent = parentSession;
+    parentSession = undefined;
+    const entries = ctx?.sessionManager?.getEntries?.();
+    if (parent && entries && !entries.some((e: any) => e.type === "message" || e.customType === "pui.parent-session.v1"))
+      pi.appendEntry("pui.parent-session.v1", { version: 1, parentSession: parent });
+  });
   pi.on("session_start", (_event: any, ctx: any) => {
     setMode(false);
     announce(ctx);

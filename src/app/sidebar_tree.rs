@@ -185,6 +185,7 @@ fn stamp(app: &Pui) -> u64 {
         }
     }
     app.tasks.parents.hash(&mut h);
+    sessions::parents_revision().hash(&mut h);
     h.finish()
 }
 /// Pull pinned descendants into a dedicated section and expose hidden descendants
@@ -321,8 +322,11 @@ pub(super) fn forest(app: &Pui) -> Vec<Branch> {
         }
         order.push(key.clone());
         rows.insert(key.clone(), row);
-        if let Some(parent_path) = meta.and_then(|meta| meta.parent_session.as_ref()) {
-            let parent_key = session_key(parent_path);
+        if let Some(parent_path) = meta
+            .and_then(|meta| meta.parent_session.clone())
+            .or_else(|| sessions::parent_for(&s.path))
+        {
+            let parent_key = session_key(&parent_path);
             if parent_key != key {
                 parents.insert(key, parent_key);
             }

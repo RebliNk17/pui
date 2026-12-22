@@ -361,6 +361,8 @@ pub struct Launch {
     pub task_role: Option<String>,
     pub settings: Value,
     pub family_notes_dir: Option<PathBuf>,
+    /// Recorded once in a new worker session, so its parent survives without Pui preferences.
+    pub parent_session: Option<PathBuf>,
 }
 
 #[cfg(not(test))]
@@ -409,6 +411,10 @@ fn run(
     } else {
         command.env_remove("PUI_FAMILY_NOTES_DIR");
     }
+    match &launch.parent_session {
+        Some(parent) => command.env("PUI_PARENT_SESSION", parent),
+        None => command.env_remove("PUI_PARENT_SESSION"),
+    };
     if let Some(data) = dirs::data_local_dir() {
         command.env("PUI_CHECKPOINT_DIR", data.join("pui/checkpoints-v1"));
     }
