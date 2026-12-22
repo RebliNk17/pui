@@ -248,6 +248,31 @@ fn fallbacks_json_path() -> Option<PathBuf> {
     agent_dir().map(|dir| dir.join(super::model_editor::FALLBACKS_FILE))
 }
 
+/// Pi 1.11 `models.json` entries this chat-model editor does not represent.
+fn is_non_chat_model(entry: &Value) -> bool {
+    matches!(entry["type"].as_str(), Some("classifier" | "image"))
+}
+
+/// Keep what the endpoint editor does not show: overrides, headers, and classifier/image models.
+fn keep_unedited_provider_fields(entry: &mut Value, existing: &Value) {
+    for key in [
+        "headers",
+        "modelOverrides",
+        "classifierModelOverrides",
+        "imageModelOverrides",
+    ] {
+        if let Some(value) = existing.get(key).filter(|v| v.is_object()) {
+            entry[key] = value.clone();
+        }
+    }
+    if let (Some(models), Some(old)) = (
+        entry["models"].as_array_mut(),
+        existing["models"].as_array(),
+    ) {
+        models.extend(old.iter().filter(|m| is_non_chat_model(m)).cloned());
+    }
+}
+
 fn read_json_object(path: &Path) -> Value {
     std::fs::read_to_string(path)
         .ok()
@@ -1120,7 +1145,7 @@ impl ProvidersManager {
                     let api_key = config["apiKey"].as_str().unwrap_or_default().to_owned();
                     let mut models = Vec::new();
                     if let Some(arr) = config["models"].as_array() {
-                        for m in arr {
+                        for m in arr.iter().filter(|m| !is_non_chat_model(m)) {
                             let Some(mid) = m["id"].as_str() else {
                                 continue;
                             };
@@ -1692,6 +1717,9 @@ impl ProvidersManager {
             root["$schema"] = json!("https://pi.dev/schemas/models.schema.json");
             root["providers"] = json!({});
         }
+        // Read before a rename removes the old entry, so its settings move along.
+        let source_id = self.endpoint.editing_id.as_ref().unwrap_or(&id);
+        let existing_provider = root["providers"].get(source_id).cloned();
         if let Some(old_id) = &self.endpoint.editing_id {
             if old_id != &id {
                 if let Some(map) = root["providers"].as_object_mut() {
@@ -1699,10 +1727,6 @@ impl ProvidersManager {
                 }
             }
         }
-        let existing_overrides = root["providers"][&id]
-            .get("modelOverrides")
-            .cloned()
-            .filter(|v| v.is_object());
         let mut provider_entry = json!({
             "name": name,
             "baseUrl": base_url,
@@ -1710,8 +1734,8 @@ impl ProvidersManager {
             "apiKey": api_key,
             "models": models_json,
         });
-        if let Some(overrides) = existing_overrides {
-            provider_entry["modelOverrides"] = overrides;
+        if let Some(existing) = &existing_provider {
+            keep_unedited_provider_fields(&mut provider_entry, existing);
         }
         root["providers"][&id] = provider_entry;
         write_json_atomic(&path, &root, false)?;
@@ -2862,6 +2886,35 @@ impl Pui {
 mod tests {
     use super::*;
 
+    #[test]
+    fn endpoint_save_keeps_overrides_headers_and_non_chat_models() {
+        let existing = json!({
+            "headers": {"x-team": "a"},
+            "modelOverrides": {"chat": {"name": "Chat"}},
+            "classifierModelOverrides": {"guard": {"name": "Guard"}},
+            "imageModelOverrides": {"paint": {"name": "Paint"}},
+            "models": [
+                {"id": "removed-chat"},
+                {"id": "guard", "type": "classifier", "api": "openai-decisions"},
+                {"id": "paint", "type": "image", "api": "openrouter-images"},
+            ],
+        });
+        let mut entry = json!({"name": "New", "models": [{"id": "chat"}]});
+        keep_unedited_provider_fields(&mut entry, &existing);
+        for key in [
+            "headers",
+            "modelOverrides",
+            "classifierModelOverrides",
+            "imageModelOverrides",
+        ] {
+            assert_eq!(entry[key], existing[key]);
+        }
+        assert_eq!(
+            entry["models"],
+            json!([{"id": "chat"}, existing["models"][1], existing["models"][2]])
+        );
+        assert_eq!(entry["name"], "New");
+    }
     #[test]
     fn parses_openai_and_ollama_model_discovery_payloads() {
         let payload = json!({

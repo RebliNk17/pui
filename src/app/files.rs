@@ -2055,8 +2055,17 @@ fn preview_target(root: &Path, target: &str) -> Result<String, String> {
         dirs::home_dir()
             .ok_or("Cannot resolve home directory.")?
             .join(relative)
+    } else if let Some(stripped) = target.strip_prefix('@') {
+        // Preserve existing literal `@`-prefixed paths (e.g. `@types/global.d.ts`, matching Pi 1.11.0);
+        // otherwise strip a leading `@` mention prefix for backward compatibility.
+        let literal = root.join(target);
+        if literal.exists() {
+            literal
+        } else {
+            root.join(stripped)
+        }
     } else {
-        root.join(target.strip_prefix('@').unwrap_or(target))
+        root.join(target)
     };
     if path.components().any(|part| {
         matches!(part, Component::ParentDir)

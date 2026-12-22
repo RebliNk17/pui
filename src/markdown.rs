@@ -410,16 +410,25 @@ pub fn resolve_local_image(
     {
         return None;
     } else {
-        let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
-        if let Some(rest) = stripped.strip_prefix("~/") {
-            dirs::home_dir()?.join(rest)
-        } else {
-            let candidate = std::path::Path::new(stripped);
-            if candidate.is_absolute() {
-                candidate.to_path_buf()
+        let resolve_candidate = |raw: &str| -> Option<std::path::PathBuf> {
+            if let Some(rest) = raw.strip_prefix("~/") {
+                Some(dirs::home_dir()?.join(rest))
             } else {
-                base?.join(stripped.strip_prefix("./").unwrap_or(stripped))
+                let candidate = std::path::Path::new(raw);
+                if candidate.is_absolute() {
+                    Some(candidate.to_path_buf())
+                } else {
+                    Some(base?.join(raw.strip_prefix("./").unwrap_or(raw)))
+                }
             }
+        };
+        // `@types/x.png` may be a real folder name; otherwise `@` is a mention prefix.
+        let literal = resolve_candidate(trimmed);
+        match trimmed.strip_prefix('@') {
+            Some(stripped) if !literal.as_ref().is_some_and(|p| p.exists()) => {
+                resolve_candidate(stripped)?
+            }
+            _ => literal?,
         }
     };
     crate::media::Attachment::from_local_image(path)
