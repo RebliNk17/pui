@@ -605,46 +605,8 @@ impl Pui {
                     ui.disable();
                     ui.set_opacity(1.);
                 }
-                // Notice / Error banner
-                if let Some(err) = self.factory.error.clone() {
-                    egui::Frame::new()
-                        .fill(colors.red.gamma_multiply(0.12))
-                        .stroke(Stroke::new(1.0_f32, colors.red.gamma_multiply(0.35)))
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&err).size(12.0).color(colors.red));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if action_pill(ui, "Dismiss", colors.red, false, true).clicked()
-                                    {
-                                        self.factory.error = None;
-                                    }
-                                });
-                            });
-                        });
-                    ui.add_space(8.0);
-                } else if let Some(note) = self.factory.notice.clone() {
-                    egui::Frame::new()
-                        .fill(colors.green.gamma_multiply(0.11))
-                        .stroke(Stroke::new(1.0_f32, colors.green.gamma_multiply(0.30)))
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&note).size(12.0).color(colors.green));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if action_pill(ui, "Dismiss", colors.green, false, true)
-                                        .clicked()
-                                    {
-                                        self.factory.notice = None;
-                                    }
-                                });
-                            });
-                        });
-                    ui.add_space(8.0);
-                }
-
+                // Factory notices & errors render in the global floating bottom-right
+                // Sonner toast deck (`self.show_toasts`) with zero top layout shift.
                 if self.factory.tab == FactoryTab::Floor && !self.factory.desk.board {
                     self.task_desk(ui);
                     return;

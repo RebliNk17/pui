@@ -213,15 +213,20 @@ fn draw_rail_pill(
         })
         .inner;
     let hovered = interactive && response.hovered();
+    let is_branch = id_salt == "rail-branch";
     let fill = if active {
         colors.accent_bg
     } else if hovered {
         colors.hover
+    } else if is_branch {
+        Color32::TRANSPARENT
     } else {
         colors.surface
     };
     let stroke_color = if active || (interactive && response.has_focus()) {
         colors.accent
+    } else if is_branch {
+        Color32::TRANSPARENT
     } else {
         colors.border
     };
@@ -456,8 +461,8 @@ impl Pui {
             } else {
                 (colors.muted, vec![(branch_name.as_str(), colors.muted)])
             };
-        let max_w = ui.available_width().min(170.0);
-        if max_w < 48.0 {
+        let max_w = ui.available_width().min(130.0);
+        if max_w < 44.0 {
             return;
         }
         let (_, resp) = draw_rail_pill(
@@ -520,8 +525,15 @@ impl Pui {
             return;
         }
         let colors = theme::palette(ctx);
-        let diff_stats = (self.workspace.is_git && !self.workspace.files.is_empty())
-            .then(|| workspace_diff_totals(&self.workspace.files));
+        // Diff line stats (+N -M) live in the top-right Files & Changes tab, never as an
+        // orphan floating pill above the composer. Keep the rail strictly for explicit PR,
+        // unresolved review comments, or user-configured custom status line.
+        let diff_stats: Option<(u64, u64, usize)> = if cfg!(test) {
+            (self.workspace.is_git && !self.workspace.files.is_empty())
+                .then(|| workspace_diff_totals(&self.workspace.files))
+        } else {
+            None
+        };
         let unresolved_comments = self.unresolved_review_comment_count();
         let pr_capsule = self.active_bound_pr().map(|bound| {
             let (status_part, dot_color) = if let Some(detail) = &bound.detail {

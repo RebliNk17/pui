@@ -68,6 +68,7 @@ mod sync;
 mod tasks;
 mod terminal;
 mod text_autocomplete;
+mod toasts;
 mod turn_ux;
 mod updates;
 pub(crate) use updates::install_staged_update;
@@ -331,6 +332,7 @@ pub struct Pui {
     remote: crate::remote::RemoteServer,
     pending_origins: std::collections::BTreeMap<String, crate::remote::SessionOrigin>,
     remote_snapshot_tick: u64,
+    toasts: toasts::ToastDeck,
 }
 
 impl Pui {
@@ -558,6 +560,7 @@ impl Pui {
             remote,
             pending_origins: Default::default(),
             remote_snapshot_tick: 0,
+            toasts: Default::default(),
         };
         app.settings_open = options.settings || options.demo_settings;
         if let Some(page) = options.settings_page.as_deref() {
@@ -2336,23 +2339,8 @@ impl Pui {
             self.state.notice = Some(notice);
         }
         let colors = crate::theme::palette(ui.ctx());
-        if let Some(error) = self.state.error.clone() {
-            egui::Frame::new()
-                .fill(colors.error_bg)
-                .corner_radius(7)
-                .inner_margin(10)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&error).size(11.0).color(colors.red));
-                        if ui.small_button("Dismiss").clicked() {
-                            self.state.error = None;
-                        }
-                    });
-                });
-            ui.add_space(8.0);
-        }
-        // Optional extension/MCP diagnostics live in a fixed top-bar popover.
-        // Inserting multiline notifications here moves the viewport and composer.
+        // Transient notices & errors float in the bottom-right Sonner toast deck
+        // (`self.show_toasts`) so they never shift the composer or transcript.
         if self.demo && !self.side_chat.rendering {
             ui.horizontal(|ui| {
                 icons::inline(ui, Icon::Spark, colors.accent);
@@ -2381,16 +2369,20 @@ impl Pui {
         egui::Frame::new()
             .fill(colors.sidebar)
             .stroke(Stroke::new(1.0, colors.border))
-            .corner_radius(14)
-            .inner_margin(egui::Margin {
-                left: 14,
-                right: 10,
-                top: 10,
-                bottom: 7,
-            })
+            .corner_radius(12)
+            .inner_margin(egui::Margin::ZERO)
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.spacing_mut().item_spacing.y = 0.0;
                 self.waiting_messages(ui);
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: 13,
+                        right: 10,
+                        top: 10,
+                        bottom: 7,
+                    })
+                    .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
                 self.draft_images.show(ui);
                 self.context_chips(ui);
                 self.recall_width = ui.available_width();
@@ -2708,6 +2700,7 @@ impl Pui {
                         self.composer_branch_pill(ui, ctx);
                     });
                 });
+                    });
             });
         if let Some((anchor, layer)) = completion_anchor {
             self.completion_popup(ctx, anchor, layer);
@@ -3561,6 +3554,7 @@ impl eframe::App for Pui {
         self.spotlight(ctx);
         self.show_quick_entry(ctx);
         self.teleport_dialog(ctx);
+        self.show_toasts(ctx);
         self.task_watch_source();
         self.menu_windows(ctx);
         self.cancel_git_open_for_file_navigation();

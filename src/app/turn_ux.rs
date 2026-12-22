@@ -759,12 +759,13 @@ fn render_plan_strip(ui: &mut egui::Ui, plan: &TurnPlan) -> bool {
     let mut toggled = false;
 
     egui::Frame::new()
-        .fill(colors.surface)
-        .stroke(Stroke::new(1.0_f32, colors.border))
-        .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .fill(colors.sidebar)
+        .stroke(Stroke::new(1.0_f32, colors.border.linear_multiply(0.75)))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let narrow = ui.available_width() < 380.0;
             let header =
                 ui.scope_builder(
                     egui::UiBuilder::new()
@@ -773,8 +774,8 @@ fn render_plan_strip(ui: &mut egui::Ui, plan: &TurnPlan) -> bool {
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
-                            let right_reserve = 104.0;
-                            let label_w = (ui.available_width() - right_reserve - 24.0).max(48.0);
+                            let right_reserve = if narrow { 46.0 } else { 98.0 };
+                            let label_w = (ui.available_width() - right_reserve - 20.0).max(48.0);
                             draw_step_indicator(
                                 ui,
                                 if all_done {
@@ -796,7 +797,7 @@ fn render_plan_strip(ui: &mut egui::Ui, plan: &TurnPlan) -> bool {
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.add(
-                                        egui::Label::new(RichText::new(summary).size(12.0).color(
+                                        egui::Label::new(RichText::new(summary).size(11.5).color(
                                             if all_done { colors.muted } else { colors.text },
                                         ))
                                         .truncate(),
@@ -805,39 +806,33 @@ fn render_plan_strip(ui: &mut egui::Ui, plan: &TurnPlan) -> bool {
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let (chev_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                                icons::draw(
-                                    ui,
-                                    chev_rect.shrink(1.5),
-                                    if plan.expanded {
-                                        Icon::Collapse
-                                    } else {
-                                        Icon::Expand
-                                    },
-                                    colors.muted,
-                                );
-                                let bar_w = 44.0_f32.min((ui.available_width() - 36.0).max(20.0));
-                                let (bar_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(bar_w, 4.0), Sense::hover());
-                                ui.painter().rect_filled(bar_rect, 2, colors.border);
-                                if total > 0 && done > 0 {
-                                    let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
-                                    let fill_rect = egui::Rect::from_min_size(
-                                        bar_rect.min,
-                                        Vec2::new(
-                                            (bar_rect.width() * frac).max(3.0),
-                                            bar_rect.height(),
-                                        ),
-                                    );
-                                    ui.painter().rect_filled(
-                                        fill_rect,
-                                        2,
-                                        if all_done {
-                                            colors.green
-                                        } else {
-                                            colors.accent
-                                        },
-                                    );
+                                    ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                                icons::chevron(ui, chev_rect, plan.expanded, colors.muted);
+                                if !narrow {
+                                    let bar_w =
+                                        40.0_f32.min((ui.available_width() - 36.0).max(20.0));
+                                    let (bar_rect, _) = ui
+                                        .allocate_exact_size(Vec2::new(bar_w, 3.5), Sense::hover());
+                                    ui.painter().rect_filled(bar_rect, 2, colors.border);
+                                    if total > 0 && done > 0 {
+                                        let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                                        let fill_rect = egui::Rect::from_min_size(
+                                            bar_rect.min,
+                                            Vec2::new(
+                                                (bar_rect.width() * frac).max(3.0),
+                                                bar_rect.height(),
+                                            ),
+                                        );
+                                        ui.painter().rect_filled(
+                                            fill_rect,
+                                            2,
+                                            if all_done {
+                                                colors.green
+                                            } else {
+                                                colors.accent
+                                            },
+                                        );
+                                    }
                                 }
                                 ui.label(
                                     RichText::new(format!("{done}/{total}"))
