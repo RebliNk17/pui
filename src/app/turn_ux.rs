@@ -861,26 +861,38 @@ fn render_plan_strip(ui: &mut egui::Ui, plan: &TurnPlan) -> bool {
                 toggled = true;
             }
 
-            if plan.expanded {
-                ui.add_space(6.0);
+            let open_t = ui.ctx().animate_bool_with_time_and_easing(
+                egui::Id::new("turn-ux-plan-anim"),
+                plan.expanded,
+                0.22,
+                egui::emath::easing::cubic_out,
+            );
+            if open_t > 0.01 {
+                ui.add_space(5.0 * open_t);
                 let (sep, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().rect_filled(sep, 0, colors.border);
-                ui.add_space(6.0);
-                if let Some(title) = &plan.title {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(title).size(11.5).strong().color(colors.muted),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(4.0);
-                }
+                ui.painter()
+                    .rect_filled(sep, 0, colors.border.gamma_multiply(open_t));
+                ui.add_space(5.0 * open_t);
+                let est_full_h = ((plan.steps.len() as f32) * 24.0
+                    + if plan.title.is_some() { 24.0 } else { 0.0 }
+                    + 6.0)
+                    .min(190.0);
+                let animated_h = (est_full_h * open_t).max(1.0);
                 egui::ScrollArea::vertical()
                     .id_salt("turn-ux-plan-steps")
-                    .max_height(180.0)
+                    .max_height(animated_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        if let Some(title) = &plan.title {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title).size(11.5).strong().color(colors.muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0);
+                        }
                         ui.spacing_mut().item_spacing.y = 5.0;
                         for step in &plan.steps {
                             ui.horizontal_top(|ui| {

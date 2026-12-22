@@ -619,6 +619,38 @@ impl Pui {
         };
         let now = crate::factory::now_secs();
         let mut run = FactoryRun::from_intent(&intent, &blueprint, now);
+        // When retrying after a failed/cancelled run of the same blueprint, preserve
+        // contiguous leading Passed stages (with their saved summaries & artifacts)
+        // and resume directly from the failed step instead of redoing passed steps.
+        let mut resumed_from: Option<(String, usize, crate::factory::intent::Capability)> = None;
+        if let Some(prev) = self.factory.store.runs.iter().find(|r| {
+            r.intent_id == intent_id
+                && r.blueprint_id == blueprint.id
+                && matches!(r.status, RunStatus::Failed | RunStatus::Cancelled)
+        }) {
+            let passed_prefix = prev
+                .stages
+                .iter()
+                .zip(run.stages.iter())
+                .take_while(|(p, cur)| {
+                    p.status == StageStatus::Passed && p.capability == cur.capability
+                })
+                .count();
+            if passed_prefix > 0 && passed_prefix < run.stages.len() {
+                for idx in 0..passed_prefix {
+                    let mut carried = prev.stages[idx].clone();
+                    carried.agent_id = None;
+                    run.stages[idx] = carried;
+                }
+                run.current_stage_idx = passed_prefix;
+                run.total_cost_usd = run.stages[..passed_prefix].iter().map(|s| s.cost_usd).sum();
+                resumed_from = Some((
+                    prev.id.clone(),
+                    passed_prefix,
+                    run.stages[passed_prefix].capability,
+                ));
+            }
+        }
         run.status = RunStatus::Running;
         let run_id = run.id.clone();
         match self.take_factory_admission(intent_id) {
@@ -654,13 +686,29 @@ impl Pui {
         }
         self.factory.store.runs.insert(0, run);
         self.factory.selected_run = Some(run_id.clone());
+        let (audit_summary, audit_cap) = if let Some((prev_id, passed_prefix, cap)) = resumed_from {
+            (
+                format!(
+                    "Resumed run `{run_id}` for intent \"{}\" from step {} ({}) — kept {passed_prefix} passed step(s) from `{prev_id}`",
+                    intent.title,
+                    passed_prefix + 1,
+                    cap.label(),
+                ),
+                Some(cap),
+            )
+        } else {
+            (
+                format!("Started run `{run_id}` for intent \"{}\"", intent.title),
+                blueprint.capabilities.first().copied(),
+            )
+        };
         self.factory.store.record_audit(
             AuditActor::System,
             "run_started",
-            format!("Started run `{run_id}` for intent \"{}\"", intent.title),
+            audit_summary,
             Some(run_id.clone()),
             Some(intent.id.clone()),
-            blueprint.capabilities.first().copied(),
+            audit_cap,
         );
         self.factory.persist();
         if self.factory.storage_blocked().is_none() {
@@ -1102,6 +1150,56 @@ impl Pui {
         }
     }
 
+    fn observed_worker_cost(&self, state: &State) -> f64 {
+        let reported = if state.cost.is_finite() && state.cost > 0.0 {
+            state.cost
+        } else {
+            0.0
+        };
+        let msg_sum: f64 = state
+            .messages
+            .iter()
+            .map(|m| m.cost)
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .sum();
+        let best = reported.max(msg_sum);
+        if best > 0.0 {
+            return best;
+        }
+        // Fallback when a gateway (e.g. LiteLLM) omits USD cost on usage records:
+        // estimate from observed token usage × configured model pricing.
+        let model = state
+            .models
+            .iter()
+            .chain(self.state.models.iter())
+            .find(|m| {
+                m.id == state.model && (state.provider.is_empty() || m.provider == state.provider)
+            });
+        let Some(model) = model else {
+            return 0.0;
+        };
+        if model.input_cost <= 0.0 && model.output_cost <= 0.0 {
+            return 0.0;
+        }
+        let usage = crate::protocol::PromptUsage::from_messages(&state.messages);
+        let est_out_tokens: f64 = state
+            .messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .map(|m| ((m.text.len() + m.thinking.len()) as f64 / 4.0).max(0.0))
+            .sum();
+        let est = (usage.input * model.input_cost
+            + usage.cache_read * (model.input_cost * 0.1)
+            + usage.cache_write * (model.input_cost * 1.25)
+            + est_out_tokens * model.output_cost)
+            / 1_000_000.0;
+        if est.is_finite() && est > 0.0 {
+            est
+        } else {
+            0.0
+        }
+    }
+
     fn factory_worker_snapshot(&self, id: &str, owner: &FactoryWorkerOwner) -> WorkerSnapshot {
         let missing = |msg: &str| WorkerSnapshot::Finished {
             cost: 0.0,
@@ -1128,8 +1226,9 @@ impl Pui {
                     .then(|| "Factory worker disconnected.".into())
             })
             .or_else(|| state.error.clone());
+        let observed_cost = self.observed_worker_cost(state);
         if failure.is_none() && (!node.settled || !state.ready() || !state.dialogs.is_empty()) {
-            return WorkerSnapshot::Live(state.cost);
+            return WorkerSnapshot::Live(observed_cost);
         }
         let artifact = state
             .messages
@@ -1139,7 +1238,7 @@ impl Pui {
             .map(|m| m.text.clone())
             .unwrap_or_default();
         WorkerSnapshot::Finished {
-            cost: state.cost,
+            cost: observed_cost,
             failure,
             artifact,
         }

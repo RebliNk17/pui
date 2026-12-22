@@ -542,14 +542,22 @@ impl Pui {
             title_galley.clone(),
             colors.accent,
         );
-        if !open && !first_preview.is_empty() {
+        let open_t = ui.ctx().animate_bool_with_time_and_easing(
+            collapse_id.with("anim"),
+            open,
+            0.22,
+            egui::emath::easing::cubic_out,
+        );
+        if open_t < 0.99 && !first_preview.is_empty() {
+            let preview_alpha = (1.0 - open_t).clamp(0.0, 1.0);
             let preview_x = title_x + title_galley.size().x + 8.0;
             let preview_w = (hdr_rect.right() - preview_x - 12.0).max(0.0);
             if preview_w > 24.0 {
+                let preview_col = colors.muted.gamma_multiply(preview_alpha);
                 let preview = ui.painter().layout_no_wrap(
                     format!("— {}", first_preview.replace('\n', " ")),
                     FontId::proportional(11.5),
-                    colors.muted,
+                    preview_col,
                 );
                 let clip = egui::Rect::from_min_max(
                     egui::pos2(preview_x, hdr_rect.top()),
@@ -558,7 +566,7 @@ impl Pui {
                 ui.painter().with_clip_rect(clip).galley(
                     egui::pos2(preview_x, hdr_rect.center().y - preview.size().y * 0.5),
                     preview,
-                    colors.muted,
+                    preview_col,
                 );
             }
         }
@@ -572,11 +580,13 @@ impl Pui {
             Stroke::new(1.0, colors.border),
         );
 
-        if open {
-            // Bounded vertical scroll keeps large queues from swallowing the chat transcript.
+        let full_rows_h = ((queue.len() as f32) * 30.0).min(132.0);
+        let animated_h = full_rows_h * open_t;
+        if animated_h > 0.5 {
+            // Bounded animated vertical scroll keeps large queues smooth and bounded.
             egui::ScrollArea::vertical()
                 .id_salt(("queued-messages-scroll", &path))
-                .max_height(132.0)
+                .max_height(animated_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;

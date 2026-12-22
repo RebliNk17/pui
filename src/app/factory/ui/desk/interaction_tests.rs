@@ -329,47 +329,24 @@ fn expanded_steps_keep_independent_saved_output_disclosures() {
     ctx.style_mut(|s| s.animation_time = 0.);
     ctx.options_mut(|o| o.warn_on_id_clash = true);
     let run = app.factory.store.runs.last_mut().unwrap();
-    run.stages[0].artifact = "## First stage evidence".into();
-    run.stages[1].artifact = "## Second stage evidence".into();
+    run.stages[0].summary = "First stage summary".into();
+    run.stages[0].artifact = "## First stage full artifact".into();
+    run.stages[1].summary = "Second stage summary".into();
+    run.stages[1].artifact = "## Second stage full artifact".into();
     let first = run.stages[0].capability.label();
     let second = run.stages[1].capability.label();
     let w = 1250.;
     click(&ctx, &mut app, w, first);
     click(&ctx, &mut app, w, second);
-    let check = |app: &mut Pui| {
-        let out = frame(&ctx, app, w, vec![]);
-        for shape in &out.shapes {
-            assert_no_id_clash(&shape.shape);
-        }
-        out
-    };
-    let disclosure = |out: &egui::FullOutput, index: usize| {
-        let mut matches = out.shapes.iter().filter_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.job.text == "Saved stage output" => {
-                Some(t.pos + t.galley.size() * 0.5)
-            }
-            _ => None,
-        });
-        matches
-            .nth(index)
-            .expect("both nested disclosures are visible")
-    };
-    let out = check(&mut app);
-    // Saved stage outputs open directly when a step is expanded and toggle independently.
-    assert!(pos(&out, "First stage evidence").is_some());
-    assert!(pos(&out, "Second stage evidence").is_some());
-    click_at(&ctx, &mut app, w, disclosure(&out, 0));
-    let out = check(&mut app);
-    assert!(pos(&out, "First stage evidence").is_none());
-    assert!(pos(&out, "Second stage evidence").is_some());
-    click_at(&ctx, &mut app, w, disclosure(&out, 1));
-    let out = check(&mut app);
-    assert!(pos(&out, "First stage evidence").is_none());
-    assert!(pos(&out, "Second stage evidence").is_none());
-    click_at(&ctx, &mut app, w, disclosure(&out, 0));
-    let out = check(&mut app);
-    assert!(pos(&out, "First stage evidence").is_some());
-    assert!(pos(&out, "Second stage evidence").is_none());
+    let out = frame(&ctx, &mut app, w, vec![]);
+    for shape in &out.shapes {
+        assert_no_id_clash(&shape.shape);
+    }
+    // Run Steps keep only concise summaries; full stage artifacts live in the Worker Output drawer.
+    assert!(pos(&out, "First stage summary").is_some());
+    assert!(pos(&out, "Second stage summary").is_some());
+    assert!(pos(&out, "First stage full artifact").is_none());
+    assert!(pos(&out, "Second stage full artifact").is_none());
 }
 
 fn assert_no_id_clash(shape: &egui::Shape) {

@@ -336,19 +336,24 @@ impl Pui {
             .as_ref()
             .and_then(|k| self.public_record(k));
         let refiner = matches!(inspector.owner, FactoryWorkerOwner::Refiner);
-        let output = refiner
-            .then(|| {
-                state
-                    .and_then(|s| {
-                        s.messages
-                            .iter()
-                            .rev()
-                            .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
-                    })
-                    .map(|m| public_text(&m.text, 1800))
-                    .or_else(|| node.result.as_deref().map(|s| public_text(s, 1800)))
-            })
-            .flatten();
+        let stage_artifact = stage_run
+            .and_then(|(run, idx)| run.stages.get(idx))
+            .map(|s| s.artifact.trim())
+            .filter(|a| !a.is_empty())
+            .map(|a| public_text(a, 16_000));
+        let output = if refiner {
+            state
+                .and_then(|s| {
+                    s.messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
+                })
+                .map(|m| public_text(&m.text, 1800))
+                .or_else(|| node.result.as_deref().map(|s| public_text(s, 1800)))
+        } else {
+            stage_artifact
+        };
         let (task, entries) = record.map_or_else(
             || {
                 (

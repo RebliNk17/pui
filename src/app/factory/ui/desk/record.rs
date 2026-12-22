@@ -209,23 +209,46 @@ impl Pui {
                                 && matches!(action, IntentAction::Retry | IntentAction::Launch)
                             {
                                 let retry = action == IntentAction::Retry;
+                                let resume_step = if retry {
+                                    run.and_then(|r| {
+                                        let passed = r
+                                            .stages
+                                            .iter()
+                                            .take_while(|s| s.status == StageStatus::Passed)
+                                            .count();
+                                        (passed > 0 && passed < r.stages.len())
+                                            .then(|| (passed + 1, r.stages[passed].capability.label()))
+                                    })
+                                } else {
+                                    None
+                                };
+                                let btn_label = if let Some((step_no, stage_lbl)) = resume_step {
+                                    format!("Retry {stage_lbl} (step {step_no})")
+                                } else if retry {
+                                    "Run again".to_owned()
+                                } else {
+                                    "Start task".to_owned()
+                                };
+                                let tip = if let Some((_, stage_lbl)) = resume_step {
+                                    format!("Retry from failed step ({stage_lbl}); keeps earlier passed steps and outputs.")
+                                } else if retry {
+                                    "Start a new run from the beginning.".to_owned()
+                                } else {
+                                    "Request fresh admission for this task.".to_owned()
+                                };
                                 if action_pill(
-                            ui,
-                            if retry { "Run again" } else { "Start task" },
-                            c.accent,
-                            !retry,
-                            !self.demo,
-                        )
-                        .on_hover_text(if retry {
-                            "Start a new run from the beginning; do not resume this attempt."
-                        } else {
-                            "Request fresh admission for this task."
-                        })
-                        .on_disabled_hover_text("Sample workspace; no work can be launched.")
-                        .clicked()
-                        {
-                            self.launch_factory_intent_from_ui(&task.id);
-                        }
+                                    ui,
+                                    &btn_label,
+                                    c.accent,
+                                    !retry,
+                                    !self.demo,
+                                )
+                                .on_hover_text(tip)
+                                .on_disabled_hover_text("Sample workspace; no work can be launched.")
+                                .clicked()
+                                {
+                                    self.launch_factory_intent_from_ui(&task.id);
+                                }
                             }
                             if let Some(r) = run
                                 && r.status == RunStatus::Running
@@ -438,16 +461,25 @@ impl Pui {
                     );
                     end = chev_rect.left() - 8.;
                 }
-                end = painter
-                    .text(
-                        egui::pos2(end, y),
-                        egui::Align2::RIGHT_CENTER,
-                        status,
-                        FontId::proportional(11.),
-                        hue,
-                    )
-                    .left()
-                    - 8.;
+                if s.status == StageStatus::WaitingHuman {
+                    // Replace verbose "Awaiting human" text with a crisp amber status icon;
+                    // expanding the row surfaces the interactive review & input controls.
+                    let icon_rect =
+                        egui::Rect::from_center_size(egui::pos2(end - 7., y), Vec2::splat(14.));
+                    rail::status_icon(ui, icon_rect, TaskState::NeedsHuman, c.amber, false);
+                    end = icon_rect.left() - 8.;
+                } else {
+                    end = painter
+                        .text(
+                            egui::pos2(end, y),
+                            egui::Align2::RIGHT_CENTER,
+                            status,
+                            FontId::proportional(11.),
+                            hue,
+                        )
+                        .left()
+                        - 8.;
+                }
                 let start = rect.left() + 57.;
                 if end > start {
                     let title = egui::WidgetText::from(
@@ -510,14 +542,16 @@ impl Pui {
             if s.attempt > 0 || inspectable.is_some() {
                 ui.horizontal(|ui| {
                     if s.attempt > 0 {
-                        ui.label(theme::small(
-                            ui,
-                            format!("Attempt {} · ${:.2}", s.attempt, s.cost_usd),
-                        ));
+                        let meta = if s.cost_usd > 0.0001 {
+                            format!("Attempt {} · ${:.2}", s.attempt, s.cost_usd)
+                        } else {
+                            format!("Attempt {}", s.attempt)
+                        };
+                        ui.label(theme::small(ui, meta));
                     }
-                    if let Some(aid) = inspectable {
+                    if let Some(aid) = inspectable.clone() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let resp = icons::button(ui, Icon::Details, "Inspect worker");
+                            let resp = icons::button(ui, Icon::Details, "Open full worker output");
                             #[cfg(test)]
                             ui.ctx().data_mut(|d| {
                                 d.insert_temp(
@@ -541,19 +575,99 @@ impl Pui {
                 };
                 ui.label(RichText::new(explanation).size(12.).color(c.muted));
             }
-            if !s.artifact.trim().is_empty() {
-                // Show saved stage output directly (default open) when the user clicked "View output"
-                // so they don't have to click a second nested disclosure just to read the output.
-                egui::CollapsingHeader::new("Saved stage output")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        crate::app::factory::inspector::contained_markdown(ui, &s.artifact);
-                    });
-            } else if !s.summary.trim().is_empty() && s.error.as_ref() != Some(&s.summary) {
+            // Concise summary only inside Run Steps; full stage output lives in the Worker Output drawer.
+            if !s.summary.trim().is_empty() && s.error.as_ref() != Some(&s.summary) {
                 crate::app::factory::inspector::contained_markdown(ui, &s.summary);
             } else if s.status == StageStatus::Pending && s.attempt == 0 {
                 ui.label(theme::small(ui, "Not started. No worker output yet."));
             }
+
+            // Interactive human-in-the-loop review & input directly inside any WaitingHuman step.
+            if s.status == StageStatus::WaitingHuman && r.status == RunStatus::NeedsHuman {
+                ui.add_space(4.);
+                let pending_dialog_summary = inspectable.as_deref().and_then(|aid| {
+                    let st = if aid == self.agents.active {
+                        Some(&self.state)
+                    } else {
+                        self.agents.parked.get(aid).map(|chat| &chat.state)
+                    };
+                    st.and_then(|s| s.dialogs.front()).map(|d| {
+                        let title = protocol::string(d, "title");
+                        if title.is_empty() {
+                            "Worker is waiting for approval or input.".to_owned()
+                        } else {
+                            title.lines().next().unwrap_or(title).to_owned()
+                        }
+                    })
+                });
+                if let Some(prompt_title) = pending_dialog_summary {
+                    ui.label(
+                        RichText::new(format!("Worker request: {prompt_title}"))
+                            .size(12.)
+                            .strong()
+                            .color(c.amber),
+                    );
+                } else if let Some(gate) = &r.pending_gate {
+                    ui.label(RichText::new(&gate.reason).size(12.).color(c.amber));
+                }
+                let ready = r.evidence.scorecard.release_ready();
+                let host_consent = self.factory_host_consent_pending(&r.id);
+                let note = self
+                    .factory
+                    .gate_note_inputs
+                    .entry(r.id.clone())
+                    .or_default();
+                ui.add(
+                    egui::TextEdit::singleline(note)
+                        .id_salt(("desk-step-gate-note", &r.id, idx))
+                        .hint_text("Add guidance, answer, or revision note…")
+                        .desired_width(f32::INFINITY)
+                        .font(FontId::proportional(12.0)),
+                );
+                let current_note = note.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6., 6.);
+                    if ready || host_consent {
+                        let approve_lbl = if host_consent {
+                            "Approve host action"
+                        } else {
+                            "Approve & continue"
+                        };
+                        if action_pill(ui, approve_lbl, c.green, true, !self.demo).clicked() {
+                            self.approve_factory_gate(&r.id, false, current_note.clone());
+                            self.factory.gate_note_inputs.remove(&r.id);
+                        }
+                    } else if action_pill(
+                        ui,
+                        "Override & advance",
+                        c.amber,
+                        true,
+                        !self.demo && !current_note.trim().is_empty(),
+                    )
+                    .on_disabled_hover_text(
+                        "Enter a brief rationale above to override and advance.",
+                    )
+                    .clicked()
+                    {
+                        self.approve_factory_gate(&r.id, true, current_note.clone());
+                        self.factory.gate_note_inputs.remove(&r.id);
+                    }
+                    if action_pill(
+                        ui,
+                        "Request revision",
+                        c.accent,
+                        false,
+                        !self.demo && !current_note.trim().is_empty(),
+                    )
+                    .on_disabled_hover_text("Enter revision instructions above first.")
+                    .clicked()
+                    {
+                        self.request_factory_revision(&r.id, current_note.clone());
+                        self.factory.gate_note_inputs.remove(&r.id);
+                    }
+                });
+            }
+
             self.stage_conversations(ui, r, idx);
             if s.agent_id.is_none() && s.attempt > 0 {
                 ui.label(theme::small(ui, "No current worker identity recorded."));
@@ -562,11 +676,21 @@ impl Pui {
     }
     fn desk_aside(&mut self, ui: &mut egui::Ui, r: &FactoryRun, t: &Intent) {
         self.desk_task_links(ui, t);
-        ui.add_space(17.);
-        section(ui, "Recovery", "POLICY");
+        ui.add_space(14.);
+        let c = theme::palette(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Recovery").size(12.5).strong().color(c.text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icons::button(ui, Icon::Settings, "Recovery settings").clicked() {
+                    self.factory.tab = FactoryTab::Governance;
+                }
+            });
+        });
+        ui.add_space(4.);
         card(ui).show(ui, |ui| {
             let p = &self.factory.store.policy;
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.;
             let retries = format!(
                 "{} / {}",
                 r.recovery_attempts,
@@ -592,21 +716,20 @@ impl Pui {
                 ("Retries used", retries.as_str()),
             ] {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().interact_size.y = 18.;
+                    ui.spacing_mut().interact_size.y = 16.;
                     ui.label(theme::small(ui, k));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(v).size(12.));
+                        ui.label(RichText::new(v).size(11.5));
                     });
                 });
             }
+            ui.add_space(3.);
             ui.separator();
+            ui.add_space(2.);
             ui.label(theme::small(
                 ui,
                 "Never replay an uncertain command or an unapproved release.",
             ));
-            if ui.link("Recovery settings").clicked() {
-                self.factory.tab = FactoryTab::Governance;
-            }
         });
         ui.add_space(17.);
         let passed = AssuranceDimension::ALL

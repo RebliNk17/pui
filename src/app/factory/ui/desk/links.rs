@@ -67,7 +67,67 @@ impl Pui {
                 .flat_map(|t| &t.prerequisites)
                 .filter(|l| l.source == task.id)
                 .count();
-        super::record::section(ui, "Task links", count.to_string());
+        let store = &self.factory.store;
+        let targets: Vec<_> = store
+            .intents
+            .iter()
+            .filter(|t| eligible(t))
+            .map(|t| t.id.clone())
+            .collect();
+        let target = if eligible(task) {
+            Some(task.id.clone())
+        } else {
+            targets.first().cloned()
+        };
+        let source = target.as_ref().and_then(|id| {
+            if id != &task.id {
+                Some(task.id.clone())
+            } else {
+                store
+                    .intents
+                    .iter()
+                    .find(|i| &i.id != id)
+                    .map(|i| i.id.clone())
+            }
+        });
+        let can_connect = target.is_some() && source.is_some();
+        let c = theme::palette(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Task links")
+                    .size(12.5)
+                    .strong()
+                    .color(c.text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                let plus = ui
+                    .add_enabled_ui(can_connect, |ui| {
+                        icons::button(ui, Icon::Plus, "Connect tasks…")
+                    })
+                    .inner
+                    .on_disabled_hover_text("Create another task that has not started first.");
+                if plus.clicked()
+                    && let (Some(source), Some(target)) = (source, target)
+                {
+                    self.factory.desk.link_edit = Some(LinkEdit::Connect {
+                        owner: task.id.clone(),
+                        source,
+                        target,
+                        milestone: TaskState::Shipped,
+                        auto: false,
+                        fresh: true,
+                    });
+                }
+                ui.label(
+                    RichText::new(count.to_string())
+                        .size(11.)
+                        .monospace()
+                        .color(c.dim),
+                );
+            });
+        });
+        ui.add_space(4.);
         super::record::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             self.task_links(ui, task);
@@ -76,12 +136,6 @@ impl Pui {
     fn task_links(&mut self, ui: &mut egui::Ui, task: &Intent) {
         let mut jump = None;
         let store = &self.factory.store;
-        let targets: Vec<_> = store
-            .intents
-            .iter()
-            .filter(|t| eligible(t))
-            .map(|t| t.id.clone())
-            .collect();
         for link in &task.prerequisites {
             ui.horizontal_wrapped(|ui| {
                 ui.label(if link.met {
@@ -125,41 +179,6 @@ impl Pui {
                 "Manual start: review and start when every condition is met."
             };
             ui.label(theme::small(ui, mode));
-        }
-        let target = if eligible(task) {
-            Some(task.id.clone())
-        } else {
-            targets.first().cloned()
-        };
-        let source = target.as_ref().and_then(|id| {
-            if id != &task.id {
-                Some(task.id.clone())
-            } else {
-                store
-                    .intents
-                    .iter()
-                    .find(|i| &i.id != id)
-                    .map(|i| i.id.clone())
-            }
-        });
-        if prompt_ui::button(
-            ui,
-            "Connect tasks…",
-            prompt_ui::Button::Secondary,
-            target.is_some() && source.is_some(),
-        )
-        .on_disabled_hover_text("Create another task that has not started first.")
-        .clicked()
-            && let (Some(source), Some(target)) = (source, target)
-        {
-            self.factory.desk.link_edit = Some(LinkEdit::Connect {
-                owner: task.id.clone(),
-                source,
-                target,
-                milestone: TaskState::Shipped,
-                auto: false,
-                fresh: true,
-            });
         }
         if let Some(id) = jump {
             self.factory.desk.select_linked_task(&id);
