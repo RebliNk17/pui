@@ -25,6 +25,7 @@ mod environments;
 mod factory;
 mod files;
 mod kanban;
+mod mentions;
 mod menu;
 mod model_cache;
 mod model_picker;
@@ -2230,6 +2231,7 @@ impl Pui {
         self.focus_composer = true;
     }
 
+        self.grant_tagged(&submitted_raw);
     fn stop(&mut self) {
         if self.tasks.open && self.tasks.running() {
             self.tasks.stop();

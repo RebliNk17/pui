@@ -357,6 +357,48 @@ fn sibling_messaging_succeeds_in_same_family_blocks_readonly_task_and_rejects_ot
         .is_err()
     );
 
+    // A user tag opens exactly that chat; the recipient may answer but not assign work.
+    let (outsider_client, _, outsider_commands) = rpc::Client::stub_with_commands();
+    app.agents.parked.get_mut(&outsider).unwrap().client = Some(outsider_client);
+    let send = |app: &mut Pui, from: &str, to: &str, kind: &str| {
+        app.agent_control(
+            from,
+            &json!({"action":"message","agent_id":to,"kind":kind,"message":"Is it done?"}),
+        )
+    };
+    assert!(send(&mut app, &outsider, &parent, "result").is_err());
+    let candidates = app.tag_candidates("unrelated");
+    assert_eq!(candidates.len(), 1);
+    app.grant_tagged("no tag, just agent-8888");
+    assert!(send(&mut app, &parent, &outsider, "clarification").is_err());
+    app.grant_tagged(&mentions::tag(&candidates[0].1, &candidates[0].0));
+    send(&mut app, &parent, &outsider, "clarification").unwrap();
+    let received = outsider_commands
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    let received = received["message"].as_str().unwrap();
+    assert!(
+        received.contains(&format!("agent_id {parent}")),
+        "{received}"
+    );
+    assert!(!received.contains("Linked sessions now"), "{received}");
+    assert!(
+        send(&mut app, &child_a, &outsider, "clarification").is_err(),
+        "a tag is not shared with the rest of the family"
+    );
+    assert!(send(&mut app, &outsider, &parent, "task").is_err());
+    assert!(send(&mut app, &outsider, &child_b, "result").is_err());
+    let tagged = app
+        .agent_control(&parent, &json!({"action": "list"}))
+        .unwrap();
+    assert!(
+        tagged["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["agent_id"] == outsider.as_str() && a["relation"] == "tagged")
+    );
+
     // Full family roster in `pui_agents` includes parent, self, sibling (with relations & notes dir) and excludes outsider.
     let roster = app
         .agent_control(&child_a, &json!({"action": "list"}))

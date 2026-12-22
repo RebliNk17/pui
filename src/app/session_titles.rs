@@ -89,7 +89,7 @@ impl Pui {
         {
             return;
         }
-        let Some(title) = sessions::initial_title(&message.text)
+        let Some(title) = sessions::initial_title(&mentions::plain(&message.text))
             .or_else(|| (!message.images.is_empty()).then(|| "Image attachment".into()))
         else {
             return;

@@ -267,6 +267,7 @@ fn popup_is_compact_and_full_width_in_both_themes_at_narrow_sizes_and_zoom() {
                                 label: format!("src/nested/directory_{i}/a_very_long_filename.rs"),
                                 description: "Workspace file reference".into(),
                                 insert: format!("@/fixture/file_{i} "),
+                                agent: false,
                             })
                             .collect();
                         app.completions.limited = true;
@@ -481,7 +482,7 @@ fn file_mentions_find_names_without_reading_and_insert_quoted_absolute_paths() {
     assert_eq!(app.completions.choices.len(), 1);
     frame(&ctx, &mut app, vec![key(egui::Key::Tab)]);
     let expected = format!(
-        "Inspect @{} ",
+        "Inspect {} ",
         serde_json::to_string(&root.join("data/report file.csv").to_string_lossy()).unwrap()
     );
     assert_eq!(app.draft, expected);

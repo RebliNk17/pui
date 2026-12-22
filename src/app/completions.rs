@@ -106,6 +106,7 @@ struct Choice {
     label: String,
     description: String,
     insert: String,
+    agent: bool,
 }
 const ROW_HEIGHT: f32 = 26.0;
 
@@ -129,9 +130,21 @@ fn completion_row(
             },
         );
     }
-    let content = rect.shrink2(egui::vec2(8.0, 0.0));
-    let description_left = content.left() + content.width() * 0.36;
-    let show_description = !file && content.width() >= 340.0;
+    let mut content = rect.shrink2(egui::vec2(8.0, 0.0));
+    if choice.agent {
+        icons::draw(
+            ui,
+            egui::Rect::from_center_size(
+                content.left_center() + egui::vec2(6.0, 0.0),
+                Vec2::splat(13.0),
+            ),
+            Icon::Agents,
+            colors.muted,
+        );
+        content.min.x += 19.0;
+    }
+    let description_left = content.left() + content.width() * if choice.agent { 0.6 } else { 0.36 };
+    let show_description = (!file || choice.agent) && content.width() >= 320.0;
     let label_right = if show_description {
         description_left - 12.0
     } else {
@@ -276,6 +289,16 @@ impl Pui {
             self.completions.root = self.prefs.cwd.clone();
             if let Some(t) = &self.completions.token {
                 if t.file {
+                    self.completions.choices = self
+                        .tag_candidates(&t.query)
+                        .into_iter()
+                        .map(|(id, name, description)| Choice {
+                            insert: format!("{} ", mentions::tag(&name, &id)),
+                            label: name,
+                            description,
+                            agent: true,
+                        })
+                        .collect();
                     let root = self.prefs.cwd.clone();
                     let query = t.query.clone();
                     let cancel = self.completions.cancel.clone();
@@ -300,6 +323,7 @@ impl Pui {
                     label: format!("/{name}"),
                     description: (*description).into(),
                     insert: format!("/{name} "),
+                    agent: false,
                 })
                 .chain(
                     self.state
@@ -313,6 +337,7 @@ impl Pui {
                             label: format!("/{}", c.name),
                             description: c.description.clone().unwrap_or_default(),
                             insert: format!("/{} ", c.name),
+                            agent: false,
                         }),
                 )
                 .filter(|c| c.label[1..].to_lowercase().contains(&t.query))
@@ -322,9 +347,10 @@ impl Pui {
             match result {
                 Ok((paths, limited)) => {
                     self.completions.limited = limited;
-                    self.completions.choices = paths
-                        .into_iter()
-                        .map(|path| {
+                    // Chats stay first; file results arrive after them.
+                    self.completions
+                        .choices
+                        .extend(paths.into_iter().map(|path| {
                             let label = path
                                 .strip_prefix(&self.prefs.cwd)
                                 .unwrap_or(&path)
@@ -339,10 +365,10 @@ impl Pui {
                             Choice {
                                 label,
                                 description: "Workspace file reference".into(),
-                                insert: format!("@{reference} "),
+                                insert: format!("{reference} "),
+                                agent: false,
                             }
-                        })
-                        .collect();
+                        }));
                 }
                 Err(error) => self.completions.error = Some(error),
             }

@@ -399,6 +399,7 @@ impl Pui {
             mode,
         };
         if !self.remote_action(sync::Action::Queue(message.clone())) {
+            self.grant_tagged(&self.draft.clone());
             self.waiting.entry(path).or_default().push(message);
         }
         self.undo_rewind = None;
@@ -487,12 +488,12 @@ impl Pui {
             .first()
             .map(|m| {
                 if m.text.is_empty() {
-                    "File message"
+                    "File message".to_owned()
                 } else {
-                    m.text.as_str()
+                    mentions::plain(&m.text)
                 }
             })
-            .unwrap_or("");
+            .unwrap_or_default();
         let can_send_now = self.connected
             && self.interrupt.is_none()
             && self.deliveries.is_empty()
@@ -736,7 +737,7 @@ impl Pui {
                             let text_left = badge_rect.right() + 8.0;
                             let text_right = (send_rect.left() - 8.0).max(text_left);
                             if text_right > text_left + 8.0 {
-                                let clean = text.replace('\n', " ");
+                                let clean = mentions::plain(text).replace('\n', " ");
                                 let galley = ui.painter().layout_no_wrap(
                                     clean,
                                     FontId::proportional(12.0),

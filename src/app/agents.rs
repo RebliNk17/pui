@@ -257,6 +257,8 @@ pub(super) struct Agents {
     waits: Vec<AgentWait>,
     pub(super) retiring: Vec<Receiver<()>>,
     pub(super) idle: idle::Idle,
+    /// Messaging allowed outside a family, keyed (sender, recipient).
+    pub(super) contacts: BTreeMap<(String, String), mentions::Contact>,
 }
 impl Pui {
     /// Ready attachment payloads and the unsent recovery shelf can be checkpointed;
@@ -692,6 +694,9 @@ impl Pui {
             self.agents.idle.wake.remove(id);
         }
         self.agents.recent_roots.retain(|id| !ids.contains(id));
+        self.agents
+            .contacts
+            .retain(|(a, b), _| !ids.contains(a) && !ids.contains(b));
         for node in self.agents.nodes.values_mut() {
             node.children.retain(|id| !ids.contains(id));
             node.depends.retain(|id| !ids.contains(id));
@@ -2391,7 +2396,7 @@ impl Pui {
                 let notes_dir = self.family_notes_dir(source);
                 Ok(json!({
                     "agents": self.agents.nodes.values()
-                        .filter(|n| n.factory_owner.is_none() && self.same_family(source, &n.id))
+                        .filter(|n| n.factory_owner.is_none() && (self.same_family(source, &n.id) || self.contact(source, &n.id).is_some()))
                         .map(|n| {
                             let branch = if n.id == self.agents.active && !self.workspace.branch.is_empty() {
                                 Some(self.workspace.branch.clone())
@@ -2401,7 +2406,7 @@ impl Pui {
                             json!({
                                 "agent_id": n.id,
                                 "parent_id": n.parent,
-                                "relation": self.family_relation(source, &n.id),
+                                "relation": if self.same_family(source, &n.id) { self.family_relation(source, &n.id) } else { "tagged" },
                                 "kind": if n.background { "background" } else { "session" },
                                 "name": n.name,
                                 "status": n.status,
@@ -2421,8 +2426,10 @@ impl Pui {
                 let target = protocol::string(request, "agent_id");
                 let message = protocol::string(request, "message");
                 let kind = protocol::string(request, "kind");
+                let family = self.same_family(source, target);
+                let contact = self.contact(source, target);
                 let allowed = target != source
-                    && self.same_family(source, target)
+                    && (family || contact.is_some())
                     && self
                         .agents
                         .nodes
@@ -2435,7 +2442,7 @@ impl Pui {
                         .is_some_and(|n| n.factory_owner.is_none());
                 if !allowed || message.trim().is_empty() || message.chars().count() > 11000 {
                     return Err(
-                        "Message only a session in the same family with a bounded, necessary message".into(),
+                        "Message only a session in the same family, or a chat the user tagged here, with a bounded, necessary message".into(),
                     );
                 }
                 let source_readonly = self
@@ -2448,7 +2455,16 @@ impl Pui {
                         "Read-only workers cannot send task assignments; use clarification, blocker, or result".into(),
                     );
                 }
-                let summary = self.linked_sessions_summary(source);
+                if !family && contact == Some(mentions::Contact::Reply) && kind == "task" {
+                    return Err("You may answer this chat, not assign it work".into());
+                }
+                let summary = if family {
+                    self.linked_sessions_summary(source)
+                } else {
+                    format!(
+                        "This chat is outside your session family. If an answer is needed, use pui_message_agent with agent_id {source}."
+                    )
+                };
                 let header = if kind.is_empty() {
                     format!(
                         "Agent message from {} ({source}):",
@@ -2470,6 +2486,12 @@ impl Pui {
                     );
                 }
                 self.send_agent_message(target, &text)?;
+                if !family {
+                    self.agents
+                        .contacts
+                        .entry((target.to_owned(), source.to_owned()))
+                        .or_insert(mentions::Contact::Reply);
+                }
                 // Clarifications never start another completion-report cycle.
                 if self.descendants(source, target) {
                     let node = self.agents.nodes.get_mut(target).unwrap();
@@ -3283,6 +3305,9 @@ impl Pui {
             if node.background {
                 launch.args.push("--no-session".into());
             }
+            if !node.background && node.factory_owner.is_none() {
+                launch.parent_session = self.parent_session_path(parent);
+            }
             launch.settings = self.agent_settings(&id).payload();
             let name = node.name.clone();
             let task = node.task.clone();
@@ -3305,9 +3330,6 @@ impl Pui {
                 "get_available_thinking_levels",
             ] {
                 let _ = client.send(protocol::command(kind));
-            if !node.background && node.factory_owner.is_none() {
-                launch.parent_session = self.parent_session_path(parent);
-            }
             }
             if session_path.is_some() {
                 let _ = client.send(protocol::command("get_entries"));
