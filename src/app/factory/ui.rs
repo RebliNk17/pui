@@ -2064,6 +2064,7 @@ impl Pui {
                         ui.label(format!("Reviewed Factory proposal · target repository: {}", repo.display()));
                     }
                     if let Some(src) = &self.factory.draft.source_session {
+                        let pinned = self.chat_prefs(src).is_some_and(|meta| meta.pinned);
                         let repo_display = self
                             .factory
                             .draft
@@ -2081,7 +2082,11 @@ impl Pui {
                             );
                             ui.checkbox(
                                 &mut self.factory.draft.archive_source_session,
-                                "Archive original session when submitted",
+                                if pinned {
+                                    "Unpin and archive original session when submitted"
+                                } else {
+                                    "Archive original session when submitted"
+                                },
                             );
                         });
                         let _ = src;
@@ -4073,7 +4078,11 @@ mod tests {
                 .raw_intake
                 .contains("unlocked retry counter")
         );
-        assert!(app.factory.draft.archive_source_session);
+        assert!(
+            !app.factory.draft.archive_source_session,
+            "a pinned chat is not archived by default"
+        );
+        app.factory.draft.archive_source_session = true;
 
         // Submitting moves it cleanly: creates Intent for `tmp` repo and archives+unpins original chat.
         app.submit_factory_intent(false).unwrap();

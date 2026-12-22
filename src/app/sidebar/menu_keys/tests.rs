@@ -164,7 +164,9 @@ fn accelerators_only_affect_the_open_menu_owner_from_either_entry_point() {
             let _output = h.press(key);
             match key {
                 egui::Key::A => assert!(h.app.prefs.chats[&path].archived),
-                egui::Key::P => assert!(h.app.prefs.chats[&path].pinned),
+                egui::Key::P => {
+                    assert!(matches!(&h.action, Some(Action::Pin(p, true)) if p == &path))
+                }
                 egui::Key::R => {
                     assert!(matches!(&h.action, Some(Action::Rename(p)) if p == &path))
                 }
@@ -200,7 +202,7 @@ fn reverse_actions_and_disabled_hide_keep_mouse_semantics() {
     assert!(!h.app.prefs.chats[&path].hidden);
     assert!(egui::Popup::is_any_open(&h.ctx));
     h.press(egui::Key::P);
-    assert!(!h.app.prefs.chats[&path].pinned);
+    assert!(matches!(&h.action, Some(Action::Pin(p, false)) if p == &path));
     h.app.prefs.chats.get_mut(&path).unwrap().archived = true;
     h.open(false);
     h.press(egui::Key::A);

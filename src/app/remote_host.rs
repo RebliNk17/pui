@@ -31,7 +31,8 @@ impl Pui {
 
     pub(super) fn record_session_origin(&mut self, path: &std::path::Path, origin: SessionOrigin) {
         let origin = origin.sanitized();
-        let entry = self.prefs.chats.entry(path.to_path_buf()).or_default();
+        let key = self.chat_prefs_path(path);
+        let entry = self.prefs.chats.entry(key).or_default();
         if entry.origin.is_some() {
             return;
         }
@@ -506,8 +507,8 @@ impl Pui {
                         .find(|s| sidebar_tree::same_path(&s.path, &path))
                         .map(|s| s.path.clone())
                         .unwrap_or(path);
-                    self.prefs.chats.entry(canonical.clone()).or_default().title =
-                        Some(title.clone());
+                    let key = self.chat_prefs_path(&canonical);
+                    self.prefs.chats.entry(key).or_default().title = Some(title.clone());
                     let _ = self.with_live_chat(&canonical, |app| {
                         app.state.session_name = title.clone();
                         app.send(json!({ "type": "set_session_name", "name": title }));
@@ -522,7 +523,7 @@ impl Pui {
                     .find(|s| sidebar_tree::same_path(&s.path, &path))
                     .map(|s| s.path.clone())
                 {
-                    self.prefs.chats.entry(canonical).or_default().pinned = pinned;
+                    self.set_pinned(&canonical, pinned);
                 }
             }
             RemoteCommand::DeleteSession { path } => {
@@ -540,7 +541,8 @@ impl Pui {
                     });
                 if is_desktop_active {
                     // Never rip Desktop's currently visible chat out from under the user; hide instead.
-                    self.prefs.chats.entry(canonical).or_default().hidden = true;
+                    let key = self.chat_prefs_path(&canonical);
+                    self.prefs.chats.entry(key).or_default().hidden = true;
                 } else {
                     if let Some(id) = self.agent_for_path(&canonical) {
                         if let Some(mut parked) = self.agents.parked.remove(&id) {
@@ -551,6 +553,9 @@ impl Pui {
                         self.agents.nodes.remove(&id);
                     }
                     let _ = std::fs::remove_file(&canonical);
+                    if self.chat_prefs(&canonical).is_some_and(|meta| meta.pinned) {
+                        self.set_pinned(&canonical, false);
+                    }
                     self.prefs.chats.remove(&canonical);
                     self.sessions
                         .retain(|s| !sidebar_tree::same_path(&s.path, &canonical));

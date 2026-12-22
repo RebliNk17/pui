@@ -671,7 +671,10 @@ impl Pui {
         self.factory.draft.from_session = true;
         self.factory.draft.source_session = path.clone();
         self.factory.draft.target_repo = Some(target_repo);
-        self.factory.draft.archive_source_session = path.is_some();
+        // A pinned chat stays pinned unless the user ticks the box.
+        self.factory.draft.archive_source_session = path
+            .as_deref()
+            .is_some_and(|path| !self.chat_prefs(path).is_some_and(|meta| meta.pinned));
 
         self.open_factory();
         self.factory.tab = FactoryTab::Queue;
@@ -900,10 +903,9 @@ impl Pui {
         self.factory.draft.target_repo = None;
         self.factory.draft.archive_source_session = false;
         if let Some(session_path) = source_to_archive {
+            self.set_pinned(&session_path, false);
             let key = self.chat_prefs_path(&session_path);
-            let meta = self.prefs.chats.entry(key).or_default();
-            meta.archived = true;
-            meta.pinned = false;
+            self.prefs.chats.entry(key).or_default().archived = true;
         }
         if launch_now {
             self.start_factory_run_for_intent(&id);

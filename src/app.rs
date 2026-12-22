@@ -41,6 +41,7 @@ mod permission_worker;
 #[cfg(test)]
 mod persistence_tests;
 mod pi_folder;
+mod pins;
 mod power_tools;
 mod pr_pane;
 mod prewarm;
@@ -283,6 +284,7 @@ pub struct Pui {
     closed_projects: std::collections::BTreeSet<PathBuf>,
     expanded_projects: std::collections::BTreeSet<PathBuf>,
     sidebar_cache: sidebar_tree::ListingCache,
+    pins: pins::Pins,
     sidebar_running: sidebar_order::RunningOrder,
     section_view: sidebar::sections::View,
     rename_chat: Option<PathBuf>,
@@ -354,9 +356,14 @@ impl Pui {
             .as_ref()
             .map(|s| s as &dyn eframe::Storage)
             .or(cc.storage);
-        let mut prefs: Preferences = storage
-            .and_then(|s| eframe::get_value(s, "preferences"))
-            .unwrap_or_default();
+        let saved_prefs: Option<Preferences> =
+            storage.and_then(|s| eframe::get_value(s, "preferences"));
+        // Defaults would be saved over settings we failed to read; keep a copy first.
+        let unreadable_settings = (saved_prefs.is_none() && !options.demo && !cfg!(test))
+            .then(|| eframe::storage_dir("Pui"))
+            .flatten()
+            .and_then(|dir| pins::keep_unreadable_settings(&dir.join("app.ron")));
+        let mut prefs = saved_prefs.unwrap_or_default();
         prefs.settings.normalize_update_preferences();
         prefs.settings.normalize_sandbox_preferences();
         prefs.settings.normalize_auto_rules();
@@ -501,6 +508,7 @@ impl Pui {
             closed_projects,
             expanded_projects,
             sidebar_cache: Default::default(),
+            pins: Default::default(),
             sidebar_running: Default::default(),
             section_view: Default::default(),
             rename_chat: None,
@@ -938,6 +946,9 @@ impl Pui {
             }
         } else {
             app.notifications.initialize(&cc.egui_ctx);
+            if !cfg!(test) {
+                app.open_pins(dirs::data_local_dir().map(|dir| dir.join("pui/chat-pins-v1")));
+            }
             app.restore_agents();
             if restore_composers {
                 app.restore_parked_composers();
@@ -969,6 +980,12 @@ impl Pui {
             }
         } else if options.browser_console {
             let _ = app.files.configure_browser("responsive", true);
+        }
+        if let Some(copy) = unreadable_settings {
+            app.state.error = Some(format!(
+                "Pui could not read its saved settings and started with defaults. The old file was kept at {}.",
+                copy.display()
+            ));
         }
         if let Some(error) = recovery_error {
             app.state.error = Some(error);
@@ -1430,6 +1447,7 @@ impl Pui {
         self.poll_power_tools();
         self.poll_automation();
         self.poll_views();
+        self.poll_pins();
         self.poll_browser_auto_verify();
         self.publish_live();
         self.poll_window_sync();
@@ -2213,6 +2231,7 @@ impl Pui {
         if !self.deliver_message(message, "prompt") {
             return;
         }
+        self.grant_tagged(&submitted_raw);
         self.maybe_auto_capture_memory(&submitted_raw);
         self.fire_lifecycle_hooks(
             crate::hooks::HookEvent::UserPromptSubmit,
@@ -2231,7 +2250,6 @@ impl Pui {
         self.focus_composer = true;
     }
 
-        self.grant_tagged(&submitted_raw);
     fn stop(&mut self) {
         if self.tasks.open && self.tasks.running() {
             self.tasks.stop();

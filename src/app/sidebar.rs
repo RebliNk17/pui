@@ -81,6 +81,7 @@ enum Action {
     Rename(PathBuf),
     Move(PathBuf),
     Restore(PathBuf),
+    Pin(PathBuf, bool),
     Delete(deletion::Target),
     Open(usize),
     SplitSession(usize),
@@ -617,6 +618,7 @@ impl Pui {
                         self.prefs.chats.entry(path).or_default().project = Some(folder);
                     }
                 }
+                Action::Pin(path, pinned) => self.set_pinned(&path, pinned),
                 Action::Restore(path) => {
                     let path = self.chat_prefs_path(&path);
                     self.prefs.chats.entry(path).or_default().hidden = false;
@@ -958,7 +960,7 @@ impl Pui {
                                     )
                                     .clicked()
                                     {
-                                        meta.pinned = !meta.pinned;
+                                        action = Some(Action::Pin(path.clone(), !meta.pinned));
                                         ui.close();
                                     }
                                     had_primary = true;
@@ -1583,7 +1585,7 @@ impl Pui {
                 shortcut,
                 false,
             ) {
-                meta.pinned = !meta.pinned;
+                action = Some(Action::Pin(path.clone(), !meta.pinned));
                 ui.close();
             }
             let can_split = split_view::split_view_supported(ui.ctx()) && !selected;
@@ -3351,8 +3353,6 @@ mod tests {
         }
     }
     #[test]
-    fn session_scroll_area_reaches_actual_footer() {
-        let ctx = egui::Context::default();
     fn footer_row_has_equal_space_above_and_below() {
         let ctx = egui::Context::default();
         let mut app = app(&ctx);
@@ -3381,6 +3381,8 @@ mod tests {
         assert!((above - below).abs() <= 1.5, "above {above}, below {below}");
     }
     #[test]
+    fn session_scroll_area_reaches_actual_footer() {
+        let ctx = egui::Context::default();
         let mut app = app(&ctx);
         let template = app.sessions[0].clone();
         app.sessions = (0..60)

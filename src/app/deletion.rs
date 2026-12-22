@@ -732,6 +732,9 @@ impl Pui {
         });
         self.forget_restart_checkpoint(path);
         self.sessions.retain(|s| !same(&s.path, path));
+        if self.chat_prefs(path).is_some_and(|meta| meta.pinned) {
+            self.set_pinned(path, false);
+        }
         self.prefs.chats.retain(|p, _| !same(p, path));
         self.waiting.retain(|p, _| !same(p, path));
         if self

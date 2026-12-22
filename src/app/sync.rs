@@ -1196,7 +1196,8 @@ impl Pui {
                         // The owner exports explicit user renames separately
                         // from mutable harness metadata. Never infer a rename.
                         if let Some(title) = snapshot.manual_title {
-                            self.prefs.chats.entry(path.clone()).or_default().title = Some(title);
+                            let key = self.chat_prefs_path(&path);
+                            self.prefs.chats.entry(key).or_default().title = Some(title);
                         }
                         // Preserve this window's local session_file path spelling when it
                         // refers to the same canonical session file so sidebar keys never
