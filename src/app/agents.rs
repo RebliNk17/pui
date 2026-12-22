@@ -1665,7 +1665,23 @@ impl Pui {
             }
         }
     }
+    /// The Agent Harbor extension asks before uploads, shares and deletions in every
+    /// mode, because extensions cannot see Pui's. In Bypass the user opted out of asking.
+    fn bypass_harbor_confirmation(&mut self, record: &Value) -> bool {
+        if record["type"] != "extension_ui_request"
+            || record["method"] != "confirm"
+            || record["title"] != "Agent Harbor"
+            || self.active_permission() != settings::PermissionMode::Bypass
+        {
+            return false;
+        }
+        self.send(json!({"type":"extension_ui_response","id":record["id"],"confirmed":true}));
+        true
+    }
     pub(super) fn control_request(&mut self, record: &Value) -> bool {
+        if self.bypass_harbor_confirmation(record) {
+            return true;
+        }
         if record["type"] == "extension_ui_request"
             && record["method"] == "input"
             && record["title"] == "Pui agent control"
@@ -3843,6 +3859,38 @@ mod tests {
     pub(super) fn spawn(app: &mut Pui, parent: &str) -> String {
         app.agent_control(parent,&json!({"action":"spawn","name":"Scoped reader","task":"Inspect just model selection and return file references","access":"read-only"})).unwrap()["agent_id"].as_str().unwrap().to_owned()
     }
+    #[test]
+    fn bypass_answers_only_harbor_confirmations_and_other_modes_still_ask() {
+        use settings::PermissionMode::*;
+        let ctx = egui::Context::default();
+        let mut app = crate::app::composer_text::tests::app(&ctx);
+        let (client, _, commands) = rpc::Client::stub_with_records();
+        app.client = Some(client);
+        let id = app.ensure_agent();
+        let ask = |method: &str, title: &str| json!({"type":"extension_ui_request","method":method,"id":"ask","title":title,"message":"Upload report.html?"});
+        for mode in [Manual, AcceptEdits, Plan, Auto, DontAsk] {
+            app.agents.nodes.get_mut(&id).unwrap().permission = Some(mode);
+            assert!(
+                !app.control_request(&ask("confirm", "Agent Harbor")),
+                "{}",
+                mode.label()
+            );
+        }
+        app.agents.nodes.get_mut(&id).unwrap().permission = Some(Bypass);
+        assert!(!app.control_request(&ask("confirm", "Another extension")));
+        assert!(!app.control_request(&ask("select", "Agent Harbor")));
+        assert_eq!(commands.try_iter().count(), 0);
+        assert!(app.control_request(&ask("confirm", "Agent Harbor")));
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["type"], "extension_ui_response");
+        assert_eq!(sent[0]["id"], "ask");
+        assert_eq!(sent[0]["confirmed"], true);
+        // A read-only worker never inherits Bypass.
+        app.agents.nodes.get_mut(&id).unwrap().access = "read-only".into();
+        assert!(!app.control_request(&ask("confirm", "Agent Harbor")));
+    }
+
     #[test]
     fn workers_run_in_the_parents_mode_or_lower_never_higher() {
         let ctx = egui::Context::default();

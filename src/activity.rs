@@ -221,6 +221,7 @@ pub fn classify_denial(output: &str, failed: bool) -> Option<(DenialKind, String
     }
 
     if trimmed.starts_with("Unmanaged agent launches are disabled")
+        || trimmed.starts_with("macOS privacy guard:")
         || trimmed.starts_with("Read-only Pui worker:")
         || trimmed.starts_with("Model router has no tool access")
         || trimmed.starts_with("Task check runner executes only")
@@ -756,6 +757,7 @@ mod tests {
         for sample in [
             "Unmanaged agent launches are disabled in Pui. Use pui_spawn_agent (sidebar child chat) or pui_background_agent (in-turn background subagent) so the worker is tracked and stoppable in Pui. If managed spawning is unavailable or denied, report the blocker; do not launch a detached CLI or SDK agent.",
             "Read-only Pui worker: tool not allowed",
+            "macOS privacy guard: Scanning personal folders triggers macOS privacy dialogs for Pui.",
         ] {
             let (kind, reason) = classify_denial(sample, true).expect("guard denial");
             assert_eq!(kind, DenialKind::Guard, "{sample}");

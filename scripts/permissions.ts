@@ -246,7 +246,9 @@ export function macosPersonalHomeScan(name: string, args: any): boolean {
   // Recursive filesystem walkers (`find`, `fd`, `rg`, `grep -r`, `du`, `ls -R`) targeting $HOME / ~ / /Users/<name> root.
   const recursiveWalk = /\b(?:find|fd|rg|du|tree|mdfind)\b|\bgrep\s+[^\n;|&]*-[^\s]*[rR]|\bls\s+[^\n;|&]*-[^\s]*R/;
   if (!recursiveWalk.test(cmd)) return false;
-  if (/(?:^|\s)["']?(?:~|\$HOME|\$\{HOME\})\/?["']?(?=\s|$|[;|&])/.test(cmd)) return true;
+  // In an awk program `~` is the match operator, not the home folder.
+  const operands = cmd.replace(/\b[gmn]?awk\b(?:[^\n;|&']*'[^']*')+/g, "awk");
+  if (/(?:^|\s)["']?(?:~|\$HOME|\$\{HOME\})\/?["']?(?=\s|$|[;|&])/.test(operands)) return true;
   if (home) {
     const esc = home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     if (new RegExp(`(?:^|\\s)["']?${esc}\\/?["']?(?=\\s|$|[;|&])`).test(cmd)) return true;
@@ -745,7 +747,6 @@ export function installPermissions(pi: any, initial: any = {}) {
     // This is an application invariant, not an approval preference. Bypass,
     // classifier decisions and remembered grants cannot create invisible agents.
     if (unmanagedAgentLaunch(name, args) || (name === "pui_create_monitor" && unmanagedAgentLaunch("bash", args))) return block(MANAGED_AGENTS_ONLY);
-    if (macosPersonalHomeScan(name, args)) return autoBlock(name, "macOS privacy guard", MACOS_TCC_SCAN_REASON);
     if (name === "pui_ask_questions") return; // User decisions, never a permission grant.
     if (name === "pui_update_plan" || name === "pui_wrap_up") return; // UI-only turn progress/recap; zero side effects.
     if (name === "pui_pr_status") return; // Read-only GitHub PR inspection; allowed in all modes including Plan and read-only.
@@ -766,6 +767,12 @@ export function installPermissions(pi: any, initial: any = {}) {
     // The host validates the target relationship; generic Plan chats cannot delegate.
     if (initial.readonly && name === "pui_message_agent") return;
     if (mode === "bypassPermissions") return;
+    // Avoids surprise macOS privacy dialogs; Bypass accepts them.
+    if (macosPersonalHomeScan(name, args)) {
+      return mode === "auto"
+        ? autoBlock(name, "macOS privacy guard", MACOS_TCC_SCAN_REASON)
+        : block(`macOS privacy guard: ${MACOS_TCC_SCAN_REASON}`);
+    }
     if (browserInspect.has(name)) { consecutiveBlocks = 0; return; }
     if (name === "pui_browser_navigate" && (mode === "plan" || mode === "auto") && isLocalBrowserUrl(args.url)) { consecutiveBlocks = 0; return; }
     // User-configured Auto deny rules take precedence over allow rules, safeShell,

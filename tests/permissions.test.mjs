@@ -928,3 +928,22 @@ test('macOS privacy guard blocks recursive $HOME and personal media/PIM scans wi
   assert.equal(blocked.block, true);
   assert.match(blocked.reason, /macOS personal libraries|privacy dialogs/);
 });
+
+test('macOS privacy guard never runs in Bypass and only mentions Auto in Auto mode', async () => {
+  const { macosPersonalHomeScan } = await import('../scripts/permissions.ts');
+  if (process.platform !== 'darwin') return;
+  const scan = { command: 'find "$HOME" -maxdepth 3 -name foo' };
+  assert.equal(await host('bypassPermissions').gate('bash', scan), undefined);
+  assert.equal(await host('bypassPermissions').gate('read', { path: '~/Pictures/a.png' }), undefined);
+  assert.match((await host('auto', { decision: 'allow' }).gate('bash', scan)).reason, /^Auto blocked bash:/);
+  for (const mode of ['manual', 'acceptEdits', 'plan', 'dontAsk']) {
+    const result = await host(mode).gate('bash', scan);
+    assert.equal(result.block, true, mode);
+    assert.match(result.reason, /^macOS privacy guard:/, mode);
+    assert.doesNotMatch(result.reason, /Auto/, mode);
+  }
+  // awk's match operator is not the home folder.
+  const awk = `ps -axo pid=,command= | awk '$2 ~ "^/Applications/"' | rg pui`;
+  assert.equal(macosPersonalHomeScan('bash', { command: awk }), false);
+  assert.equal(macosPersonalHomeScan('bash', { command: `${awk}; find ~ -name foo` }), true);
+});
