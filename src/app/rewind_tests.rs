@@ -634,7 +634,11 @@ fn undo_rewind_restores_session_jsonl_files_and_draft_via_inline_banner() {
             .iter()
             .any(|(t, _)| t == "Rewound conversation/files")
     );
-    assert!(labels.iter().any(|(t, _)| t == "Dismiss"));
+    assert!(
+        ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("rewind-undo-dismiss-rect")))
+            .is_some(),
+        "dismiss icon button must render on undo rewind banner"
+    );
     let undo_btn = labels
         .iter()
         .find(|(t, _)| t == "Undo rewind")

@@ -343,12 +343,8 @@ fn host_completion_messages_render_as_collapsible_result_cards_in_light_and_dark
             );
             if *expected_title == "Full suite" {
                 assert!(
-                    rows.iter().any(|(t, _)| t == "Show command"),
-                    "Option C folds raw command behind Show command ({mode:?})"
-                );
-                assert!(
                     !rows.iter().any(|(t, _)| t.contains("# comment line")),
-                    "raw command stays hidden until Show command is clicked ({mode:?})"
+                    "raw command stays hidden until Show command icon is clicked ({mode:?})"
                 );
             }
         }

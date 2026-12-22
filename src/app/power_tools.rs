@@ -1226,7 +1226,7 @@ impl Pui {
                     ..Default::default()
                 };
             }
-            if pt_button(ui, "Refresh", colors.muted, false, true).clicked() {
+            if icons::button(ui, Icon::Refresh, "Refresh personas").clicked() {
                 self.power_tools.refresh_profiles(&cwd);
             }
         });

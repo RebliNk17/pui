@@ -416,29 +416,21 @@ fn background_task_row(ui: &mut egui::Ui, report: &BackgroundTaskReport) -> egui
                     });
 
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if !report.command.is_empty() {
                         let toggle_lbl = if show_cmd {
                             "Hide command"
                         } else {
                             "Show command"
                         };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(toggle_lbl).size(11.0).color(colors.muted),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
+                        if icons::toggle_button(ui, Icon::Terminal, toggle_lbl, show_cmd).clicked()
                         {
                             show_cmd = !show_cmd;
                             ui.ctx().data_mut(|d| d.insert_temp(cmd_id, show_cmd));
                         }
                     }
                     if !report.output.is_empty()
-                        && icons::labeled_button(ui, Icon::Copy, "Copy", true).clicked()
+                        && icons::button(ui, Icon::Copy, "Copy output").clicked()
                     {
                         ui.ctx().copy_text(report.output.clone());
                     }

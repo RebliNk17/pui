@@ -1189,7 +1189,12 @@ impl Pui {
                     apply_undo = true;
                 }
                 ui.label(theme::small(ui, "·"));
-                if ui.small_button("Dismiss").clicked() {
+                let dismiss_resp = icons::button(ui, Icon::Close, "Dismiss");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new("rewind-undo-dismiss-rect"), dismiss_resp.rect);
+                });
+                if dismiss_resp.clicked() {
                     dismiss_undo = true;
                 }
             });

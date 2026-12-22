@@ -816,11 +816,13 @@ impl Pui {
                         .corner_radius(6)
                         .inner_margin(8)
                         .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
+                            ui.horizontal(|ui| {
                                 ui.label(RichText::new(&err).size(11.0).color(colors.red));
-                                if ui.small_button("Dismiss").clicked() {
-                                    self.split_view.last_error = None;
-                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icons::button(ui, Icon::Close, "Dismiss").clicked() {
+                                        self.split_view.last_error = None;
+                                    }
+                                });
                             });
                         });
                     ui.add_space(6.0);

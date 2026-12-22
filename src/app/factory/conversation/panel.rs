@@ -315,14 +315,8 @@ impl Pui {
                             self.close_factory_conversation();
                         }
                         if !workspace
-                            && prompt_ui::button(
-                                ui,
-                                "Orchestrator",
-                                prompt_ui::Button::Secondary,
-                                true,
-                            )
-                            .on_hover_text("Switch to Factory orchestrator chat")
-                            .clicked()
+                            && icons::button(ui, Icon::Agents, "Open Factory orchestrator")
+                                .clicked()
                         {
                             self.open_factory_chat();
                         }

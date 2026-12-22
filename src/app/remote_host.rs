@@ -1529,7 +1529,9 @@ impl Pui {
                                             *st = CloudUiState::default();
                                         }
                                     }
-                                    if ghost_button(ui, "Refresh", Some(Icon::Refresh)).clicked() {
+                                    if icons::button(ui, Icon::Refresh, "Refresh cloud status")
+                                        .clicked()
+                                    {
                                         if let Ok(mut st) = shared.lock() {
                                             st.busy = true;
                                             st.error = None;

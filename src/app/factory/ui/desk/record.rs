@@ -428,16 +428,15 @@ impl Pui {
                 let right = rect.right() - 12.;
                 let mut end = right;
                 if width >= 285. && !cue.is_empty() {
-                    end = painter
-                        .text(
-                            egui::pos2(end, y),
-                            egui::Align2::RIGHT_CENTER,
-                            cue,
-                            FontId::proportional(11.),
-                            if has_output { c.accent } else { c.muted },
-                        )
-                        .left()
-                        - 10.;
+                    let chev_rect =
+                        egui::Rect::from_center_size(egui::pos2(end - 6., y), Vec2::splat(13.));
+                    icons::chevron(
+                        ui,
+                        chev_rect,
+                        fold.is_open(),
+                        if has_output { c.accent } else { c.muted },
+                    );
+                    end = chev_rect.left() - 8.;
                 }
                 end = painter
                     .text(
@@ -518,14 +517,15 @@ impl Pui {
                     }
                     if let Some(aid) = inspectable {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if prompt_ui::button(
-                                ui,
-                                "Inspect worker",
-                                prompt_ui::Button::Secondary,
-                                true,
-                            )
-                            .clicked()
-                            {
+                            let resp = icons::button(ui, Icon::Details, "Inspect worker");
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::new("factory-step-inspect-rect"),
+                                    resp.rect,
+                                );
+                            });
+                            if resp.clicked() {
                                 self.open_factory_inspector(owner.clone(), aid);
                             }
                         });

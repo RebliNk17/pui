@@ -157,7 +157,27 @@ fn stage_inspect_stays_in_factory_and_renders_styled_task_and_output() {
         app.factory.selected_run = Some(run_id.clone());
         app.factory.draft.raw_intake = "keep me".into();
 
-        let shown = click(&ctx, &mut app, "Inspect worker");
+        let _ = frame(&ctx, &mut app, Vec::new());
+        let inspect_pos = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("factory-step-inspect-rect")))
+            .expect("inspect worker icon button")
+            .center();
+        for pressed in [true, false] {
+            let _ = frame(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(inspect_pos),
+                    egui::Event::PointerButton {
+                        pos: inspect_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let shown = frame(&ctx, &mut app, Vec::new());
         assert!(
             app.factory.open,
             "Inspect must keep Software Factory open ({mode:?})"
@@ -402,7 +422,12 @@ fn chat_header_and_narrow_keyboard_back_preserve_the_task_and_factories_draft() 
     let (_, aid) = stage_run(&mut app);
     let root = app.agents.active.clone();
     let shown = click(&ctx, &mut app, "Orchestrator");
-    assert!(has(&shown, "Factory orchestrator") && has(&shown, "Inspect worker"));
+    assert!(has(&shown, "Factory orchestrator"));
+    assert!(
+        ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("factory-step-inspect-rect")))
+            .is_some(),
+        "step inspect icon button must remain visible alongside orchestrator"
+    );
     let task = app.factory.desk.selected.clone();
     app.factory.draft.title = "untouched".into();
     let key = app.root_address(&app.factory.store.runs[0], 0).unwrap();
