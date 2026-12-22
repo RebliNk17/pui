@@ -80,17 +80,53 @@ fn label(i: usize) -> &'static str {
     state_at(i).map_or("All states", TaskState::label)
 }
 fn filter_field(ui: &mut egui::Ui, desk: &mut DeskState) {
-    let response = ui
-        .add(
-            egui::Button::new(
-                RichText::new(desk.filter.map_or("All states", TaskState::label)).size(12.),
-            )
-            .fill(theme::palette(ui.ctx()).bg)
-            .stroke(Stroke::new(1., theme::palette(ui.ctx()).border))
-            .corner_radius(7)
-            .min_size(Vec2::new(0., 34.)),
+    let colors = theme::palette(ui.ctx());
+    let active = desk.filter.is_some();
+    let current = desk.filter.map_or("All states", TaskState::label);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.), Sense::click());
+    let hot = response.hovered() || response.has_focus();
+    ui.painter().rect(
+        rect,
+        7.,
+        if active {
+            colors.accent_bg
+        } else if hot {
+            colors.hover
+        } else {
+            colors.bg
+        },
+        Stroke::new(
+            1.,
+            if active || hot {
+                colors.accent.gamma_multiply(0.55)
+            } else {
+                colors.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    icons::draw(
+        ui,
+        egui::Rect::from_center_size(rect.center(), Vec2::splat(15.)),
+        Icon::Sliders,
+        if active {
+            colors.accent
+        } else if hot {
+            colors.text
+        } else {
+            colors.muted
+        },
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            format!("Filter tasks ({current})"),
         )
-        .on_hover_text("Filter tasks by status");
+    });
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("Filter tasks by status · {current}"));
     let id = response.id.with("options");
     let open = egui::Popup::is_id_open(ui.ctx(), id);
     let key = |k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
@@ -217,67 +253,78 @@ impl Pui {
                 }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.;
-                    let filter = self
-                        .factory
-                        .desk
-                        .filter
-                        .map_or("All states", TaskState::label);
-                    let filter_width = ui.fonts(|f| {
-                        f.layout_no_wrap(filter.into(), FontId::proportional(12.), Color32::WHITE)
-                            .size()
-                            .x
-                    });
-                    let w = (ui.available_width() - filter_width - 51.).max(60.);
+                    let w = (ui.available_width() - 34. - 8.).max(60.);
                     let escape = ui.is_enabled()
                         && (ui.memory(|m| {
                             m.has_focus(search_id) || m.focus_lost_by_escape(search_id)
                         }))
                         && ui
                             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-                    let search = ui
-                        .add_sized(
-                            [w, 34.],
-                            theme::text_field(&mut self.factory.desk.search, "Find a task…")
-                                .id(search_id)
-                                .desired_width(w)
-                                .margin(egui::Margin {
-                                    left: 27,
-                                    right: 27,
-                                    top: 7,
-                                    bottom: 7,
-                                }),
-                        )
-                        .on_hover_text("Find by task, state or step ( / )");
                     let c = theme::palette(ui.ctx());
-                    let center = search.rect.center();
-                    icons::draw(
-                        ui,
-                        egui::Rect::from_center_size(
-                            egui::pos2(search.rect.left() + 13., center.y),
-                            Vec2::splat(13.),
-                        ),
-                        Icon::Search,
-                        c.muted,
-                    );
-                    if w > 100. {
-                        let shortcut = egui::Rect::from_center_size(
-                            egui::pos2(search.rect.right() - 14., center.y),
-                            Vec2::splat(16.),
-                        );
-                        ui.painter().rect_stroke(
-                            shortcut,
-                            4.,
-                            Stroke::new(1., c.border),
-                            egui::StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            shortcut.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "/",
-                            FontId::monospace(10.),
-                            c.muted,
-                        );
-                    }
+                    let focused = ui.memory(|m| m.has_focus(search_id));
+                    // Vertically centered single-line search bar (exact centerline for icon, text, and `/` badge).
+                    let search_frame = egui::Frame::new()
+                        .fill(c.bg)
+                        .stroke(Stroke::new(1., if focused { c.accent } else { c.border }))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::ZERO)
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(w, 32.),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.;
+                                    ui.add_space(9.);
+                                    let (ic_rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(13.), Sense::hover());
+                                    icons::draw(ui, ic_rect, Icon::Search, c.muted);
+                                    let badge_reserve = if w > 100. { 26. } else { 8. };
+                                    let input_w = (ui.available_width() - badge_reserve).max(24.);
+                                    let edit = ui.add(
+                                        egui::TextEdit::singleline(&mut self.factory.desk.search)
+                                            .id(search_id)
+                                            .frame(false)
+                                            .hint_text(
+                                                RichText::new("Find a task…")
+                                                    .size(12.5)
+                                                    .color(c.dim),
+                                            )
+                                            .font(FontId::proportional(12.5))
+                                            .desired_width(input_w),
+                                    );
+                                    if w > 100. {
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.add_space(7.);
+                                                let (shortcut, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(16.),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect_stroke(
+                                                    shortcut,
+                                                    4.,
+                                                    Stroke::new(1., c.border),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                ui.painter().text(
+                                                    shortcut.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "/",
+                                                    FontId::monospace(10.),
+                                                    c.muted,
+                                                );
+                                            },
+                                        );
+                                    }
+                                    edit
+                                },
+                            )
+                            .inner
+                        });
+                    let search = search_frame
+                        .inner
+                        .on_hover_text("Find by task, state or step ( / )");
                     if escape {
                         self.factory.desk.search.clear();
                         search.request_focus();
