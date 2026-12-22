@@ -435,16 +435,101 @@ fn rendered_popover(ctx: &egui::Context, response: &egui::Response, owner: egui:
             return;
         };
         let enabled = menu.selected.is_some();
+        let width = if menu.context_menu {
+            256.0_f32.min((ctx.screen_rect().width() - 40.0).max(160.0))
+        } else {
+            300.0_f32.min((ctx.screen_rect().width() - 40.0).max(160.0))
+        };
+        ui.set_width(width);
+
+        // Full-width borderless Quiet Mac menu row with leading icon and right-aligned shortcut.
+        let menu_row = |ui: &mut egui::Ui,
+                        id_salt: &str,
+                        icon: Icon,
+                        label: &str,
+                        shortcut: Option<&str>,
+                        row_enabled: bool|
+         -> egui::Response {
+            let (rect, resp) = ui
+                .push_id(id_salt, |ui| {
+                    ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 28.0),
+                        if row_enabled {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
+                    )
+                })
+                .inner;
+            let hot = row_enabled && (resp.hovered() || resp.has_focus());
+            if hot {
+                ui.painter().rect_filled(rect, 6, colors.hover);
+            }
+            let icon_color = if !row_enabled {
+                colors.dim.gamma_multiply(0.5)
+            } else if hot {
+                colors.text
+            } else {
+                colors.muted
+            };
+            let text_color = if !row_enabled {
+                colors.dim.gamma_multiply(0.55)
+            } else {
+                colors.text
+            };
+            icons::draw(
+                ui,
+                egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + 14.0, rect.center().y),
+                    egui::vec2(13.0, 13.0),
+                ),
+                icon,
+                icon_color,
+            );
+            let label_galley = ui.painter().layout_no_wrap(
+                label.to_owned(),
+                FontId::proportional(12.5),
+                text_color,
+            );
+            ui.painter().galley(
+                egui::pos2(rect.left() + 28.0, rect.center().y - label_galley.size().y * 0.5),
+                label_galley,
+                text_color,
+            );
+            if let Some(sc) = shortcut {
+                let sc_color = if row_enabled {
+                    colors.muted
+                } else {
+                    colors.dim.gamma_multiply(0.5)
+                };
+                let sc_galley = ui.painter().layout_no_wrap(
+                    sc.to_owned(),
+                    FontId::proportional(11.0),
+                    sc_color,
+                );
+                ui.painter().galley(
+                    egui::pos2(
+                        rect.right() - 9.0 - sc_galley.size().x,
+                        rect.center().y - sc_galley.size().y * 0.5,
+                    ),
+                    sc_galley,
+                    sc_color,
+                );
+            }
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, row_enabled, label)
+            });
+            if row_enabled {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                resp
+            }
+        };
+
         if menu.context_menu {
-            theme::menu_controls(ui);
-            let width = 280.0_f32.min((ctx.screen_rect().width() - 40.0).max(160.0));
-            ui.set_width(width);
-            if ui
-                .add_enabled(
-                    enabled,
-                    egui::Button::new("Copy").shortcut_text("⌘C").wrap(),
-                )
-                .clicked()
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if menu_row(ui, "ctx-copy", Icon::Copy, "Copy", Some("⌘C"), enabled).clicked()
                 && let Some(selected) = &menu.selected
             {
                 ui.ctx().copy_text(selected.text.clone());
@@ -452,22 +537,27 @@ fn rendered_popover(ctx: &egui::Context, response: &egui::Response, owner: egui:
                 return;
             }
             if let Some(excerpt) = &menu.excerpt
-                && ui
-                    .add_enabled(
-                        !excerpt.text.is_empty(),
-                        egui::Button::new("Copy block").wrap(),
-                    )
-                    .clicked()
+                && menu_row(
+                    ui,
+                    "ctx-copy-block",
+                    Icon::Copy,
+                    "Copy block",
+                    None,
+                    !excerpt.text.is_empty(),
+                )
+                .clicked()
             {
                 ui.ctx().copy_text(excerpt.text.clone());
                 egui::Popup::close_id(ctx, owner);
                 return;
             }
-            let quote_item = ui.add_enabled(
+            let quote_item = menu_row(
+                ui,
+                "ctx-quote",
+                Icon::Quote,
+                "Quote in chat",
+                Some("⇧⌘Q"),
                 enabled,
-                egui::Button::new("Quote in chat")
-                    .shortcut_text("⌘⇧Q")
-                    .wrap(),
             );
             if secondary && enabled {
                 ui.memory_mut(|memory| {
@@ -491,77 +581,97 @@ fn rendered_popover(ctx: &egui::Context, response: &egui::Response, owner: egui:
                 egui::Popup::close_id(ctx, owner);
                 return;
             }
-            ui.separator();
+            ui.add_space(3.0);
+            let sep_y = ui.cursor().top();
+            ui.painter().line_segment(
+                [
+                    egui::pos2(ui.cursor().left(), sep_y),
+                    egui::pos2(ui.cursor().left() + ui.available_width(), sep_y),
+                ],
+                Stroke::new(1.0, colors.border),
+            );
+            ui.add_space(6.0);
         }
-        let width = if menu.context_menu {
-            280.0_f32.min((ctx.screen_rect().width() - 40.0).max(160.0))
-        } else {
-            300.0_f32.min((ctx.screen_rect().width() - 40.0).max(160.0))
-        };
-        ui.set_width(width);
         let mut question = ui
             .ctx()
             .data(|d| d.get_temp::<String>(question_id))
             .unwrap_or_default();
         let mut submit: Option<(bool, bool)> = None; // (with question, send)
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let (rect, quote) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::click());
-            let quote = if enabled {
-                quote
-            } else {
-                quote.on_hover_text("")
-            };
-            let hot = enabled && (quote.hovered() || quote.has_focus());
-            ui.painter().rect(
-                rect,
-                7,
-                if hot {
-                    colors.accent_bg.gamma_multiply(1.4)
-                } else {
-                    colors.accent_bg
-                },
-                Stroke::new(1.0_f32, colors.accent.gamma_multiply(0.45)),
-                egui::StrokeKind::Inside,
-            );
-            icons::draw(
-                ui,
-                egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
-                Icon::Quote,
-                if enabled { colors.accent } else { colors.dim },
-            );
-            quote.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Just quote")
-            });
-            let quote = quote.on_hover_ui(|ui| {
-                ui.set_max_width(240.0);
-                ui.label(
-                    RichText::new("Just quote  ⌘⇧Q")
-                        .size(12.5)
-                        .color(colors.text),
-                );
-                ui.label(theme::small(ui, Kind::Rendered.hint()));
-            });
-            #[cfg(test)]
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // In inline selection-bar mode (no context menu rows above), show the compact Quote icon button.
             if !menu.context_menu {
+                let (rect, quote) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::click());
+                let hot = enabled && (quote.hovered() || quote.has_focus());
+                if hot {
+                    ui.painter().rect_filled(rect, 6, colors.hover);
+                }
+                icons::draw(
+                    ui,
+                    egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
+                    Icon::Quote,
+                    if !enabled {
+                        colors.dim
+                    } else if hot {
+                        colors.text
+                    } else {
+                        colors.muted
+                    },
+                );
+                quote.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Just quote")
+                });
+                let quote = if enabled {
+                    quote
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_ui(|ui| {
+                            ui.set_max_width(240.0);
+                            ui.label(
+                                RichText::new("Just quote  ⇧⌘Q")
+                                    .size(12.5)
+                                    .color(colors.text),
+                            );
+                            ui.label(theme::small(ui, Kind::Rendered.hint()));
+                        })
+                } else {
+                    quote
+                };
+                #[cfg(test)]
                 ctx.data_mut(|data| {
                     data.insert_temp(egui::Id::new("source-context-selection"), rect)
                 });
+                if enabled && quote.clicked() {
+                    submit = Some((false, false));
+                }
             }
-            if enabled && quote.clicked() {
-                submit = Some((false, false));
-            }
-            let send_w = 28.0;
-            let field_w = (ui.available_width() - send_w - 4.0).max(60.0);
-            let field = ui.add_enabled(
-                enabled,
-                egui::TextEdit::singleline(&mut question)
-                    .id(field_id)
-                    .hint_text("Ask about this…")
-                    .desired_width(field_w)
-                    .margin(egui::Margin::symmetric(8, 6))
-                    .font(FontId::proportional(12.5)),
-            );
+            let send_w = 26.0;
+            let field_w = (ui.available_width() - send_w - 6.0).max(60.0);
+            let field_focused = ui.memory(|m| m.has_focus(field_id));
+            let field = egui::Frame::new()
+                .fill(colors.bg)
+                .stroke(Stroke::new(
+                    1.0,
+                    if field_focused {
+                        colors.accent
+                    } else {
+                        colors.border
+                    },
+                ))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width((field_w - 16.0).max(40.0));
+                    ui.add_enabled(
+                        enabled,
+                        egui::TextEdit::singleline(&mut question)
+                            .id(field_id)
+                            .frame(false)
+                            .hint_text("Ask about this…")
+                            .desired_width(f32::INFINITY)
+                            .font(FontId::proportional(12.0)),
+                    )
+                })
+                .inner;
             // Enter belongs to this popover while it is open, even if the field is not focused.
             if enabled
                 && submit.is_none()
@@ -578,22 +688,27 @@ fn rendered_popover(ctx: &egui::Context, response: &egui::Response, owner: egui:
                 submit = Some((has, has && !alt));
             }
             let has = !question.trim().is_empty();
-            let (rect, send) = ui.allocate_exact_size(egui::vec2(send_w, 28.0), Sense::click());
+            let (rect, send) = ui.allocate_exact_size(egui::vec2(send_w, 26.0), Sense::click());
             ui.painter().rect_filled(
                 rect,
                 7,
                 if has {
                     colors.accent
                 } else {
-                    egui::Color32::TRANSPARENT
+                    colors.surface
                 },
             );
             icons::draw(
                 ui,
-                egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
+                egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0)),
                 Icon::ArrowUp,
                 if has { colors.bg } else { colors.dim },
             );
+            let send = if has {
+                send.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                send
+            };
             if has
                 && send
                     .on_hover_text(
