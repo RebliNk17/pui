@@ -399,3 +399,29 @@ fn workspace_clarifies_unknown_and_ambiguous_targets_and_reports_real_dependenci
     assert!(t.answer.contains("waiting for"));
     assert!(commands.try_recv().is_err());
 }
+
+#[test]
+fn public_text_keeps_security_and_task_prose_while_redacting_real_secrets_in_place() {
+    let prose = "Audited task-desk, flask-cors, and risk-level checks. Fixed password hashing and API key validation for Wiz CVE findings.";
+    assert_eq!(public_text(prose, 500), prose);
+
+    let with_thinking = "<thinking>private chain of thought</thinking> Public summary ready.";
+    assert_eq!(public_text(with_thinking, 500), "Public summary ready.");
+
+    let with_secrets = "Found ghp_1234567890abcdefghij123456 and AKIAIOSFODNN7EXAMPLE and sk-ant-api03-abcdefghijklmnop123456 and Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig and api_key=my_secret_value_12345 in fixture.";
+    let cleaned = public_text(with_secrets, 500);
+    assert!(cleaned.starts_with("Found [REDACTED]"));
+    assert!(cleaned.ends_with("in fixture."));
+    assert!(!cleaned.contains("ghp_123456"));
+    assert!(!cleaned.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!cleaned.contains("sk-ant-api03"));
+    assert!(!cleaned.contains("eyJhbGci"));
+    assert!(!cleaned.contains("my_secret_value_12345"));
+
+    let with_pem = "Header\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\nFooter";
+    let cleaned_pem = public_text(with_pem, 500);
+    assert!(cleaned_pem.contains("Header"));
+    assert!(cleaned_pem.contains("[REDACTED PRIVATE KEY]"));
+    assert!(cleaned_pem.contains("Footer"));
+    assert!(!cleaned_pem.contains("MIIEpAIBAAKCAQEA"));
+}

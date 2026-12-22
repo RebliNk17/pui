@@ -28,46 +28,14 @@ struct Pending {
 
 // Store only bounded public prose. Never read thinking, system/developer messages,
 // tool arguments/results, environment, or session files. Never copy assembled stage prompts.
-// Avoid copying probable credentials even from ordinary displayed assistant text.
+// Redact genuine secret values in place instead of wiping ordinary security/task prose
+// (e.g. "task-desk", "risk-score", "password hashing", "API key rotation").
 pub(super) fn public_text(s: &str, limit: usize) -> String {
-    let s = s.trim();
-    let lower = s.to_ascii_lowercase();
-    if [
-        "-----begin ",
-        "private key",
-        "authorization:",
-        "bearer ",
-        "api_key",
-        "api key:",
-        "apikey",
-        "password",
-        "access_token",
-        "token=",
-        "token\"",
-        "secret\"",
-        "api-key",
-        "api key=",
-        "client_secret",
-        "credentials:",
-        "token:",
-        "secret=",
-        "secret:",
-        "sk-",
-        "ghp_",
-        "github_pat_",
-        "akia",
-        "xoxb-",
-        "xoxp-",
-        "<thinking>",
-        "<analysis>",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
-    {
-        return "[Potentially sensitive content withheld]".into();
-    }
+    let stripped = strip_tagged_block(&strip_tagged_block(s.trim(), "thinking"), "analysis");
+    let redacted = redact_secrets_in_place(&stripped);
+    let trimmed = redacted.trim();
     let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
+    for (i, c) in trimmed.chars().enumerate() {
         if i == limit {
             out.push_str(" … [truncated]");
             break;
@@ -78,6 +46,211 @@ pub(super) fn public_text(s: &str, limit: usize) -> String {
         {
             out.push(c)
         }
+    }
+    out
+}
+
+fn strip_tagged_block(input: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find(&open) {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        let after_open = start + open.len();
+        if let Some(end_rel) = lower[after_open..].find(&close) {
+            cursor = after_open + end_rel + close.len();
+        } else {
+            // Unclosed thinking/analysis tag: drop only the trailing unclosed block.
+            return out;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b'~')
+}
+
+fn redact_secrets_in_place(input: &str) -> String {
+    // 1. Redact PEM private key blocks in place.
+    let mut text = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = input[cursor..].find("-----BEGIN ") {
+        let start = cursor + rel;
+        let line_end = input[start..]
+            .find('\n')
+            .map(|n| start + n)
+            .unwrap_or(input.len());
+        if input[start..line_end]
+            .to_ascii_uppercase()
+            .contains("PRIVATE KEY")
+        {
+            text.push_str(&input[cursor..start]);
+            text.push_str("[REDACTED PRIVATE KEY]");
+            if let Some(end_rel) = input[line_end..].find("-----END ") {
+                let end_start = line_end + end_rel;
+                let end_finish = input[end_start..]
+                    .find("-----")
+                    .and_then(|_| {
+                        input[end_start + 9..]
+                            .find("-----")
+                            .map(|k| end_start + 9 + k + 5)
+                    })
+                    .unwrap_or(input.len());
+                cursor = end_finish;
+            } else {
+                cursor = input.len();
+                break;
+            }
+        } else {
+            text.push_str(&input[cursor..line_end]);
+            cursor = line_end;
+        }
+    }
+    text.push_str(&input[cursor..]);
+
+    // 2. Redact known provider token prefixes at token boundaries, plus Bearer tokens
+    //    and explicit inline `key=value` / `key: value` secret literals.
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary_before =
+            i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+        if boundary_before {
+            let rest = &text[i..];
+            // High-confidence token prefixes (require realistic secret length >= 16).
+            let matched_prefix = [
+                ("github_pat_", 20usize),
+                ("ghp_", 20),
+                ("gho_", 20),
+                ("ghu_", 20),
+                ("ghs_", 20),
+                ("xoxb-", 14),
+                ("xoxp-", 14),
+                ("xoxa-", 14),
+                ("xoxs-", 14),
+                ("sk-ant-", 16),
+                ("sk-proj-", 16),
+                ("sk-live-", 16),
+                ("sk-", 24),
+            ]
+            .iter()
+            .find_map(|&(pfx, min_len)| {
+                if rest.starts_with(pfx) {
+                    let len = rest
+                        .as_bytes()
+                        .iter()
+                        .take_while(|&&b| is_token_char(b))
+                        .count();
+                    (len >= min_len).then_some(len)
+                } else {
+                    None
+                }
+            });
+            if let Some(len) = matched_prefix {
+                out.push_str("[REDACTED]");
+                i += len;
+                continue;
+            }
+            // AWS Access Key ID (`AKIA` + 16 uppercase alphanumeric chars).
+            if rest.starts_with("AKIA") && rest.len() >= 20 {
+                let id_ok = rest.as_bytes()[4..20]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+                let boundary_after =
+                    rest.len() == 20 || !rest.as_bytes()[20].is_ascii_alphanumeric();
+                if id_ok && boundary_after {
+                    out.push_str("[REDACTED]");
+                    i += 20;
+                    continue;
+                }
+            }
+            // `Bearer <token>` (case-insensitive, UTF-8 safe byte check, token >= 16 chars).
+            if rest.len() > 22 && rest.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
+                let tok_start = i + 7;
+                let tok_len = bytes[tok_start..]
+                    .iter()
+                    .take_while(|&&b| is_token_char(b))
+                    .count();
+                if tok_len >= 16 {
+                    out.push_str(&text[i..tok_start]);
+                    out.push_str("[REDACTED]");
+                    i = tok_start + tok_len;
+                    continue;
+                }
+            }
+            // Inline secret literal assignments like `api_key=...`, `password: ...`, `client_secret="..."`.
+            let rest_bytes = rest.as_bytes();
+            let assign_key = [
+                "api_key",
+                "api-key",
+                "apikey",
+                "access_token",
+                "client_secret",
+                "password",
+                "secret",
+            ]
+            .iter()
+            .find(|&&k| {
+                rest_bytes.len() >= k.len()
+                    && rest_bytes[..k.len()].eq_ignore_ascii_case(k.as_bytes())
+            })
+            .copied();
+            if let Some(key) = assign_key {
+                let mut pos = i + key.len();
+                // Allow optional closing quote around JSON key name (e.g. `"api_key": "..."`).
+                if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+                    pos += 1;
+                }
+                while pos < bytes.len() && bytes[pos] == b' ' {
+                    pos += 1;
+                }
+                if pos < bytes.len() && matches!(bytes[pos], b'=' | b':') {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos] == b' ' {
+                        pos += 1;
+                    }
+                    let quote = if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+                        let q = bytes[pos];
+                        pos += 1;
+                        Some(q)
+                    } else {
+                        None
+                    };
+                    let val_start = pos;
+                    let val_len = bytes[val_start..]
+                        .iter()
+                        .take_while(|&&b| is_token_char(b))
+                        .count();
+                    let val = &text[val_start..val_start + val_len];
+                    // Only redact values that look like actual literal credentials (>= 12 chars,
+                    // not env-var placeholders like `$API_KEY` or prose words).
+                    let looks_like_secret = val_len >= 12
+                        && !val.starts_with('$')
+                        && val.bytes().any(|b| {
+                            b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'+')
+                        });
+                    if looks_like_secret {
+                        out.push_str(&text[i..val_start]);
+                        out.push_str("[REDACTED]");
+                        i = val_start + val_len;
+                        if quote.is_some() && i < bytes.len() && bytes[i] == quote.unwrap() {
+                            out.push(bytes[i] as char);
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
