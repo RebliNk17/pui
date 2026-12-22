@@ -102,18 +102,17 @@ fn empty_composer_rotates_secondary_hints_but_keeps_the_primary_action_static() 
         app.prefs.settings.delivery = settings::DeliveryMode::Steer;
         let out = frame(&ctx, &mut app, 0.0, 900.0);
         assert!(contains(&out, "Ask a follow-up…"));
-        assert!(contains(&out, "to steer"));
+        assert!(!contains(&out, "to steer"));
         assert!(
             !texts(&out)
                 .iter()
                 .any(|(t, _)| t.contains("Bypass all permissions"))
         );
         let out = frame(&ctx, &mut app, 5.0, 900.0);
-        assert!(contains(&out, &format!("{command}Enter to queue…")));
-        assert!(contains(&out, "to steer"));
+        assert!(contains(&out, "Ask a follow-up…"));
         let out = frame(&ctx, &mut app, 10.0, 900.0);
-        assert!(contains(&out, "Shift+Enter for a new line…"));
-        assert!(contains(&out, "to steer"));
+        assert!(contains(&out, "Ask a follow-up…"));
+        let _ = command;
         assert!(app.draft.is_empty());
         assert!(app.deliveries.is_empty());
     }
@@ -126,15 +125,17 @@ fn primary_hint_matches_idle_and_both_busy_delivery_modes() {
     app.focus_composer = false;
     ctx.set_os(egui::os::OperatingSystem::Mac);
     app.prefs.settings.delivery = settings::DeliveryMode::Queue;
-    assert!(contains(&frame(&ctx, &mut app, 0.0, 900.0), "to send"));
+    assert!(contains(&frame(&ctx, &mut app, 0.0, 900.0), "Message Pi…"));
     app.state.busy = true;
-    assert!(contains(&frame(&ctx, &mut app, 1.0, 900.0), "to queue"));
     assert!(contains(
-        &frame(&ctx, &mut app, 6.0, 900.0),
-        "⌘Enter to steer…"
+        &frame(&ctx, &mut app, 1.0, 900.0),
+        "Ask a follow-up…"
     ));
     app.prefs.settings.delivery = settings::DeliveryMode::Steer;
-    assert!(contains(&frame(&ctx, &mut app, 7.0, 900.0), "to steer"));
+    assert!(contains(
+        &frame(&ctx, &mut app, 7.0, 900.0),
+        "Ask a follow-up…"
+    ));
 }
 
 #[test]
@@ -146,17 +147,18 @@ fn focusing_keeps_both_hints_but_typing_hides_them_without_consuming_draft_width
     frame(&ctx, &mut app, 0.0, 900.0);
     let out = frame(&ctx, &mut app, 100.0, 900.0);
     assert!(contains(&out, "Ask a follow-up…"));
-    assert!(contains(&out, "to steer"));
     assert_eq!(app.composer_hints.next_at, None);
     app.draft = "Keep **this** draft exactly as typed".into();
     let original = app.draft.clone();
     let out = frame(&ctx, &mut app, 101.0, 900.0);
     assert!(!contains(&out, "Ask a follow-up…"));
-    assert!(!contains(&out, "to steer"));
     assert!(!contains(&out, "↵"));
     assert_eq!(app.draft, original);
     app.draft.clear();
-    assert!(contains(&frame(&ctx, &mut app, 102.0, 900.0), "to steer"));
+    assert!(contains(
+        &frame(&ctx, &mut app, 102.0, 900.0),
+        "Ask a follow-up…"
+    ));
 }
 
 #[test]
@@ -176,14 +178,14 @@ fn hints_fit_without_overlap_in_light_dark_narrow_and_zoomed_composers() {
                 let painted = texts(&out);
                 let (_, prompt) = painted
                     .iter()
-                    .find(|(t, _)| t.ends_with("to queue…"))
+                    .find(|(t, _)| t == "Ask a follow-up…")
                     .unwrap();
-                let (_, key) = painted.iter().find(|(t, _)| t == "↵").unwrap();
-                let (_, label) = painted.iter().find(|(t, _)| t == "to steer").unwrap();
-                assert!(prompt.right() < key.left(), "prompt={prompt:?} key={key:?}");
-                assert!(key.right() < label.left());
-                assert!(label.right() <= ctx.screen_rect().right());
-                assert!(!painted.iter().any(|(t, _)| t.contains("Enter: Steer")));
+                assert!(prompt.right() <= ctx.screen_rect().right());
+                assert!(
+                    !painted
+                        .iter()
+                        .any(|(t, _)| t == "↵" || t.contains("Enter: Steer"))
+                );
             }
         }
     }
@@ -281,13 +283,9 @@ fn dedicated_demo_shows_real_hints_without_enabling_send() {
     assert!(app.demo);
     assert!(app.client.is_none());
     assert!(contains(&out, "Ask a follow-up…"));
-    assert!(contains(&out, "to steer"));
+    assert!(!contains(&out, "to steer"));
     let out = frame(&ctx, &mut app, 5.0, 900.0);
-    assert!(
-        texts(&out)
-            .iter()
-            .any(|(text, _)| text.ends_with("to queue…"))
-    );
+    assert!(contains(&out, "Ask a follow-up…"));
     assert!(app.deliveries.is_empty());
 }
 

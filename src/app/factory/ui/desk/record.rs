@@ -474,51 +474,9 @@ impl Pui {
                     )
                 });
                 fold.show_body_unindented(ui, |ui| {
-                    egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.;
-                        if s.attempt > 0 {
-                            ui.label(theme::small(
-                                ui,
-                                format!("Attempt {} · ${:.2}", s.attempt, s.cost_usd),
-                            ));
-                        }
-                        if let Some(error) = &s.error {
-                            let explanation = if error.starts_with("Expected one explicit ") {
-                                crate::app::factory::runner::verdict_review_reason(
-                                    s.capability,
-                                    &s.artifact,
-                                )
-                                .unwrap_or(error)
-                            } else {
-                                error
-                            };
-                            ui.label(RichText::new(explanation).size(12.).color(c.muted));
-                        }
-                        if !s.summary.trim().is_empty() && s.error.as_ref() != Some(&s.summary) {
-                            crate::app::factory::inspector::contained_markdown(ui, &s.summary);
-                        } else if s.status == StageStatus::Pending && s.attempt == 0 {
-                            ui.label(theme::small(ui, "Not started. No worker output yet."));
-                        }
-                        let owner = agents::FactoryWorkerOwner::Stage {
-                            run_id: r.id.clone(),
-                            stage_idx: idx,
-                        };
-                        if let Some(aid) = &s.agent_id
-                            && self.owns_factory_worker(aid, &owner)
-                            && ui.link("Inspect worker").clicked()
-                        {
-                            self.open_factory_inspector(owner, aid.clone());
-                        }
-                        self.stage_conversations(ui, r, idx);
-                        if s.agent_id.is_none() && s.attempt > 0 {
-                            ui.label(theme::small(ui, "No current worker identity recorded."));
-                        }
-                        if !s.artifact.trim().is_empty() {
-                            ui.collapsing("Saved stage output", |ui| {
-                                crate::app::factory::inspector::contained_markdown(ui, &s.artifact);
-                            });
-                        }
-                    });
+                    // CollapsingState animates the body but does not give its children
+                    // a unique persistent ID namespace.
+                    ui.push_id(id.with("body"), |ui| self.desk_step_body(ui, r, idx, s, c));
                 });
                 if idx + 1 < r.stages.len() {
                     ui.separator();
@@ -530,6 +488,77 @@ impl Pui {
             ui,
             "Expand a step to see saved output and worker activity.",
         ));
+    }
+    fn desk_step_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        r: &FactoryRun,
+        idx: usize,
+        s: &crate::factory::orchestrator::StageExecution,
+        c: &theme::Palette,
+    ) {
+        egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.;
+            let owner = agents::FactoryWorkerOwner::Stage {
+                run_id: r.id.clone(),
+                stage_idx: idx,
+            };
+            let inspectable = s
+                .agent_id
+                .as_ref()
+                .filter(|aid| self.owns_factory_worker(aid, &owner))
+                .cloned();
+            if s.attempt > 0 || inspectable.is_some() {
+                ui.horizontal(|ui| {
+                    if s.attempt > 0 {
+                        ui.label(theme::small(
+                            ui,
+                            format!("Attempt {} · ${:.2}", s.attempt, s.cost_usd),
+                        ));
+                    }
+                    if let Some(aid) = inspectable {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if prompt_ui::button(
+                                ui,
+                                "Inspect worker",
+                                prompt_ui::Button::Secondary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.open_factory_inspector(owner.clone(), aid);
+                            }
+                        });
+                    }
+                });
+            }
+            if let Some(error) = &s.error {
+                let explanation = if error.starts_with("Expected one explicit ") {
+                    crate::app::factory::runner::verdict_review_reason(s.capability, &s.artifact)
+                        .unwrap_or(error)
+                } else {
+                    error
+                };
+                ui.label(RichText::new(explanation).size(12.).color(c.muted));
+            }
+            if !s.artifact.trim().is_empty() {
+                // Show saved stage output directly (default open) when the user clicked "View output"
+                // so they don't have to click a second nested disclosure just to read the output.
+                egui::CollapsingHeader::new("Saved stage output")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        crate::app::factory::inspector::contained_markdown(ui, &s.artifact);
+                    });
+            } else if !s.summary.trim().is_empty() && s.error.as_ref() != Some(&s.summary) {
+                crate::app::factory::inspector::contained_markdown(ui, &s.summary);
+            } else if s.status == StageStatus::Pending && s.attempt == 0 {
+                ui.label(theme::small(ui, "Not started. No worker output yet."));
+            }
+            self.stage_conversations(ui, r, idx);
+            if s.agent_id.is_none() && s.attempt > 0 {
+                ui.label(theme::small(ui, "No current worker identity recorded."));
+            }
+        });
     }
     fn desk_aside(&mut self, ui: &mut egui::Ui, r: &FactoryRun, t: &Intent) {
         self.desk_task_links(ui, t);

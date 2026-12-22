@@ -53,7 +53,6 @@ pub(super) struct Snapshot {
 
 enum Action {
     None,
-    Back,
     ToggleTask,
     RequestCancel,
 }
@@ -465,7 +464,6 @@ impl Pui {
 
         match action {
             Action::None => {}
-            Action::Back => self.close_factory_conversation(),
             Action::ToggleTask => {
                 if let Some(i) = self.factory.inspector.as_mut() {
                     i.task_expanded = !i.task_expanded;
@@ -530,14 +528,39 @@ fn render(ui: &mut egui::Ui, snapshot: &Snapshot, task_expanded: bool, agent_id:
     let colors = theme::palette(ui.ctx());
     let mut action = Action::None;
 
+    // Compact worker identity header (no duplicate "Back to Factory" button since the
+    // drawer already has a crisp × close button, and no 3-line boilerplate wall).
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        icons::inline(ui, Icon::Spark, colors.accent);
+        ui.add(
+            egui::Label::new(
+                RichText::new(&snapshot.title)
+                    .size(14.5)
+                    .strong()
+                    .color(colors.text),
+            )
+            .wrap(),
+        );
+    });
+    ui.add_space(5.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        if prompt_ui::button(ui, "‹ Back to Factory", prompt_ui::Button::Secondary, true)
-            .on_hover_text("Return to Software Factory (tab, selected run and draft are kept)")
-            .clicked()
-        {
-            action = Action::Back;
-        }
+        let _ = theme::badge(ui, &snapshot.status, phase_color(snapshot.phase, colors));
+        ui.label(
+            RichText::new(agent_id)
+                .size(11.0)
+                .monospace()
+                .color(colors.dim),
+        );
+        ui.label(
+            RichText::new("Read-only")
+                .size(11.0)
+                .color(colors.dim),
+        )
+        .on_hover_text(
+            "Inspecting never switches chats, answers approvals, or runs actions. Public messages and tool outcomes only; raw arguments and tool payloads are withheld.",
+        );
         if snapshot.can_cancel {
             let label = if snapshot.stage_worker {
                 "Cancel run…"
@@ -549,52 +572,17 @@ fn render(ui: &mut egui::Ui, snapshot: &Snapshot, task_expanded: bool, agent_id:
             }
         }
     });
-    ui.add_space(12.0);
-
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        icons::inline(ui, Icon::Spark, colors.accent);
+    if !snapshot.context.is_empty() {
+        ui.add_space(4.0);
         ui.add(
             egui::Label::new(
-                RichText::new(&snapshot.title)
-                    .size(17.0)
-                    .strong()
-                    .color(colors.text),
+                RichText::new(&snapshot.context)
+                    .size(11.5)
+                    .color(colors.muted),
             )
             .wrap(),
         );
-    });
-    ui.add_space(2.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(&snapshot.context)
-                .size(12.0)
-                .color(colors.muted),
-        )
-        .wrap(),
-    );
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let _ = theme::badge(ui, &snapshot.status, phase_color(snapshot.phase, colors));
-        ui.label(
-            RichText::new(agent_id)
-                .size(11.0)
-                .monospace()
-                .color(colors.dim),
-        );
-    });
-    ui.add_space(6.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(
-                "Inspecting never switches chats, answers approvals, or runs actions. Public messages and tool outcomes only; raw arguments and tool payloads are withheld.",
-            )
-            .size(11.0)
-            .color(colors.dim),
-        )
-        .wrap(),
-    );
+    }
 
     if snapshot.phase == Phase::Unavailable {
         ui.add_space(14.0);

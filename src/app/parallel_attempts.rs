@@ -811,7 +811,8 @@ impl Pui {
         is_root_workspace && (self.new_chat || self.state.ready())
     }
 
-    /// Renders the compact `1× | 2× | 3×` parallel worktree attempts selector.
+    /// Renders a compact single-pill `1×` / `2×` / `3×` parallel worktree attempts switcher
+    /// (clicking cycles 1× → 2× → 3× → 1×; right-click picks a count directly).
     pub(in crate::app) fn parallel_attempts_selector(&mut self, ui: &mut egui::Ui) {
         if !self.parallel_attempts_eligible() {
             return;
@@ -819,68 +820,85 @@ impl Pui {
         let colors = theme::palette(ui.ctx());
         let selected = self.parallel_attempts.selected_count.clamp(1, 3);
         let enabled = !self.demo && !self.loading_chat;
-
-        egui::Frame::new()
-            .fill(colors.surface)
-            .stroke(Stroke::new(1.0, colors.border))
-            .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(3, 2))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+        let is_multi = selected > 1;
+        let label = format!("{selected}×");
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 22.0), Sense::click());
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            for count in [1_usize, 2, 3] {
+                d.insert_temp(egui::Id::new(("parallel-attempts-choice", count)), rect);
+            }
+        });
+        if is_multi {
+            ui.painter()
+                .rect_filled(rect, 6, colors.accent.gamma_multiply(0.18));
+            ui.painter().rect_stroke(
+                rect,
+                6,
+                Stroke::new(1.0, colors.accent.gamma_multiply(0.45)),
+                egui::StrokeKind::Inside,
+            );
+        } else if resp.hovered() && enabled {
+            ui.painter().rect_filled(rect, 6, colors.hover);
+        }
+        let fg = if is_multi {
+            colors.accent
+        } else if enabled {
+            if resp.hovered() {
+                colors.text
+            } else {
+                colors.muted
+            }
+        } else {
+            colors.dim
+        };
+        let font = if is_multi {
+            FontId::new(11.5, egui::FontFamily::Name("body-bold".into()))
+        } else {
+            FontId::proportional(11.5)
+        };
+        let galley = ui.painter().layout_no_wrap(label, font, fg);
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, fg);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::RadioButton,
+                enabled,
+                is_multi,
+                format!("{selected}x parallel worktree attempts"),
+            )
+        });
+        let resp = if enabled {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            resp
+        };
+        let resp = resp.on_hover_text(format!(
+            "{SELECTOR_TOOLTIP}\nCurrently {selected}× · click to cycle (1× / 2× / 3×)"
+        ));
+        if resp.clicked() && enabled {
+            self.parallel_attempts.selected_count = match selected {
+                1 => 2,
+                2 => 3,
+                _ => 1,
+            };
+        }
+        if enabled {
+            resp.context_menu(|ui| {
+                theme::menu_controls(ui);
                 for count in [1_usize, 2, 3] {
-                    let is_active = selected == count;
-                    let label = format!("{count}×");
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(24.0, 20.0), Sense::click());
-                    #[cfg(test)]
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(egui::Id::new(("parallel-attempts-choice", count)), rect);
-                    });
-                    if is_active {
-                        ui.painter()
-                            .rect_filled(rect, 5, colors.accent.gamma_multiply(0.20));
-                        ui.painter().rect_stroke(
-                            rect,
-                            5,
-                            Stroke::new(1.0, colors.accent.gamma_multiply(0.55)),
-                            egui::StrokeKind::Inside,
-                        );
-                    } else if resp.hovered() && enabled {
-                        ui.painter().rect_filled(rect, 5, colors.hover);
-                    }
-                    let fg = if is_active {
-                        colors.accent
-                    } else if enabled {
-                        colors.muted
+                    let item = if count == 1 {
+                        "1× · Single chat".to_owned()
                     } else {
-                        colors.dim
+                        format!("{count}× · {count} parallel worktrees")
                     };
-                    let font = if is_active {
-                        FontId::new(11.0, egui::FontFamily::Name("body-bold".into()))
-                    } else {
-                        FontId::proportional(11.0)
-                    };
-                    let galley = ui.painter().layout_no_wrap(label.clone(), font, fg);
-                    ui.painter()
-                        .galley(rect.center() - galley.size() * 0.5, galley, fg);
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::RadioButton,
-                            enabled,
-                            is_active,
-                            format!("{count}x parallel worktree attempts"),
-                        )
-                    });
-                    let resp = if enabled {
-                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    } else {
-                        resp
-                    };
-                    if resp.on_hover_text(SELECTOR_TOOLTIP).clicked() && enabled {
+                    if ui.selectable_label(selected == count, item).clicked() {
                         self.parallel_attempts.selected_count = count;
+                        ui.close();
                     }
                 }
             });
+        }
     }
 
     /// Intercepts composer submit when `selected_count > 1` (`2` or `3`) to launch

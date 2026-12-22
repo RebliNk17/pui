@@ -146,39 +146,17 @@ impl Pui {
             painter.galley(origin, galley, colors.dim);
             return;
         }
-        let label = painter.layout_no_wrap(
-            format!("to {}", action.label()),
-            FontId::proportional(10.0),
-            colors.dim,
-        );
-        let key = painter.layout_no_wrap("↵".into(), FontId::proportional(11.0), colors.muted);
-        let key_size = egui::vec2(key.size().x + 10.0, 17.0);
-        let hint_width = key_size.x + 6.0 + label.size().x;
-        let key_rect = egui::Rect::from_min_size(
-            egui::pos2((rect.right() - hint_width).max(origin.x), origin.y),
-            key_size,
-        );
-        painter.rect(
-            key_rect,
-            3,
-            colors.surface,
-            Stroke::new(1.0, colors.border),
-            egui::StrokeKind::Inside,
-        );
-        painter.galley(key_rect.center() - key.size() / 2.0, key, colors.muted);
-        painter.galley(
-            egui::pos2(
-                key_rect.right() + 6.0,
-                key_rect.center().y - label.size().y / 2.0,
-            ),
-            label,
-            colors.dim,
-        );
-        // Truncate only the empty-state hint. Drafts retain the editor's full width.
-        let width = (key_rect.left() - 16.0 - origin.x).max(0.0);
+        // Calm, static placeholder matching our approved minimal composer design
+        // (no noisy rotating tips or boxed `[↵] to send` badge inside the editor).
+        let placeholder = if action == Action::Send {
+            "Message Pi…"
+        } else {
+            "Ask a follow-up…"
+        };
+        let width = (rect.right() - 8.0 - origin.x).max(0.0);
         if width > 24.0 {
             let mut job = egui::text::LayoutJob::simple_singleline(
-                prompts[index].clone(),
+                placeholder.into(),
                 FontId::proportional(14.0),
                 colors.dim,
             );
@@ -186,6 +164,7 @@ impl Pui {
             let galley = painter.layout_job(job);
             painter.galley(origin, galley, colors.dim);
         }
+        let _ = (index, prompts);
     }
 }
 

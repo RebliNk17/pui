@@ -169,7 +169,7 @@ fn stage_inspect_stays_in_factory_and_renders_styled_task_and_output() {
         assert_eq!(app.agents.active, root, "inspection never switches chats");
         let inspector = app.factory.inspector.as_ref().expect("inspector opened");
         assert_eq!(inspector.agent_id, aid);
-        assert!(has(&shown, "Back to Factory"));
+        assert!(has(&shown, "Worker output"));
         assert!(
             has(&shown, "Connecting"),
             "actual live status shown: {shown:?}"
@@ -208,7 +208,25 @@ fn stage_inspect_stays_in_factory_and_renders_styled_task_and_output() {
             );
         }
 
-        click(&ctx, &mut app, "‹ Back to Factory");
+        let close_pos = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("factory-drawer-close-rect")))
+            .expect("drawer close button")
+            .center();
+        for pressed in [true, false] {
+            frame(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(close_pos),
+                    egui::Event::PointerButton {
+                        pos: close_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
         assert!(app.factory.inspector.is_none());
         assert!(app.factory.open);
         assert_eq!(app.factory.tab, FactoryTab::Floor);
@@ -260,7 +278,25 @@ fn refiner_inspect_stays_in_factory_preserves_draft_and_cancels_only_its_worker(
     let shown = frame(&ctx, &mut app, Vec::new());
     assert!(has(&shown, "Stopped"));
     assert!(!has(&shown, "Cancel structuring"));
-    click(&ctx, &mut app, "‹ Back to Factory");
+    let close_pos = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("factory-drawer-close-rect")))
+        .expect("drawer close button")
+        .center();
+    for pressed in [true, false] {
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(close_pos),
+                egui::Event::PointerButton {
+                    pos: close_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
     assert_eq!(app.factory.tab, FactoryTab::Queue);
     assert!(app.factory.draft.open);
 }
@@ -311,7 +347,7 @@ fn waiting_queued_and_unavailable_states_never_approve_or_route() {
     let shown = click(&ctx, &mut app, "Keep running");
     assert!(!app.factory.inspector.as_ref().unwrap().confirm_cancel);
     assert_eq!(app.factory.store.runs[0].status, RunStatus::Running);
-    assert!(has(&shown, "Back to Factory"));
+    assert!(has(&shown, "Worker output"));
     click(&ctx, &mut app, "Cancel run…");
     click(&ctx, &mut app, "Cancel run");
     assert_eq!(app.factory.store.runs[0].status, RunStatus::Cancelled);

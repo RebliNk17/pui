@@ -280,44 +280,62 @@ impl Pui {
             .as_ref()
             .and_then(|i| i.address.clone());
         let focus = std::mem::take(&mut self.factory.conversation.focus);
-        egui::Frame::NONE.inner_margin(16).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if workspace {
-                    ui.label(theme::caption(ui, "WORKSPACE CONVERSATION"));
-                } else if ui.link("Open orchestrator").clicked() {
-                    self.open_factory_chat();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let close = ui.link(if workspace {
-                        "Close chat"
-                    } else {
-                        "Close output"
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(if workspace {
+                            "Factory orchestrator"
+                        } else {
+                            "Worker output"
+                        })
+                        .size(15.)
+                        .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        let close = icons::button(
+                            ui,
+                            Icon::Close,
+                            if workspace {
+                                "Close chat"
+                            } else {
+                                "Close output"
+                            },
+                        );
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new("factory-drawer-close-rect"), close.rect);
+                        });
+                        if focus && !workspace {
+                            close.request_focus();
+                        }
+                        if close.clicked() {
+                            self.close_factory_conversation();
+                        }
+                        if !workspace
+                            && prompt_ui::button(
+                                ui,
+                                "Orchestrator",
+                                prompt_ui::Button::Secondary,
+                                true,
+                            )
+                            .on_hover_text("Switch to Factory orchestrator chat")
+                            .clicked()
+                        {
+                            self.open_factory_chat();
+                        }
                     });
-                    if focus && !workspace {
-                        close.request_focus();
-                    }
-                    if close.clicked() {
-                        self.close_factory_conversation();
-                    }
                 });
+                if workspace {
+                    ui.add_space(2.);
+                    ui.label(theme::small(
+                        ui,
+                        "One conversation for all tasks. No worker selection needed.",
+                    ));
+                }
             });
-            ui.add_space(4.);
-            ui.label(
-                egui::RichText::new(if workspace {
-                    "Factory orchestrator"
-                } else {
-                    "Worker output"
-                })
-                .size(23.)
-                .strong(),
-            );
-            if workspace {
-                ui.label(theme::small(
-                    ui,
-                    "One conversation for all tasks. No worker selection needed.",
-                ));
-            }
-        });
         if !self.factory.conversation.workspace && self.factory.inspector.is_none() {
             return;
         }

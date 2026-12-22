@@ -22,6 +22,9 @@ fn pos(out: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
 fn click(ctx: &egui::Context, app: &mut Pui, w: f32, text: &str) {
     let out = frame(ctx, app, w, vec![]);
     let p = pos(&out, text).unwrap_or_else(|| panic!("Missing {text:?}"));
+    click_at(ctx, app, w, p);
+}
+fn click_at(ctx: &egui::Context, app: &mut Pui, w: f32, p: egui::Pos2) {
     for pressed in [true, false] {
         frame(
             ctx,
@@ -310,6 +313,76 @@ fn approved_desk_keeps_long_request_behind_a_disclosure_and_preserves_geometry_i
     );
     assert_eq!(app.factory.store.intents[index].objective, objective);
 }
+#[test]
+fn expanded_steps_keep_independent_saved_output_disclosures() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = Pui::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        crate::Options {
+            demo: true,
+            ..Default::default()
+        },
+    );
+    app.open_factory();
+    app.open_factory_desk_sample("interrupted");
+    ctx.style_mut(|s| s.animation_time = 0.);
+    ctx.options_mut(|o| o.warn_on_id_clash = true);
+    let run = app.factory.store.runs.last_mut().unwrap();
+    run.stages[0].artifact = "## First stage evidence".into();
+    run.stages[1].artifact = "## Second stage evidence".into();
+    let first = run.stages[0].capability.label();
+    let second = run.stages[1].capability.label();
+    let w = 1250.;
+    click(&ctx, &mut app, w, first);
+    click(&ctx, &mut app, w, second);
+    let check = |app: &mut Pui| {
+        let out = frame(&ctx, app, w, vec![]);
+        for shape in &out.shapes {
+            assert_no_id_clash(&shape.shape);
+        }
+        out
+    };
+    let disclosure = |out: &egui::FullOutput, index: usize| {
+        let mut matches = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Saved stage output" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        });
+        matches
+            .nth(index)
+            .expect("both nested disclosures are visible")
+    };
+    let out = check(&mut app);
+    // Saved stage outputs open directly when a step is expanded and toggle independently.
+    assert!(pos(&out, "First stage evidence").is_some());
+    assert!(pos(&out, "Second stage evidence").is_some());
+    click_at(&ctx, &mut app, w, disclosure(&out, 0));
+    let out = check(&mut app);
+    assert!(pos(&out, "First stage evidence").is_none());
+    assert!(pos(&out, "Second stage evidence").is_some());
+    click_at(&ctx, &mut app, w, disclosure(&out, 1));
+    let out = check(&mut app);
+    assert!(pos(&out, "First stage evidence").is_none());
+    assert!(pos(&out, "Second stage evidence").is_none());
+    click_at(&ctx, &mut app, w, disclosure(&out, 0));
+    let out = check(&mut app);
+    assert!(pos(&out, "First stage evidence").is_some());
+    assert!(pos(&out, "Second stage evidence").is_none());
+}
+
+fn assert_no_id_clash(shape: &egui::Shape) {
+    match shape {
+        egui::Shape::Text(t) => {
+            let text = &t.galley.job.text;
+            assert!(!text.contains("use of widget ID"), "{text}");
+        }
+        egui::Shape::Vec(children) => children.iter().for_each(assert_no_id_clash),
+        _ => {}
+    }
+}
+
 fn ui_key(key: egui::Key) -> egui::Event {
     egui::Event::Key {
         key,
