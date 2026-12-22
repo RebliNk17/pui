@@ -50,6 +50,7 @@ pub enum Icon {
     Mic,
     Play,
     Quote,
+    Pin,
     Agents,
     Trash,
 }
@@ -141,6 +142,16 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
                 ],
                 s,
             ));
+        }
+        Icon::Pin => {
+            // Upright pushpin: cap, tapered body, wide collar and needle.
+            line((-3.5, -6.5), (3.5, -6.5));
+            line((-2.0, -6.5), (-2.5, -1.5));
+            line((2.0, -6.5), (2.5, -1.5));
+            line((-2.5, -1.5), (-5.0, 1.5));
+            line((2.5, -1.5), (5.0, 1.5));
+            line((-5.0, 1.5), (5.0, 1.5));
+            line((0.0, 1.5), (0.0, 7.0));
         }
         Icon::ArrowUp => {
             line((0.0, 6.0), (0.0, -6.0));

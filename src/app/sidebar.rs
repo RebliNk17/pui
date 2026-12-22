@@ -136,7 +136,7 @@ impl Pui {
                         left: 12,
                         right: 12,
                         top: 0,
-                        bottom: 12,
+                        bottom: 0,
                     }),
             )
             .show(ctx, |ui| {
@@ -184,7 +184,8 @@ impl Pui {
                 // Reserve exactly the footer, then render the session list inside a
                 // CentralPanel so egui clips scrolled rows strictly above the divider.
                 egui::TopBottomPanel::bottom("account-footer-v2")
-                    .exact_height(46.0)
+                    // 1px divider + 4px + 36px row + 4px: equal space above and below.
+                    .exact_height(45.0)
                     .show_separator_line(false)
                     .frame(egui::Frame::new().fill(colors.sidebar))
                     .show_inside(ui, |ui| {
@@ -949,7 +950,7 @@ impl Pui {
                                     let meta = self.prefs.chats.entry(prefs_path).or_default();
                                     if menu_keys::icon_row(
                                         ui,
-                                        Icon::ArrowUp,
+                                        Icon::Pin,
                                         if meta.pinned { "Unpin" } else { "Pin" },
                                         None,
                                         None,
@@ -1576,7 +1577,7 @@ impl Pui {
             }
             if menu_keys::button(
                 ui,
-                Icon::ArrowUp,
+                Icon::Pin,
                 if meta.pinned { "Unpin" } else { "Pin" },
                 egui::Key::P,
                 shortcut,
@@ -2066,7 +2067,8 @@ mod tests {
             app.sessions.truncate(1);
             app.state.busy = true;
             app.draft = "Do not send this".into();
-            app.client = Some(rpc::Client::stub());
+            let (client, _, commands) = rpc::Client::stub_with_records();
+            app.client = Some(client);
             let mut window = eframe::Frame::_new_kittest();
             let mut full_frame = |app: &mut Pui, events| {
                 ctx.run(
@@ -2086,26 +2088,15 @@ mod tests {
             app.begin_rename(app.sessions[0].path.clone());
             full_frame(&mut app, vec![]);
             app.rename_text = "Updated title".into();
-            let before = app
-                .client
-                .as_mut()
-                .unwrap()
-                .enqueue(protocol::command("get_state"))
-                .unwrap();
+            while commands.try_recv().is_ok() {}
             full_frame(&mut app, vec![key(key_code)]);
             assert!(app.rename_chat.is_none());
             assert_eq!(app.draft, "Do not send this");
             assert!(app.state.busy);
-            let after = app
-                .client
-                .as_mut()
-                .unwrap()
-                .enqueue(protocol::command("get_state"))
-                .unwrap();
-            let sequence = |id: &str| id.strip_prefix("pui-").unwrap().parse::<u64>().unwrap();
+            // RPC IDs are shared by every client, so check this chat's own commands.
             assert_eq!(
-                sequence(&after),
-                sequence(&before) + 1,
+                commands.try_iter().collect::<Vec<_>>(),
+                Vec::<Value>::new(),
                 "Rename keys must not send any RPC commands"
             );
         }
@@ -3362,6 +3353,34 @@ mod tests {
     #[test]
     fn session_scroll_area_reaches_actual_footer() {
         let ctx = egui::Context::default();
+    fn footer_row_has_equal_space_above_and_below() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        frame(&ctx, &mut app, vec![]);
+        let output = frame(&ctx, &mut app, vec![]);
+        let gear = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("sidebar-settings-gear-rect")))
+            .unwrap();
+        let divider = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. }
+                    if points[0].y == points[1].y
+                        && points[0].x < gear.left()
+                        && points[1].x >= gear.right() - 2.0
+                        && points[0].y < gear.top() =>
+                {
+                    Some(points[0].y)
+                }
+                _ => None,
+            })
+            .fold(0.0_f32, f32::max);
+        let above = gear.center().y - divider;
+        let below = ctx.screen_rect().bottom() - gear.center().y;
+        assert!((above - below).abs() <= 1.5, "above {above}, below {below}");
+    }
+    #[test]
         let mut app = app(&ctx);
         let template = app.sessions[0].clone();
         app.sessions = (0..60)

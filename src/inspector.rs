@@ -239,13 +239,16 @@ pub fn stack_actions<'a>(
                             colors.dim
                         },
                     );
-                    if collapsed && button.is_none() {
+                    if collapsed {
                         let text = summary(card);
                         // Keep all collapsed right-hand summaries (and the Context ring)
                         // aligned to one exact right edge (`rect.right()`), strictly to the
                         // left of `grip_rect` so the hover-only move handle never overlaps `64%`.
                         if let Some(fraction) = context_fraction.filter(|_| card == Card::Context) {
                             context_ring(ui, rect, fraction, &text);
+                        } else if rect.right() - summary_left < 12.0 {
+                            // No room beside the title: keep one row, summary on hover.
+                            response.clone().on_hover_text(text);
                         } else {
                             let right = rect.right();
                             let mut job = egui::text::LayoutJob::simple_singleline(
@@ -405,17 +408,6 @@ pub fn stack_actions<'a>(
                         layout.menu(ui);
                     });
                 });
-                if collapsed && header_action(card).is_some() {
-                    let summary_text = summary(card);
-                    if !summary_text.is_empty() {
-                        ui.horizontal(|ui| {
-                            ui.add_space(20.0);
-                            ui.add(
-                                egui::Label::new(crate::theme::small(ui, summary_text)).truncate(),
-                            );
-                        });
-                    }
-                }
                 if !collapsed {
                     ui.add_space(4.0);
                     let inner_width = (width - 20.0).max(40.0);
@@ -830,6 +822,58 @@ mod tests {
             Card::Environment,
             "drag should move Environment below another card"
         );
+    }
+    #[test]
+    fn collapsed_summary_shares_the_title_row_with_the_header_action() {
+        for (width, fits) in [(184.0, false), (280.0, true), (400.0, true)] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut layout = CardLayout {
+                collapsed: Card::ALL.into_iter().collect(),
+                ..Default::default()
+            };
+            let mut labels: Vec<(String, egui::Rect)> = vec![];
+            for _ in 0..2 {
+                let output = ctx.run(Default::default(), |ctx| {
+                    egui::SidePanel::left("summary-row-test")
+                        .exact_width(width)
+                        .show(ctx, |ui| {
+                            stack_actions(
+                                ui,
+                                &mut layout,
+                                |card| if card == Card::Pulls { "3" } else { "" }.into(),
+                                |card| (card == Card::Pulls).then_some("View"),
+                                None,
+                                |_, _| panic!("collapsed body rendered"),
+                            );
+                        });
+                });
+                labels = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some((
+                            t.galley.text().to_owned(),
+                            t.galley.rect.translate(t.pos.to_vec2()),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            let find = |text: &str| labels.iter().find(|(s, _)| s == text).map(|(_, r)| *r);
+            let title = find("Pull requests").unwrap();
+            let view = find("View").unwrap();
+            match find("3") {
+                Some(count) => {
+                    assert!(
+                        (count.center().y - title.center().y).abs() < 1.5,
+                        "{labels:?}"
+                    );
+                    assert!(count.left() > title.right() && count.right() < view.left());
+                }
+                None => assert!(!fits, "count missing at {width}: {labels:?}"),
+            }
+        }
     }
     #[test]
     fn flat_sections_and_collapsed_context_fit_narrow_themed_panels() {
