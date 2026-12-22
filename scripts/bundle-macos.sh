@@ -68,8 +68,11 @@ plutil -lint "$app/Contents/Info.plist"
 python3 scripts/bundle-chromium-macos.py "$app" "${CARGO_TARGET_DIR:-target}" "$profile"
 python3 scripts/bundle-runtime-macos.py "$app" "${CARGO_TARGET_DIR:-target}"
 python3 scripts/sign-macos.py "$app"
+mkdir -p dist
+touch dist/.metadata_never_index
 if [[ -e dist/Pui.app ]]; then
   previous=$(mktemp -d "$PWD/dist/Pui.previous.XXXXXXXX")
+  touch "$previous/.metadata_never_index"
   mv dist/Pui.app "$previous/Pui.app"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$previous/Pui.app" >/dev/null 2>&1 || true
   echo "Previous bundle retained at $previous/Pui.app"
