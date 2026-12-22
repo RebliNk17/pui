@@ -23,6 +23,7 @@ mod marketplace;
 mod mcp_cli;
 mod media;
 mod memory;
+mod model_names;
 mod pi_migration;
 mod protocol;
 mod pulls;

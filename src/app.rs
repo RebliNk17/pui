@@ -12,6 +12,7 @@ mod chat_find;
 mod completions;
 mod composer_hints;
 mod composer_history;
+mod composer_menu;
 mod composer_rail;
 pub(crate) mod composer_text;
 mod composer_toolbar;
@@ -51,6 +52,7 @@ mod prompt_ui_tests;
 mod prompts;
 mod questions;
 mod quick_entry;
+mod remote_handoff;
 mod remote_host;
 mod resource_reload;
 mod restart;
@@ -188,6 +190,12 @@ pub(super) struct CloudSessionMeta {
     pub(super) branch: Option<String>,
 }
 
+/// Space beside the message for the + button, and for Dictate and Send.
+const ADD_WIDTH: f32 = 30.0;
+const ACTIONS_WIDTH: f32 = 60.0;
+/// Centers a one-line message on the 28-point buttons.
+const EDITOR_INSET: f32 = 3.5;
+
 /// Cloud session list refresh: sessions plus per-session cloud metadata.
 type CloudSessionsUpdate = (
     Vec<Session>,
@@ -241,6 +249,7 @@ pub struct Pui {
     undo_rewind: Option<rewind::UndoRewind>,
     history_drafts: Vec<run_status::WaitingMessage>,
     composer_rail: composer_rail::ComposerRail,
+    handoff: remote_handoff::Handoff,
     prewarm: prewarm::Prewarm,
     quick_entry: quick_entry::QuickEntry,
     waiting: std::collections::BTreeMap<PathBuf, Vec<run_status::WaitingMessage>>,
@@ -302,6 +311,9 @@ pub struct Pui {
     session_watch: Option<sessions::Watch>,
     workspace: Workspace,
     workspace_rx: Option<workspace::read_only::Request<Workspace>>,
+    /// Folder that `workspace` and `workspace_rx` describe.
+    workspace_cwd: PathBuf,
+    known_branches: std::collections::HashMap<PathBuf, String>,
     workspace_retry: bool,
     ctx: egui::Context,
     transcript: Transcript,
@@ -466,6 +478,7 @@ impl Pui {
             undo_rewind: None,
             history_drafts: Vec::new(),
             composer_rail: Default::default(),
+            handoff: Default::default(),
             prewarm: Default::default(),
             quick_entry: Default::default(),
             waiting: Default::default(),
@@ -536,6 +549,8 @@ impl Pui {
             },
             workspace: Workspace::default(),
             workspace_rx: None,
+            workspace_cwd: PathBuf::new(),
+            known_branches: Default::default(),
             workspace_retry: false,
             ctx: cc.egui_ctx.clone(),
             transcript: Transcript::default(),
@@ -1018,7 +1033,18 @@ impl Pui {
     }
 
     fn refresh_workspace(&mut self) {
-        if self.workspace_rx.is_some() || self.demo {
+        if self.demo {
+            return;
+        }
+        if self.workspace_cwd != self.prefs.cwd {
+            // Never show or act on the previous chat's repository.
+            if !self.workspace_cwd.as_os_str().is_empty() {
+                self.workspace_rx = None;
+                self.workspace = Workspace::default();
+            }
+            self.workspace_cwd = self.prefs.cwd.clone();
+        }
+        if self.workspace_rx.is_some() {
             return;
         }
         if changes::git_files::workspace_worker_busy(&self.ctx) {
@@ -1032,6 +1058,24 @@ impl Pui {
             &self.ctx,
             self.prefs.cwd.clone(),
         ));
+    }
+
+    /// Last known branch while Git is still being read. Display only: file lists
+    /// and Git actions always wait for the real result.
+    fn pending_branch(&self) -> Option<&str> {
+        (self.workspace.branch.is_empty()
+            && self.workspace.error.is_none()
+            && (self.workspace_rx.is_some() || self.workspace_retry))
+            .then(|| self.known_branches.get(&self.prefs.cwd))
+            .flatten()
+            .map(String::as_str)
+    }
+
+    /// The local branch to show for this chat, if its folder is a repository.
+    fn local_branch(&self) -> Option<&str> {
+        (self.workspace.is_git && !self.workspace.branch.is_empty())
+            .then_some(self.workspace.branch.as_str())
+            .or_else(|| self.pending_branch())
     }
 
     fn connect(&mut self, ctx: &egui::Context, session: Option<PathBuf>) {
@@ -2055,6 +2099,12 @@ impl Pui {
                     .request_repaint_after(std::time::Duration::from_millis(80));
             } else {
                 self.workspace_retry = false;
+                if result.is_git && !result.branch.is_empty() {
+                    self.known_branches
+                        .insert(self.workspace_cwd.clone(), result.branch.clone());
+                } else {
+                    self.known_branches.remove(&self.workspace_cwd);
+                }
                 self.workspace = result;
                 self.mark_status_line_dirty();
                 self.diff_rx = None; // a refreshed repository snapshot invalidates an in-flight open
@@ -2395,17 +2445,23 @@ impl Pui {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 self.waiting_messages(ui);
                 egui::Frame::NONE
-                    .inner_margin(egui::Margin {
-                        left: 13,
-                        right: 10,
-                        top: 10,
-                        bottom: 7,
-                    })
+                    .inner_margin(7)
                     .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 self.draft_images.show(ui);
                 self.context_chips(ui);
-                self.recall_width = ui.available_width();
+                // [+] [message] [dictate] [send]: the buttons stay on the last line
+                // while the message grows upward.
+                let row_top = ui.cursor().min;
+                let row_width = ui.available_width();
+                let editor_width = (row_width - ADD_WIDTH - ACTIONS_WIDTH).max(24.0);
+                let mut editor = ui.new_child(egui::UiBuilder::new().max_rect(
+                    egui::Rect::from_min_size(
+                        row_top + egui::vec2(ADD_WIDTH, EDITOR_INSET),
+                        egui::vec2(editor_width, (ui.available_height() - 2.0 * EDITOR_INSET).max(0.0)),
+                    ),
+                ));
+                self.recall_width = editor_width;
                 let completing = self.completion_active(ctx);
                 self.completion_keys(ctx);
                 let ghost_completing = if !completing {
@@ -2439,7 +2495,7 @@ impl Pui {
                             .is_some_and(|last| last != cursor_before)
                     });
                 let mut layouter = composer_text::layout;
-                // Only the editor scrolls: delivery/model controls stay below it.
+                // Only the editor scrolls: the settings row stays below it.
                 // Bound growth on short windows and at higher UI zoom as well.
                 let max_height = if self.side_chat.rendering { 72.0 } else { (ctx.screen_rect().height() * 0.3).clamp(48.0, 240.0) };
                 let scroll = egui::ScrollArea::vertical()
@@ -2450,7 +2506,7 @@ impl Pui {
                     .min_scrolled_height(max_height)
                     .auto_shrink([false, true])
                     .animated(false)
-                    .show(ui, |ui| {
+                    .show(&mut editor, |ui| {
                         let decorations = ui.painter().add(egui::Shape::Noop);
                         let mut buffer = composer_text::Buffer {
                             text: &mut self.draft,
@@ -2536,64 +2592,28 @@ impl Pui {
                     submit = true;
                     alternate = ctx.input(|i| i.modifiers.command);
                 }
-                ui.add_space(4.0);
-                let toolbar = self.composer_toolbar_layout(ui, 4.0);
-                let show_attempts = self.parallel_attempts_eligible();
-                let attempts_own_row = show_attempts
-                    && (toolbar.wrap
-                        || (ui.available_width()
-                            - theme::COMPACT_HEIGHT
-                            - toolbar.model
-                            - if toolbar.effort_compact {
-                                composer_toolbar::EFFORT_COMPACT
-                            } else {
-                                self.effort_chip_width(ui)
-                            }
-                            - self.permission_chip_width(ui)
-                            - 120.0)
-                            < 96.0);
-                if toolbar.wrap {
-                    ui.horizontal(|ui| {
-                        ui.set_height(theme::COMPACT_HEIGHT);
-                        theme::compact_controls(ui);
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        self.composer_pickers(ui, &toolbar);
-                    });
-                }
-                if attempts_own_row {
-                    ui.horizontal(|ui| {
-                        ui.set_height(24.0);
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        self.parallel_attempts_selector(ui);
-                    });
-                }
-                ui.horizontal(|ui| {
-                    ui.set_height(theme::COMPACT_HEIGHT);
-                    theme::compact_controls(ui);
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let attach = icons::button(
-                        ui,
-                        Icon::Plus,
-                        "Attach files · right-click to paste an image",
-                    );
-                    if attach.clicked() {
-                        self.pick_images();
-                    }
-                    attach.context_menu(|ui| {
-                        theme::menu_controls(ui);
-                        if ui.button("Paste image from clipboard").clicked() {
-                            self.draft_images.clipboard(ctx);
-                            ui.close();
-                        }
-                    });
-
-                    if !toolbar.wrap {
-                        self.composer_pickers(ui, &toolbar);
-                        if show_attempts && !attempts_own_row {
-                            self.parallel_attempts_selector(ui);
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let row = egui::Rect::from_min_max(
+                    row_top,
+                    egui::pos2(
+                        row_top.x + row_width,
+                        (editor_rect.bottom() + EDITOR_INSET).max(row_top.y + 28.0),
+                    ),
+                );
+                let buttons = egui::Rect::from_min_max(
+                    egui::pos2(row.left(), row.bottom() - 28.0),
+                    row.max,
+                );
+                let mut add = ui.new_child(egui::UiBuilder::new().id_salt("add").max_rect(buttons));
+                self.composer_add_menu(&mut add, ctx);
+                let mut actions = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("actions")
+                        .max_rect(buttons)
+                        .layout(Layout::right_to_left(Align::Center)),
+                );
+                actions.spacing_mut().item_spacing.x = 4.0;
+                {
+                    let ui = &mut actions;
                         let busy = !self.state.ready();
                         let has_payload = !self.draft.trim().is_empty()
                             || self.context_chips.has_quotes()
@@ -2716,11 +2736,16 @@ impl Pui {
                             }
                         }
                         self.composer_mic_button(ui, ctx);
-                        self.composer_context_ring(ui);
-                        self.composer_branch_pill(ui, ctx);
+                }
+                ui.advance_cursor_after_rect(row);
                     });
-                });
-                    });
+                let (line, _) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter()
+                    .hline(line.x_range(), line.center().y, Stroke::new(1.0, colors.border));
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(7, 4))
+                    .show(ui, |ui| self.composer_settings_row(ui, ctx));
             });
         if let Some((anchor, layer)) = completion_anchor {
             self.completion_popup(ctx, anchor, layer);
@@ -2898,8 +2923,8 @@ impl Pui {
         }
 
         let center = rect.center();
-        let radius = 7.5_f32;
-        let stroke_w = 2.0_f32;
+        let stroke_w = 1.8_f32;
+        let radius = (composer_toolbar::ICON - stroke_w) / 2.0;
         ui.painter()
             .circle_stroke(center, radius, Stroke::new(stroke_w, colors.border));
 
@@ -3281,6 +3306,7 @@ impl eframe::App for Pui {
             || self.worktree_cleanup.any_dialog_open()
             || self.settings_view.providers.any_modal_open()
             || self.env_view.dialog_open()
+            || self.handoff.dialog_open()
             || self.search_open
             || self.quick_entry.is_open()
             || self.attention.open;
@@ -3574,6 +3600,7 @@ impl eframe::App for Pui {
         self.spotlight(ctx);
         self.show_quick_entry(ctx);
         self.teleport_dialog(ctx);
+        self.handoff_dialog(ctx);
         self.show_toasts(ctx);
         self.task_watch_source();
         self.menu_windows(ctx);

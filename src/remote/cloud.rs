@@ -341,6 +341,7 @@ fn https_request_json_via_curl(
     method: &str,
     path: &str,
     body: Option<&Value>,
+    timeout: Duration,
 ) -> Result<(u16, Value), String> {
     let url = if cfg.port == 443 {
         format!("https://{}{path}", cfg.host)
@@ -373,7 +374,7 @@ fn https_request_json_via_curl(
     cmd.args([
         "-sS",
         "--max-time",
-        "30",
+        &timeout.as_secs().to_string(),
         "-X",
         method,
         "-K",
@@ -405,7 +406,9 @@ fn https_request_json_via_curl(
                 .wait_with_output()
                 .map_err(|e| format!("HTTPS request failed: {e}"))
         }
-        Err(e) => Err(format!("Could not invoke /usr/bin/curl for HTTPS sync: {e}")),
+        Err(e) => Err(format!(
+            "Could not invoke /usr/bin/curl for HTTPS sync: {e}"
+        )),
     };
     let _ = std::fs::remove_file(&cfg_file);
     let output = output_res?;
@@ -444,13 +447,23 @@ fn http_request_json(
     path: &str,
     body: Option<&Value>,
 ) -> Result<(u16, Value), String> {
+    http_request_json_within(cfg, method, path, body, Duration::from_secs(30))
+}
+
+fn http_request_json_within(
+    cfg: &CloudHostConfig,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<(u16, Value), String> {
     if cfg.tls {
-        return https_request_json_via_curl(cfg, method, path, body);
+        return https_request_json_via_curl(cfg, method, path, body, timeout);
     }
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let mut stream = TcpStream::connect(&addr)
         .map_err(|e| format!("Could not connect to {addr} over Tailscale: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
     let payload = body
@@ -527,8 +540,8 @@ pub fn fetch_health(cfg: &CloudHostConfig) -> CloudHostHealth {
 
 pub fn fetch_status(cfg: &CloudHostConfig) -> Result<CloudAdminStatus, String> {
     let (_, val) = http_request_json(cfg, "GET", "/v1/admin/status", None)?;
-    let mut status: CloudAdminStatus = serde_json::from_value(val)
-        .map_err(|e| format!("Invalid cloud status payload: {e}"))?;
+    let mut status: CloudAdminStatus =
+        serde_json::from_value(val).map_err(|e| format!("Invalid cloud status payload: {e}"))?;
     status.health = fetch_health(cfg);
     Ok(status)
 }
@@ -536,8 +549,8 @@ pub fn fetch_status(cfg: &CloudHostConfig) -> Result<CloudAdminStatus, String> {
 /// Like [`fetch_status`] but asks the daemon to re-probe GitHub SSH access immediately.
 pub fn fetch_status_fresh(cfg: &CloudHostConfig) -> Result<CloudAdminStatus, String> {
     let (_, val) = http_request_json(cfg, "GET", "/v1/admin/status?refresh=1", None)?;
-    let mut status: CloudAdminStatus = serde_json::from_value(val)
-        .map_err(|e| format!("Invalid cloud status payload: {e}"))?;
+    let mut status: CloudAdminStatus =
+        serde_json::from_value(val).map_err(|e| format!("Invalid cloud status payload: {e}"))?;
     status.health = fetch_health(cfg);
     Ok(status)
 }
@@ -1523,15 +1536,6 @@ pub fn create_cloud_session(
             .filter(|s| !s.is_empty());
         (remote, name)
     };
-    let device = std::process::Command::new("scutil")
-        .args(["--get", "ComputerName"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Mac".into());
-
     let mut body = serde_json::Map::new();
     if let Some(remote) = git_remote {
         body.insert("git_remote".into(), json!(remote));
@@ -1540,21 +1544,85 @@ pub fn create_cloud_session(
         body.insert("repo_name".into(), json!(name));
     }
     body.insert("permission_mode".into(), json!(permission_mode));
-    body.insert(
-        "origin".into(),
-        json!({
-            "platform": "macos",
-            "device": device,
-            "client": "pui-desktop",
-            "created_at": chrono::Utc::now().timestamp_millis(),
-        }),
-    );
+    body.insert("origin".into(), desktop_origin());
 
     let (_, res) = http_request_json(cfg, "POST", "/v1/sessions", Some(&Value::Object(body)))?;
     res["path"]
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| "Cloud host did not return a session path.".to_owned())
+}
+
+fn desktop_origin() -> Value {
+    let device = Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Mac".into());
+    json!({
+        "platform": "macos",
+        "device": device,
+        "client": "pui-desktop",
+        "created_at": chrono::Utc::now().timestamp_millis(),
+    })
+}
+
+/// A chat created on the cloud host from a local one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentSession {
+    pub path: String,
+    pub cwd: String,
+    pub branch: Option<String>,
+}
+
+/// Continues a local chat on the cloud host: same history, commit and uncommitted changes.
+pub fn send_handoff(
+    cfg: &CloudHostConfig,
+    handoff: &crate::teleport::Handoff,
+) -> Result<SentSession, String> {
+    // Older hosts ignore unknown fields and would start an empty chat instead.
+    let (_, info) = http_request_json(cfg, "GET", "/v1/info", None)?;
+    let supported = info["capabilities"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|c| c == "session_handoff"));
+    if !supported {
+        return Err(format!(
+            "{} runs an older Pui version that cannot receive chats. Update it, then try again.",
+            cfg.name
+        ));
+    }
+    let body = json!({
+        "git_remote": handoff.remote_url,
+        "repo_name": handoff.repo_name,
+        "title": handoff.title,
+        "permission_mode": "auto",
+        "origin": desktop_origin(),
+        "handoff": {
+            "transcript_jsonl": handoff.transcript,
+            "base_commit": handoff.base_commit,
+            "patch": handoff.patch,
+            "source_cwd": handoff.source_cwd,
+        },
+    });
+    // The host may have to clone the repository first.
+    let (_, res) = http_request_json_within(
+        cfg,
+        "POST",
+        "/v1/sessions",
+        Some(&body),
+        Duration::from_secs(240),
+    )?;
+    Ok(SentSession {
+        path: res["path"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or("Cloud host did not return a session path.")?,
+        cwd: res["cwd"].as_str().unwrap_or_default().to_owned(),
+        branch: res["branch"].as_str().map(str::to_owned),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1737,6 +1805,89 @@ mod tests {
         }))
         .unwrap();
         assert!(!standalone.is_cloud_hub());
+    }
+
+    #[test]
+    fn handoff_is_refused_by_old_hosts_and_sends_the_reviewed_payload() {
+        use std::net::TcpListener;
+        let handoff = crate::teleport::Handoff {
+            title: "Move me".into(),
+            repo_name: "app".into(),
+            remote_url: "git@github.com:me/app.git".into(),
+            branch: "main".into(),
+            base_commit: "a".repeat(40),
+            files: vec!["a.txt".into()],
+            untracked: 0,
+            patch: "PATCH".into(),
+            transcript: "TRANSCRIPT".into(),
+            source_cwd: "/Users/me/app".into(),
+        };
+        for supported in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                for _ in 0..if supported { 2 } else { 1 } {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut buf).unwrap();
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw);
+                        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                            continue;
+                        };
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: "))
+                            .map_or(0, |v| v.parse().unwrap());
+                        if n == 0 || body.len() >= length {
+                            break;
+                        }
+                    }
+                    let request = String::from_utf8(raw).unwrap();
+                    let body = if request.starts_with("GET /v1/info ") {
+                        if supported {
+                            r#"{"capabilities":["session_handoff"]}"#
+                        } else {
+                            "{}"
+                        }
+                    } else {
+                        r#"{"path":"/s/x.jsonl","cwd":"/w/app","branch":"pui_agent/move-me-1"}"#
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    requests.push(request);
+                }
+                requests
+            });
+            let cfg = CloudHostConfig {
+                name: "Pui Cloud".into(),
+                host: "127.0.0.1".into(),
+                port,
+                token: "t".into(),
+                tls: false,
+            };
+            let result = send_handoff(&cfg, &handoff);
+            let requests = server.join().unwrap();
+            if !supported {
+                assert!(result.unwrap_err().contains("older Pui version"));
+                continue;
+            }
+            assert_eq!(
+                result.unwrap().branch.as_deref(),
+                Some("pui_agent/move-me-1")
+            );
+            let sent: Value =
+                serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(sent["handoff"]["patch"], "PATCH");
+            assert_eq!(sent["handoff"]["transcript_jsonl"], "TRANSCRIPT");
+            assert_eq!(sent["handoff"]["base_commit"], "a".repeat(40));
+        }
     }
 
     #[test]

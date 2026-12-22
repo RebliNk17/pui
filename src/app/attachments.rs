@@ -142,7 +142,7 @@ impl DraftImages {
             let image = arboard::Clipboard::new()
                 .and_then(|mut c| c.get_image())
                 .map_err(|_| {
-                    "No image on clipboard. Copy an image, or use Attach files.".to_owned()
+                    "No image on clipboard. Copy an image, or use Add files or photos.".to_owned()
                 })?;
             if image.width as u64 * image.height as u64 > 24_000_000 {
                 return Err("Clipboard image exceeds 24 megapixels".into());
@@ -348,7 +348,12 @@ impl Pui {
             .and_then(|r| r.try_recv().ok())
         {
             self.image_picker_rx = None;
-            self.draft_images.add_paths(paths, ctx);
+            let (folders, files): (Vec<_>, Vec<_>) =
+                paths.into_iter().partition(|path| path.is_dir());
+            self.draft_images.add_paths(files, ctx);
+            for folder in folders {
+                self.insert_path(ctx, &folder);
+            }
         }
     }
     pub(super) fn image_inputs(&mut self, ctx: &egui::Context) {
@@ -374,6 +379,22 @@ impl Pui {
         }
     }
     pub(super) fn pick_images(&mut self) {
+        self.pick_paths("Add files or photos", |dialog| dialog.pick_files());
+    }
+
+    /// Refers to a folder in the message; nothing is copied.
+    pub(super) fn pick_context_folder(&mut self) {
+        let cwd = self.prefs.cwd.clone();
+        self.pick_paths("Add folder", move |dialog| {
+            dialog.set_directory(cwd).pick_folders()
+        });
+    }
+
+    fn pick_paths(
+        &mut self,
+        title: &'static str,
+        pick: impl FnOnce(rfd::FileDialog) -> Option<Vec<PathBuf>> + Send + 'static,
+    ) {
         if self.image_picker_rx.is_some() {
             return;
         }
@@ -381,10 +402,7 @@ impl Pui {
         self.image_picker_rx = Some(rx);
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let files = rfd::FileDialog::new()
-                .set_title("Attach files")
-                .pick_files()
-                .unwrap_or_default();
+            let files = pick(rfd::FileDialog::new().set_title(title)).unwrap_or_default();
             let _ = tx.send(files);
             ctx.request_repaint();
         });

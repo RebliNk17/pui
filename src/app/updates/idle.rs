@@ -81,6 +81,8 @@ impl Pui {
             || self.dictation.active()
             || self.image_picker_rx.is_some()
             || self.chat_folder_rx.is_some()
+            || self.handoff.dialog_open()
+            || self.handoff.sending()
             || self.bypass_pending.is_some()
             || self.worker_upgrade_pending.is_some()
             || self.settings_view.providers.any_modal_open()

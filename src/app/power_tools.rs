@@ -1624,7 +1624,7 @@ impl Pui {
             prompt_ui::footer(ui, |ui| {
                 if prompt_ui::button(
                     ui,
-                    "Teleport to Cloud",
+                    "Send to cloud…",
                     prompt_ui::Button::Primary,
                     has_cloud && !self.demo,
                 )
@@ -1667,27 +1667,8 @@ impl Pui {
         }
 
         if do_cloud {
-            let session_path = self.state.session_file.as_ref().map(PathBuf::from);
-            match teleport::create_bundle(
-                &self.prefs.cwd,
-                session_path.as_deref(),
-                &preview.title,
-                self.state.messages.len(),
-            ) {
-                Ok(bundle) => {
-                    let handoff = teleport::build_cloud_handoff_prompt(&bundle);
-                    let ts = hooks::now_secs();
-                    let dest = std::env::temp_dir().join(format!("pui-teleport-{ts}.json"));
-                    let _ = teleport::export_bundle_file(&bundle, &dest);
-                    ctx.copy_text(handoff);
-                    self.power_tools.teleport.status = Some(format!(
-                        "Copied cloud handoff prompt to clipboard & saved bundle to {} (local composer draft preserved).",
-                        dest.display()
-                    ));
-                    self.power_tools.teleport.error = None;
-                }
-                Err(e) => self.power_tools.teleport.error = Some(e),
-            }
+            self.power_tools.teleport.open = false;
+            self.open_handoff();
         } else if do_export {
             let session_path = self.state.session_file.as_ref().map(PathBuf::from);
             if let Some(dest) = rfd::FileDialog::new()

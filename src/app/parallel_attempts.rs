@@ -799,7 +799,9 @@ fn remove_unkept_worktrees(parent_cwd: &Path, worktrees: &[PathBuf]) -> Result<u
 
 impl Pui {
     pub(in crate::app) fn parallel_attempts_eligible(&self) -> bool {
-        if self.side_chat.rendering || !self.workspace.is_git || self.active_cloud_host().is_some()
+        if self.side_chat.rendering
+            || !(self.workspace.is_git || self.pending_branch().is_some())
+            || self.active_cloud_host().is_some()
         {
             return false;
         }
@@ -857,9 +859,18 @@ impl Pui {
         } else {
             FontId::proportional(11.5)
         };
-        let galley = ui.painter().layout_no_wrap(label, font, fg);
-        ui.painter()
-            .galley(rect.center() - galley.size() * 0.5, galley, fg);
+        let width = ui
+            .painter()
+            .layout_no_wrap(label.clone(), font.clone(), fg)
+            .size()
+            .x;
+        composer_toolbar::row_text(
+            ui,
+            &label,
+            egui::Rect::from_center_size(rect.center(), Vec2::new(width + 1.0, rect.height())),
+            font,
+            fg,
+        );
         resp.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::RadioButton,

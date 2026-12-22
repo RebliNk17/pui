@@ -266,24 +266,155 @@ fn import_bundle_into(
     Ok((session_path, work_dir))
 }
 
-/// Builds a concise handoff prompt for teleporting a local session onto a paired Pui Cloud host.
-pub fn build_cloud_handoff_prompt(bundle: &TeleportBundle) -> String {
-    let mut out = format!(
-        "Teleported session \"{}\" from local Mac (branch `{}`, commit `{}`).\n",
-        bundle.title,
-        bundle.branch,
-        bundle.head_commit.as_deref().unwrap_or("unknown")
-    );
-    if !bundle.diff_patch.trim().is_empty() {
-        out.push_str(&format!(
-            "\nUncommitted local changes ({} file(s)):\n```diff\n{}\n```\n\nApply these changes onto this cloud worktree and continue from where the local session left off.",
-            bundle.diff_files_count,
-            bundle.diff_patch.chars().take(16_000).collect::<String>()
-        ));
-    } else {
-        out.push_str("\nWorking tree was clean on transfer. Continue from the branch state.");
+/// Everything a cloud host needs to continue a local chat. Built once, shown to
+/// the user, then sent unchanged.
+#[derive(Clone, Debug)]
+pub struct Handoff {
+    pub title: String,
+    pub repo_name: String,
+    pub remote_url: String,
+    pub branch: String,
+    /// Full hash; must already be on `origin` so the host can check it out.
+    pub base_commit: String,
+    /// Uncommitted paths in the patch, relative to the repository root.
+    pub files: Vec<String>,
+    pub untracked: usize,
+    pub patch: String,
+    pub transcript: String,
+    pub source_cwd: PathBuf,
+}
+
+const MAX_HANDOFF_FILES_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_HANDOFF_TRANSCRIPT_BYTES: u64 = 30 * 1024 * 1024;
+
+/// Reads the chat and repository without changing either. Nothing is truncated:
+/// a chat that does not fit is refused.
+pub fn prepare_handoff(cwd: &Path, session: &Path, title: &str) -> Result<Handoff, String> {
+    let base_commit = git_stdout(cwd, &["rev-parse", "--verify", "HEAD"])
+        .ok_or("This folder is not a Git repository with at least one commit.")?;
+    let remote_url = git_stdout(cwd, &["remote", "get-url", "origin"])
+        .ok_or("This repository has no `origin` remote for the cloud host to clone.")?;
+    git_stdout(
+        cwd,
+        &[
+            "for-each-ref",
+            "--count=1",
+            &format!("--contains={base_commit}"),
+            "refs/remotes/origin",
+        ],
+    )
+    .ok_or("Your latest commit is not on origin yet. Push this branch, then try again.")?;
+
+    let size = fs::metadata(session)
+        .map_err(|e| format!("Cannot read this chat: {e}"))?
+        .len();
+    if size > MAX_HANDOFF_TRANSCRIPT_BYTES {
+        return Err("This chat is larger than 30 MB, which is too large to send.".into());
     }
-    out
+    let transcript =
+        fs::read_to_string(session).map_err(|e| format!("Cannot read this chat: {e}"))?;
+
+    let scratch = std::env::temp_dir().join(format!("pui-handoff-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&scratch).map_err(|e| format!("Cannot prepare local changes: {e}"))?;
+    let changes = working_tree_patch(cwd, &scratch);
+    let _ = fs::remove_dir_all(&scratch);
+    let (files, untracked, patch) = changes?;
+
+    Ok(Handoff {
+        title: title.to_owned(),
+        repo_name: cwd
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "workspace".into()),
+        remote_url,
+        branch: git_stdout(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .unwrap_or_else(|| "detached HEAD".into()),
+        base_commit,
+        files,
+        untracked,
+        patch,
+        transcript,
+        source_cwd: cwd.to_path_buf(),
+    })
+}
+
+/// All uncommitted work, including untracked files that Git does not ignore.
+/// Staging happens in a scratch index and object store, never the user's.
+fn working_tree_patch(cwd: &Path, scratch: &Path) -> Result<(Vec<String>, usize, String), String> {
+    let git_path = |name: &str| {
+        git_stdout(cwd, &["rev-parse", "--git-path", name])
+            .map(|path| cwd.join(path))
+            .ok_or_else(|| "Cannot locate this repository's Git data.".to_owned())
+    };
+    let root = git_stdout(cwd, &["rev-parse", "--show-toplevel"])
+        .map(PathBuf::from)
+        .ok_or("Cannot locate the repository root.")?;
+    let index = scratch.join("index");
+    let source = git_path("index")?;
+    if source.is_file() {
+        fs::copy(&source, &index).map_err(|e| format!("Cannot read the Git index: {e}"))?;
+    }
+    let objects = scratch.join("objects");
+    fs::create_dir_all(&objects).map_err(|e| format!("Cannot prepare local changes: {e}"))?;
+    let real_objects = fs::canonicalize(git_path("objects")?)
+        .map_err(|e| format!("Cannot read Git objects: {e}"))?;
+    let run = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .env("GIT_INDEX_FILE", &index)
+            .env("GIT_OBJECT_DIRECTORY", &objects)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &real_objects)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Cannot run Git: {e}"))?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(format!(
+                "Cannot read local changes: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    };
+    let names = |bytes: &[u8]| {
+        bytes
+            .split(|b| *b == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect::<Vec<_>>()
+    };
+    let too_large =
+        || "Uncommitted files are larger than 20 MB. Commit and push them, or ignore them.";
+    let untracked = names(&run(&["ls-files", "--others", "--exclude-standard", "-z"])?);
+    let untracked_bytes: u64 = untracked
+        .iter()
+        .filter_map(|name| fs::symlink_metadata(root.join(name)).ok())
+        .map(|meta| meta.len())
+        .sum();
+    if untracked_bytes > MAX_HANDOFF_FILES_BYTES {
+        return Err(too_large().into());
+    }
+    run(&["add", "--all"])?;
+    let files = names(&run(&["diff", "--cached", "--name-only", "-z", "HEAD"])?);
+    let patch = run(&[
+        "diff",
+        "--cached",
+        "--binary",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD",
+    ])?;
+    if patch.len() as u64 > MAX_HANDOFF_FILES_BYTES {
+        return Err(too_large().into());
+    }
+    let patch = String::from_utf8(patch).map_err(|_| {
+        "A changed file is not UTF-8 text. Commit and push it, then try again.".to_owned()
+    })?;
+    Ok((files, untracked.len(), patch))
 }
 
 fn sanitize_branch(branch: &str) -> String {
@@ -346,7 +477,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn teleport_bundle_exports_and_reloads_roundtrip_and_builds_cloud_prompt() {
+    fn teleport_bundle_exports_and_reloads_roundtrip() {
         let tmp = std::env::temp_dir().join(format!("pui-teleport-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
         let transcript = tmp.join("chat.jsonl");
@@ -361,7 +492,6 @@ mod tests {
         export_bundle_file(&bundle, &file).unwrap();
         let loaded = load_bundle_file(&file).unwrap();
         assert_eq!(loaded.title, "Refactor auth");
-        assert!(build_cloud_handoff_prompt(&loaded).contains("Refactor auth"));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -422,6 +552,76 @@ mod tests {
         assert_eq!(
             before_wt, after_wt,
             "failed patch import must not leave a stray git worktree behind"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn handoff_carries_untracked_work_without_touching_the_repository() {
+        let tmp = std::env::temp_dir().join(format!("pui-handoff-test-{}", uuid::Uuid::new_v4()));
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=Pui", "-c", "user.email=test@pui.local"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.join(".gitignore"), "secret.env\n").unwrap();
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "first"]);
+        let session = tmp.join("chat.jsonl");
+        fs::write(&session, "{\"type\":\"session\"}\n").unwrap();
+        let prepare = || prepare_handoff(&repo, &session, "Move me");
+
+        assert!(prepare().unwrap_err().contains("origin"));
+        git(&["remote", "add", "origin", "git@github.com:me/repo.git"]);
+        assert!(prepare().unwrap_err().contains("Push"));
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert!(prepare().unwrap().patch.is_empty());
+
+        fs::write(repo.join("a.txt"), "two\n").unwrap();
+        fs::write(repo.join("new.bin"), [0_u8, 159, 146, 150]).unwrap();
+        fs::write(repo.join("secret.env"), "TOKEN=x\n").unwrap();
+        let status = git(&["status", "--porcelain"]);
+        let objects = git(&["count-objects"]);
+        let handoff = prepare().unwrap();
+        assert_eq!(handoff.files, ["a.txt", "new.bin"]);
+        assert_eq!(handoff.untracked, 1);
+        assert_eq!(handoff.branch, "main");
+        assert!(!handoff.patch.contains("TOKEN"), "ignored files stay local");
+        assert_eq!(git(&["status", "--porcelain"]), status);
+        assert_eq!(git(&["count-objects"]), objects);
+
+        // The patch reproduces the working tree on a clean checkout.
+        let patch = tmp.join("changes.patch");
+        fs::write(&patch, &handoff.patch).unwrap();
+        let copy = tmp.join("copy");
+        git(&[
+            "worktree",
+            "add",
+            copy.to_str().unwrap(),
+            &handoff.base_commit,
+        ]);
+        assert!(
+            Command::new("git")
+                .args(["apply", "--binary"])
+                .arg(&patch)
+                .current_dir(&copy)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(fs::read_to_string(copy.join("a.txt")).unwrap(), "two\n");
+        assert_eq!(
+            fs::read(copy.join("new.bin")).unwrap(),
+            [0_u8, 159, 146, 150]
         );
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -496,7 +496,6 @@ impl Pui {
                                                 .filter(|s| !s.is_empty())
                                         })
                                         .unwrap_or_else(|| sessions::project_name(&self.prefs.cwd));
-                                    inspector::detail(ui, "Status", status);
                                     if active_cloud.is_some() {
                                         inspector::detail(ui, "Mode", "Auto · Isolated worktree");
                                     }
@@ -527,8 +526,8 @@ impl Pui {
                                                 crate::remote::cloud::compact_cloud_path(cwd);
                                             inspector::detail(ui, "Worktree", &short_wt);
                                         }
-                                    } else if !self.workspace.branch.is_empty() {
-                                        inspector::detail(ui, "Branch", &self.workspace.branch);
+                                    } else if let Some(branch) = self.local_branch() {
+                                        inspector::detail(ui, "Branch", branch);
                                     }
                                     if let Some(timestamp) = self
                                         .state

@@ -158,7 +158,8 @@ fn texture(ctx: &egui::Context, brand: Brand, dark: bool) -> Option<TextureHandl
     let tex = ctx.load_texture(
         format!("provider-logo-{brand:?}-{dark}"),
         image,
-        TextureOptions::LINEAR,
+        // Logos are drawn far below 64 px; without mipmaps they look jagged.
+        TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
     );
     ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
     Some(tex)

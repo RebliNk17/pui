@@ -213,20 +213,15 @@ fn draw_rail_pill(
         })
         .inner;
     let hovered = interactive && response.hovered();
-    let is_branch = id_salt == "rail-branch";
     let fill = if active {
         colors.accent_bg
     } else if hovered {
         colors.hover
-    } else if is_branch {
-        Color32::TRANSPARENT
     } else {
         colors.surface
     };
     let stroke_color = if active || (interactive && response.has_focus()) {
         colors.accent
-    } else if is_branch {
-        Color32::TRANSPARENT
     } else {
         colors.border
     };
@@ -423,59 +418,52 @@ impl Pui {
             .unresolved_count_for(&self.prefs.cwd, &owner)
     }
 
-    /// Renders the Git branch pill cleanly inside the composer bottom toolbar.
-    pub(super) fn composer_branch_pill(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    /// The branch to show, with the armed worktree mode.
+    pub(super) fn composer_branch_label(&self) -> Option<String> {
         if self.side_chat.rendering {
-            return;
+            return None;
         }
-        let branch = if self.workspace.is_git && !self.workspace.branch.is_empty() {
-            Some(self.workspace.branch.clone())
-        } else {
+        let branch = self.local_branch().map(str::to_owned).or_else(|| {
             self.active_cloud_meta()
                 .and_then(|meta| meta.branch.clone())
                 .filter(|b| !b.is_empty())
-        };
-        let Some(branch_name) = branch else {
-            return;
-        };
-        let colors = theme::palette(ctx);
-        let tip = if self.composer_rail.auto_worktree {
-            format!(
-                "Branch {branch_name} · Worktree mode armed (agent will call enter_worktree on send) · Click to switch branch or configure worktree"
-            )
+        })?;
+        Some(if self.composer_rail.auto_worktree {
+            format!("{branch} · Worktree")
         } else {
-            format!(
-                "Branch {branch_name} · Click to switch branch, create branch, or enable worktree isolation"
-            )
-        };
-        let a11y = format!("Branch {branch_name}");
-        let (icon_color, segments): (Color32, Vec<(&str, Color32)>) =
-            if self.composer_rail.auto_worktree {
-                (
-                    colors.accent,
-                    vec![
-                        (branch_name.as_str(), colors.text),
-                        (" · Worktree", colors.accent),
-                    ],
-                )
-            } else {
-                (colors.muted, vec![(branch_name.as_str(), colors.muted)])
-            };
-        let max_w = ui.available_width().min(130.0);
-        if max_w < 44.0 {
+            branch
+        })
+    }
+
+    pub(super) fn composer_branch_chip(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        label: &str,
+        compact: bool,
+    ) {
+        let worktree = self.composer_rail.auto_worktree;
+        let chip = composer_toolbar::chip(
+            ui,
+            "composer-branch",
+            composer_toolbar::Chip {
+                icon: Icon::Branch,
+                label,
+                a11y: &format!("Branch {label}"),
+                tip: if worktree {
+                    "The agent will create a worktree when you send. Click to change."
+                } else {
+                    "Switch or create a branch, or use a worktree"
+                },
+                compact,
+                highlight: worktree || self.composer_rail.branch_popup_open,
+            },
+        );
+        // A remembered branch is display only until Git has been read.
+        if self.pending_branch().is_some() {
             return;
         }
-        let (_, resp) = draw_rail_pill(
-            ui,
-            "rail-branch",
-            Some((Icon::Branch, icon_color)),
-            &segments,
-            &tip,
-            &a11y,
-            self.composer_rail.branch_popup_open || self.composer_rail.auto_worktree,
-            true,
-            max_w,
-        );
+        let resp = Some(chip);
         let mut open_branches = false;
         if let Some(ref r) = resp {
             if r.clicked() {

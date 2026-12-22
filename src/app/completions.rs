@@ -101,6 +101,15 @@ fn cursor(ctx: &egui::Context, text: &str) -> Option<usize> {
     let range = state.cursor.char_range()?;
     range.single().map(|c| c.index.min(text.chars().count()))
 }
+/// A plain path, quoted when it contains spaces.
+fn path_reference(path: &std::path::Path) -> String {
+    let path = path.to_string_lossy();
+    if path.chars().any(char::is_whitespace) {
+        format!("{} ", serde_json::to_string(path.as_ref()).unwrap())
+    } else {
+        format!("{path} ")
+    }
+}
 #[derive(Clone)]
 struct Choice {
     label: String,
@@ -356,16 +365,10 @@ impl Pui {
                                 .unwrap_or(&path)
                                 .display()
                                 .to_string();
-                            let absolute = path.to_string_lossy();
-                            let reference = if absolute.chars().any(char::is_whitespace) {
-                                serde_json::to_string(absolute.as_ref()).unwrap()
-                            } else {
-                                absolute.into_owned()
-                            };
                             Choice {
                                 label,
                                 description: "Workspace file reference".into(),
-                                insert: format!("{reference} "),
+                                insert: path_reference(&path),
                                 agent: false,
                             }
                         }));
@@ -397,6 +400,61 @@ impl Pui {
         state.store(ctx, id);
         self.completions.dismissed = true;
         self.focus_composer = true;
+    }
+    /// Inserts at the last cursor position (or the end), as a separate word.
+    fn insert_word(&mut self, ctx: &egui::Context, word: &str) {
+        let id = composer_text::widget_id(ctx, "composer");
+        let at = TextEditState::load(ctx, id)
+            .and_then(|state| state.cursor.char_range())
+            .map_or(usize::MAX, |range| range.primary.index);
+        let at = self
+            .draft
+            .char_indices()
+            .nth(at)
+            .map_or(self.draft.len(), |(byte, _)| byte);
+        let (before, after) = self.draft.split_at(at);
+        let space = |needed| if needed { " " } else { "" };
+        let word = format!(
+            "{}{word}",
+            space(
+                before
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_whitespace())
+            )
+        );
+        let tail =
+            space(!word.ends_with(' ') && after.chars().next().is_some_and(|c| !c.is_whitespace()));
+        let end = before.chars().count() + word.chars().count();
+        self.draft = format!("{before}{word}{tail}{after}");
+        self.place_cursor(ctx, end);
+    }
+    fn place_cursor(&mut self, ctx: &egui::Context, at: usize) {
+        let id = composer_text::widget_id(ctx, "composer");
+        let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(at))));
+        state.store(ctx, id);
+        self.focus_composer = true;
+    }
+    pub(super) fn insert_path(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        self.insert_word(ctx, &path_reference(path));
+    }
+    /// Opens the same suggestions as typing `/` or `@`, keeping the draft.
+    pub(super) fn start_completion(&mut self, ctx: &egui::Context, trigger: char) {
+        if trigger == '@' {
+            self.insert_word(ctx, "@");
+        } else {
+            // Commands are only recognized at the start; the draft becomes the argument.
+            if !self.draft.starts_with('/') {
+                let gap = if self.draft.is_empty() { "" } else { " " };
+                self.draft = format!("/{gap}{}", self.draft.trim_start());
+            }
+            self.place_cursor(ctx, 1);
+        }
+        self.completions.token = None;
+        self.completions.dismissed = false;
     }
     pub(super) fn completion_popup(
         &mut self,

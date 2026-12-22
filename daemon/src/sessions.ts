@@ -188,6 +188,99 @@ export function forkSessionFile(
   return target;
 }
 
+export interface SessionHandoff {
+  transcript_jsonl: string;
+  base_commit: string;
+  patch: string;
+  source_cwd: string;
+}
+
+/** Validates the optional `handoff` field of `POST /v1/sessions`. */
+export function parseHandoff(value: unknown): SessionHandoff | null {
+  if (value === undefined || value === null) return null;
+  const h = value as Record<string, unknown>;
+  const invalid = (what: string) =>
+    Object.assign(new Error(`Invalid handoff: ${what}.`), { status: 400 });
+  if (typeof value !== 'object') throw invalid('expected an object');
+  if (typeof h.transcript_jsonl !== 'string' || !h.transcript_jsonl.trim()) {
+    throw invalid('missing transcript');
+  }
+  if (typeof h.base_commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(h.base_commit)) {
+    throw invalid('base_commit must be a full commit hash');
+  }
+  return {
+    transcript_jsonl: h.transcript_jsonl,
+    base_commit: h.base_commit,
+    patch: typeof h.patch === 'string' ? h.patch : '',
+    source_cwd: typeof h.source_cwd === 'string' ? h.source_cwd : '',
+  };
+}
+
+/**
+ * Writes a conversation started elsewhere as a new session in `cwd`.
+ * Pi resumes from the last entry and follows `parentId`, so everything appended
+ * here must be linked to the previous entry or the history would be dropped.
+ */
+export function importSessionFile(cwd: string, origin: SessionOrigin, handoff: SessionHandoff): string {
+  const bad = (what: string) =>
+    Object.assign(new Error(`Invalid handoff transcript: ${what}.`), { status: 400 });
+  const entries = handoff.transcript_jsonl
+    .split('\n')
+    .filter((line) => line.trim())
+    .map((line, index) => {
+      try {
+        return JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        throw bad(`line ${index + 1} is not JSON`);
+      }
+    });
+  const header = entries[0];
+  if (header?.type !== 'session') throw bad('missing session header');
+
+  const id = crypto.randomUUID();
+  const timestamp = new Date().toISOString();
+  header.id = id;
+  header.timestamp = timestamp;
+  header.cwd = cwd;
+  delete header.parentSession;
+
+  const last = entries[entries.length - 1];
+  const leaf = entries.length > 1 && typeof last.id === 'string' ? last.id : null;
+  const originId = crypto.randomUUID().slice(0, 8);
+  entries.push(
+    {
+      type: 'custom',
+      customType: 'pui.session-origin.v1',
+      data: origin,
+      id: originId,
+      parentId: leaf,
+      timestamp,
+    },
+    {
+      type: 'custom_message',
+      customType: 'pui.handoff.v1',
+      content:
+        `This conversation was moved to a cloud host. The working directory is now ${cwd}` +
+        (handoff.source_cwd ? `; it was ${handoff.source_cwd}` : '') +
+        '. Earlier paths refer to the previous machine. Uncommitted changes were carried over; ' +
+        'files ignored by Git and running processes were not.',
+      display: true,
+      id: crypto.randomUUID().slice(0, 8),
+      parentId: originId,
+      timestamp,
+    },
+  );
+
+  const dir = path.join(sessionsRootDir(), encodeSessionDirName(cwd));
+  fs.mkdirSync(dir, { recursive: true });
+  const filePath = path.join(dir, `${timestamp.replace(/[:.]/g, '-')}_${id}.jsonl`);
+  fs.writeFileSync(filePath, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n', {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  return filePath;
+}
+
 export function extractArtifacts(messages: MessageRecord[]): ArtifactItem[] {
   const out: ArtifactItem[] = [];
   const seenPaths = new Set<string>();

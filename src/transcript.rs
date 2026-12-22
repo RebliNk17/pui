@@ -1613,7 +1613,8 @@ fn assistant_with_media(
         ui.label(
             RichText::new(format!(
                 "{}{}",
-                model_name,
+                // The logo above is matched on the raw ID.
+                crate::model_names::display(model_name, model_name),
                 if effort.is_empty() || effort == "off" {
                     String::new()
                 } else {
@@ -2690,8 +2691,8 @@ mod tests {
                         .unwrap()
                         .1
                 };
-                assert!(y("model") - y("A short prompt") < 100.0);
-                assert!(y("First paragraph") - y("model") < 48.0);
+                assert!(y("Model") - y("A short prompt") < 100.0);
+                assert!(y("First paragraph") - y("Model") < 48.0);
                 assert!(y("Second paragraph") - y("First paragraph") <= 32.0);
                 assert!(y("Second item") - y("First item") <= 27.0);
             }

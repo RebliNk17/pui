@@ -732,7 +732,7 @@ mod tests {
                     |ui, card| {
                         if card == Card::Environment {
                             let top = ui.cursor().top();
-                            for label in ["Status", "Repository", "Branch", "Started", "Cost"] {
+                            for label in ["Repository", "Branch", "Started", "Cost"] {
                                 detail(ui, label, "value");
                             }
                             assert!(ui.cursor().top() - top <= 120.0);

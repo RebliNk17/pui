@@ -735,11 +735,7 @@ pub(super) struct Dropdown<'a> {
 fn model_label(model: &protocol::Model) -> String {
     format!(
         "{} · {}",
-        if model.name.is_empty() {
-            &model.id
-        } else {
-            &model.name
-        },
+        crate::model_names::display(&model.name, &model.id),
         crate::accounts::display_provider(&model.provider)
     )
 }
@@ -2264,13 +2260,8 @@ impl Pui {
         let mut by_provider: std::collections::BTreeMap<String, Vec<protocol::Model>> =
             std::collections::BTreeMap::new();
         for model in &models {
-            if !query.is_empty() {
-                let display = crate::accounts::display_provider(&model.provider);
-                let hay = format!("{} {} {} {}", model.name, model.id, model.provider, display)
-                    .to_ascii_lowercase();
-                if !hay.contains(&query) {
-                    continue;
-                }
+            if !crate::model_names::matches(model, &query) {
+                continue;
             }
             by_provider
                 .entry(model.provider.clone())
@@ -2543,7 +2534,11 @@ fn model_settings_row(
             labels.spacing_mut().item_spacing.y = 3.0;
             labels.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
-                ui.label(RichText::new(&target.name).size(13.0).color(colors.text));
+                ui.label(
+                    RichText::new(crate::model_names::display(&target.name, &target.id))
+                        .size(13.0)
+                        .color(colors.text),
+                );
                 if target.has_customizations {
                     row_pill(ui, "Customized", colors.accent_bg, colors.accent);
                 }
@@ -2899,7 +2894,8 @@ mod tests {
             text
         };
         let models = render(&mut app, |app, ui| app.settings_models(ui));
-        assert!(models.iter().any(|t| t == "glm5"), "{models:?}");
+        assert!(models.iter().any(|t| t == "GLM5"), "{models:?}");
+        assert!(models.iter().any(|t| t == "Nvidia · glm5"), "{models:?}");
         assert!(models.iter().any(|t| t == "Default model"));
         assert!(!models.iter().any(|t| t.contains("Connect to Pi")));
         let permissions = render(&mut app, |app, ui| app.settings_permissions(ui));

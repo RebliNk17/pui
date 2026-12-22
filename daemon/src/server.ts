@@ -4,8 +4,10 @@ import http from 'node:http';
 import path from 'node:path';
 import { LiveAgent, type NotificationEvent, type SessionDetail } from './agent.ts';
 import {
+  applyWorktreePatch,
   cloneRepoIntoWorkspace,
   createCloudWorktree,
+  discardCloudWorktree,
   getAdminStatus,
   invalidateGithubSshCheck,
   listCatalogProjects,
@@ -37,7 +39,9 @@ import {
   defaultCloudOrigin,
   extractArtifacts,
   forkSessionFile,
+  importSessionFile,
   loadAllMeta,
+  parseHandoff,
   parseSessionFile,
   saveAllMeta,
   scanSavedSessions,
@@ -78,6 +82,9 @@ function constantTimeEq(a: string, b: string): boolean {
   if (ba.length !== bb.length) return false;
   return crypto.timingSafeEqual(ba, bb);
 }
+
+/** A handed-off conversation can carry images and a binary patch. */
+const MAX_HANDOFF_BYTES = 64 * 1024 * 1024;
 
 function readBody(req: http.IncomingMessage, maxBytes = 16 * 1024 * 1024): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -471,6 +478,7 @@ export class PuiDaemonServer {
           projects: this.projects(),
           catalog_projects: listCatalogProjects(this.config.workspaces_dir),
           permission_modes: PERMISSION_MODES,
+          capabilities: ['session_handoff'],
           connected_devices: Array.from(this.clients).map((c) => ({
             id: c.id,
             platform: c.platform,
@@ -684,10 +692,11 @@ export class PuiDaemonServer {
       }
 
       if (method === 'POST' && url.pathname === '/v1/sessions') {
-        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as Record<
+        const body = JSON.parse((await readBody(req, MAX_HANDOFF_BYTES)).toString('utf8') || '{}') as Record<
           string,
           unknown
         >;
+        const handoff = parseHandoff(body.handoff);
         let cwd: string | null = null;
         const catalog = listCatalogProjects(this.config.workspaces_dir);
         const catalogMatch =
@@ -725,7 +734,7 @@ export class PuiDaemonServer {
           (typeof body.prompt === 'string' && body.prompt.trim()) ||
           (typeof body.repo_name === 'string' && body.repo_name.trim()) ||
           undefined;
-        const wt = createCloudWorktree(this.config, cwd, labelHint);
+        const wt = createCloudWorktree(this.config, cwd, labelHint, handoff?.base_commit);
         const sessionCwd = wt.cwd;
 
         const origin: SessionOrigin =
@@ -738,8 +747,26 @@ export class PuiDaemonServer {
             ? body.permission_mode
             : 'auto';
         const perm = requestedPerm;
-        const sessionPath = createEmptySessionFile(sessionCwd, origin);
+        let sessionPath: string;
+        if (handoff) {
+          if (!wt.branch) {
+            sendJson(res, 409, { error: 'The project on the cloud host is not a Git repository.' });
+            return;
+          }
+          try {
+            applyWorktreePatch(sessionCwd, handoff.patch);
+            sessionPath = importSessionFile(sessionCwd, origin, handoff);
+          } catch (err) {
+            discardCloudWorktree(wt);
+            throw err;
+          }
+        } else {
+          sessionPath = createEmptySessionFile(sessionCwd, origin);
+        }
         this.meta[sessionPath] = {
+          ...(handoff && typeof body.title === 'string' && body.title.trim()
+            ? { title: body.title.trim() }
+            : {}),
           origin,
           branch: wt.branch ?? undefined,
           base_branch: wt.baseBranch ?? undefined,

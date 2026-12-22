@@ -83,18 +83,15 @@ impl Pui {
         } else {
             self.active_permission().short_label()
         };
-        ui.painter()
-            .layout_no_wrap(
-                label.into(),
-                FontId::proportional(11.5),
-                crate::theme::palette(ui.ctx()).muted,
-            )
-            .size()
-            .x
-            + 21.0
+        composer_toolbar::text_width(ui, label) + 12.0
     }
 
+    #[cfg(test)]
     pub(super) fn permission_button(&mut self, ui: &mut egui::Ui) {
+        self.permission_button_sized(ui, false);
+    }
+
+    pub(super) fn permission_button_sized(&mut self, ui: &mut egui::Ui, compact: bool) {
         let colors = crate::theme::palette(ui.ctx());
         let before = self.prefs.settings.clone();
         let label = if self.readonly_worker() {
@@ -108,25 +105,32 @@ impl Pui {
         } else {
             colors.muted
         };
-        let galley = ui
-            .painter()
-            .layout_no_wrap(label.into(), FontId::proportional(11.5), color);
-        let (rect, button) =
-            ui.allocate_exact_size(Vec2::new(galley.size().x + 21.0, 28.0), Sense::click());
-        ui.painter().galley(
-            rect.left_center() - egui::vec2(0.0, galley.size().y / 2.0),
-            galley,
-            color,
-        );
-        icons::chevron(
-            ui,
-            egui::Rect::from_center_size(
-                rect.right_center() - egui::vec2(8.0, 0.0),
-                Vec2::splat(12.0),
-            ),
-            false,
-            color,
-        );
+        let width = if compact {
+            composer_toolbar::ICON_CHIP
+        } else {
+            self.permission_chip_width(ui)
+        };
+        let (rect, button) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+        if button.hovered() || button.has_focus() {
+            ui.painter().rect_filled(rect, 6, colors.hover);
+        }
+        if compact {
+            icons::draw_fitted(
+                ui,
+                rect.center(),
+                composer_toolbar::ICON,
+                Icon::Shield,
+                color,
+            );
+        } else {
+            composer_toolbar::row_text(
+                ui,
+                label,
+                rect.shrink2(egui::vec2(6.0, 0.0)),
+                FontId::proportional(composer_toolbar::TEXT),
+                color,
+            );
+        }
         button.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
@@ -141,6 +145,11 @@ impl Pui {
             } else {
                 "Agent permission mode · applies to subsequent tool calls in this chat"
             });
+        let button = if compact {
+            button.on_hover_text(label)
+        } else {
+            button
+        };
         egui::Popup::menu(&button)
             .anchor(super::composer_toolbar::fit_anchor(
                 button.rect,

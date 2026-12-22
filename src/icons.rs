@@ -53,10 +53,37 @@ pub enum Icon {
     Pin,
     Agents,
     Trash,
+    Box,
+    Slash,
+    At,
 }
 
 pub fn draw(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
     draw_scaled(ui, rect, icon, color, 1.0);
+}
+
+/// Draws `icon` so its longest side is exactly `size`, optically centered.
+/// Icons have different natural extents; use this where several share a row.
+pub fn draw_fitted(ui: &Ui, center: Pos2, size: f32, icon: Icon, color: Color32) {
+    // Drawn extents: left, top, right, bottom.
+    let (l, t, r, b) = match icon {
+        Icon::Box => (-5.8, -6.5, 5.8, 6.5),
+        Icon::Desktop => (-7.0, -6.0, 7.0, 7.0),
+        Icon::Cloud => (-6.5, -5.0, 7.0, 4.5),
+        Icon::Branch => (-6.0, -7.0, 7.0, 7.0),
+        Icon::Sliders => (-6.0, -6.3, 6.0, 5.3),
+        Icon::Shield => (-6.0, -7.0, 6.0, 7.0),
+        _ => (-7.0, -7.0, 7.0, 7.0),
+    };
+    let scale = size / f32::max(r - l, b - t);
+    let center = center - Vec2::new(l + r, t + b) * 0.5 * scale;
+    draw_scaled(
+        ui,
+        Rect::from_center_size(center, Vec2::splat(size)),
+        icon,
+        color,
+        scale,
+    );
 }
 
 fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
@@ -84,6 +111,40 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
         Icon::Plus => {
             line((-5.0, 0.0), (5.0, 0.0));
             line((0.0, -5.0), (0.0, 5.0));
+        }
+        Icon::Box => {
+            let hexagon = [
+                (0.0, -6.5),
+                (5.8, -3.2),
+                (5.8, 3.2),
+                (0.0, 6.5),
+                (-5.8, 3.2),
+                (-5.8, -3.2),
+            ];
+            p.add(egui::Shape::closed_line(
+                hexagon.iter().map(|(x, y)| pt(*x, *y)).collect(),
+                s,
+            ));
+            line((-5.8, -3.2), (0.0, 0.0));
+            line((5.8, -3.2), (0.0, 0.0));
+            line((0.0, 0.0), (0.0, 6.5));
+        }
+        Icon::Slash => {
+            outline(-6.0, -6.0, 12.0, 12.0, 3);
+            line((1.7, -3.2), (-1.7, 3.2));
+        }
+        Icon::At => {
+            p.circle_stroke(c, 2.5 * scale, s);
+            let mut path = vec![pt(2.5, -2.5), pt(2.5, 1.2)];
+            path.extend((0..=6).map(|step| {
+                let angle = std::f32::consts::PI * (1.0 - step as f32 / 6.0);
+                pt(4.35 + 1.85 * angle.cos(), 1.2 + 1.85 * angle.sin())
+            }));
+            path.extend((0..=32).map(|step| {
+                let angle = -(step as f32) / 32.0 * 1.68 * std::f32::consts::PI;
+                pt(6.2 * angle.cos(), 6.2 * angle.sin())
+            }));
+            p.add(egui::Shape::line(path, s));
         }
         Icon::Search => {
             p.circle_stroke(pt(-1.0, -1.0), 4.5 * scale, s);

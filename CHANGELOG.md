@@ -8,12 +8,16 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 ### Added
 
 - **Tag another chat:** type `@` and pick an open chat. This chat's agent can then see its status and message it, only because you tagged it.
+- **Send a chat to your cloud host:** when a host is connected, choose Remote in a running local chat to continue a copy there with its history, commit and uncommitted changes. You review what is sent first; the local chat stays as it is. The cloud host must be updated to this version.
 
 ### Changed
 
 - **Pi 1.11.0** is bundled. `@` now inserts plain file paths, and editing a custom provider keeps its headers and its classifier and image models.
 - **Plan strip:** opens on the current step, folds finished steps into one line, shows one segment per step, and opens smoothly.
 - **Chat names:** new chats now get a short generated title instead of the opening words of the first message. Those words show for a moment while a small model from the chat's own provider writes the title in the background; renames always win.
+- **Composer:** the message box now has a **+** menu (files or photos, folder, slash commands, mentions), with dictation and Send beside the message. One settings row below shows the environment, Local/Remote, branch, parallel attempts and context on the left, and model, thinking effort and permission mode on the right. It stays on one row and turns labels into icons when space is tight.
+- **Model names** are readable (`claude-opus-5-6` is shown as **Opus 5.6**), and model search accepts either the name or the ID.
+- **Environment card:** the branch appears immediately when switching chats, and the duplicate Status row is gone.
 
 ### Fixed
 

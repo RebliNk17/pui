@@ -289,7 +289,7 @@ fn lists_continue_split_and_exit_without_touching_other_text() {
     assert_eq!(text, "* pasted\n1. exact\n");
 }
 
-pub(super) fn app(ctx: &egui::Context) -> Pui {
+pub(in crate::app) fn app(ctx: &egui::Context) -> Pui {
     let mut app = Pui::new(
         &eframe::CreationContext::_new_kittest(ctx.clone()),
         Options {
