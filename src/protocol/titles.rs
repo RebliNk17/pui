@@ -1,4 +1,6 @@
-//! Display names are assigned once; Pi's mutable session metadata remains separate.
+//! Display names are assigned once, then upgraded at most once from the first
+//! request's opening words to a generated title. Pi's mutable session metadata
+//! remains separate.
 use super::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -7,6 +9,9 @@ pub struct ChatTitle {
     pub title: String,
     /// Absent for preserved legacy titles. Never infer eligibility from absence.
     pub initial_request: Option<String>,
+    /// Model-written from the first request; replaces the pinned placeholder.
+    #[serde(default)]
+    pub generated: bool,
 }
 
 pub fn placeholder(title: &str) -> bool {
@@ -34,6 +39,7 @@ impl State {
                 session_file,
                 title: title.into(),
                 initial_request: None,
+                generated: false,
             });
         }
     }
@@ -43,12 +49,23 @@ impl State {
             || value["sessionFile"].as_str() != self.session_file.as_deref()
             || (self.session_id.is_some()
                 && value["sessionId"].as_str() != self.session_id.as_deref())
-            || self.assigned_title().is_some()
         {
             return;
         }
         let title = string(value, "title");
         let request = string(value, "initialRequest");
+        let generated = value["generated"] == true;
+        // Only the placeholder taken from this same request can be upgraded, once.
+        // Legacy, inherited and already generated names are final.
+        if self.assigned_title().is_some()
+            && !(generated
+                && value["restored"] != true
+                && self.title.as_ref().is_some_and(|current| {
+                    !current.generated && current.initial_request.as_deref() == Some(request)
+                }))
+        {
+            return;
+        }
         if value["restored"] != true
             && (self.title_request.as_deref() != Some(request)
                 || value["sessionId"].as_str() != self.session_id.as_deref())
@@ -65,6 +82,7 @@ impl State {
             session_file: string(value, "sessionFile").into(),
             title: title.into(),
             initial_request: Some(request.into()),
+            generated,
         });
     }
 }
@@ -129,5 +147,34 @@ mod tests {
         status["title"] = "Late background result".into();
         state.title_status(&status);
         assert_eq!(state.assigned_title(), Some("Fix Hebrew sidebar"));
+    }
+    #[test]
+    fn generated_title_upgrades_only_the_same_requests_placeholder_once() {
+        let request = "a".repeat(64);
+        let mut state = State {
+            session_file: Some("/first".into()),
+            session_id: Some("a".into()),
+            title_request: Some(request.clone()),
+            ..Default::default()
+        };
+        let status = |title: &str, request: &str, generated: bool| json!({"version":1,"sessionFile":"/first","sessionId":"a","title":title,"initialRequest":request,"generated":generated});
+        state.title_status(&status("The session naming is not", &request, false));
+        state.title_status(&status("Other request", &"b".repeat(64), true));
+        assert_eq!(state.assigned_title(), Some("The session naming is not"));
+        state.title_status(&status("Session naming quality", &request, true));
+        assert_eq!(state.assigned_title(), Some("Session naming quality"));
+        state.title_status(&status("Second generation", &request, true));
+        state.title_status(&status("Late placeholder", &request, false));
+        assert_eq!(state.assigned_title(), Some("Session naming quality"));
+
+        let mut legacy = State {
+            session_file: Some("/first".into()),
+            session_id: Some("a".into()),
+            title_request: Some(request.clone()),
+            ..Default::default()
+        };
+        legacy.preserve_title("Existing name");
+        legacy.title_status(&status("Session naming quality", &request, true));
+        assert_eq!(legacy.assigned_title(), Some("Existing name"));
     }
 }

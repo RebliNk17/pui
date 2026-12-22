@@ -9,18 +9,20 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 const source = stripTypeScriptTypes(await readFile(new URL('../scripts/titles.ts', import.meta.url), 'utf8'));
-const { installTitles, requestIdentity, TITLE_ENTRY } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+const { installTitles, requestIdentity, titleModels, cleanTitle, TITLE_ENTRY } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 
-function host({ entries = [], id = 'session-a', file = '/nonexistent/pui-title-fixture-a', reason = 'startup', name = '', parent, fail = false } = {}) {
+function host({ entries = [], id = 'session-a', file = '/nonexistent/pui-title-fixture-a', reason = 'startup', name = '', parent, fail = false, model, models = [], reply } = {}) {
   const events = new Map(), commands = new Map(), statuses = [], warnings = [];
   const sm = { getEntries: () => entries, getSessionId: () => id, getSessionFile: () => file, getSessionName: () => name, getHeader: () => ({ parentSession: parent }) };
   const pi = { on: (n, fn) => events.set(n, fn), registerCommand: (n, cmd) => commands.set(n, cmd), appendEntry: (customType, data) => { if (fail) throw Error('fixture'); entries.push({ type: 'custom', customType, data }); } };
-  const ctx = { sessionManager: sm, ui: { setStatus: (key, value) => statuses.push({ key, ...JSON.parse(value) }), notify: (...args) => warnings.push(args) } };
+  const calls = [];
+  const modelRegistry = { getAvailable: () => models, streamSimple: (m, context, options) => { calls.push({ id: m.id, context, options }); return { result: async () => reply(m, options) }; } };
+  const ctx = { sessionManager: sm, model, modelRegistry, ui: { setStatus: (key, value) => statuses.push({ key, ...JSON.parse(value) }), notify: (...args) => warnings.push(args) } };
   installTitles(pi);
   events.get('session_start')({ reason }, ctx);
   const prepare = (text = 'Fix Hebrew sidebar', overrides = {}) => commands.get('pui-initial-title').handler(JSON.stringify({ version: 1, sessionFile: file, sessionId: id, initialRequest: requestIdentity(text, 0), title: 'Fix Hebrew sidebar', ...overrides }), ctx);
   const input = (text = 'Fix Hebrew sidebar', source = 'rpc') => events.get('input')({ text, source }, ctx);
-  return { events, commands, statuses, warnings, entries, ctx, prepare, input };
+  return { events, commands, statuses, warnings, entries, ctx, calls, prepare, input };
 }
 
 test('direct first-input identity assigns inert data once without modifying or sending text', () => {
@@ -87,11 +89,69 @@ test('an existing empty file without a marker is unknown, not an eligible new ch
   } finally { await rm(dir, { recursive: true }); }
 });
 
-test('bundled helper is shipped and no standalone model/provider adapter is introduced', async () => {
+const small = { provider: 'gw', id: 'claude-haiku-5-5', input: ['text'], maxTokens: 64000 };
+const big = { provider: 'gw', id: 'claude-opus-5-6', input: ['text'], maxTokens: 64000 };
+const says = (text, stopReason = 'stop') => ({ stopReason, content: [{ type: 'text', text }] });
+const settle = () => new Promise(resolve => setTimeout(resolve, 5));
+
+test('a small model replaces the placeholder in the background without delaying the request', async () => {
+  let release;
+  const h = host({ model: big, models: [big, small], reply: () => new Promise(resolve => { release = resolve; }) });
+  h.prepare();
+  assert.equal(h.input(), undefined, 'The input handler returns before the title model answers');
+  assert.deepEqual(h.statuses.map(s => s.title), ['Fix Hebrew sidebar']);
+  assert.deepEqual(h.calls.map(c => c.id), ['claude-haiku-5-5']);
+  release(says('"Hebrew sidebar layout."\n'));
+  await settle();
+  assert.equal(h.statuses.at(-1).title, 'Hebrew sidebar layout');
+  assert.equal(h.statuses.at(-1).generated, true);
+  assert.equal(h.entries.at(-1).data.initialRequest, h.entries[0].data.initialRequest);
+  const reopened = host({ entries: h.entries, reason: 'resume' });
+  assert.equal(reopened.statuses.at(-1).title, 'Hebrew sidebar layout');
+});
+
+test('title generation falls back once to the chat model, then keeps the placeholder', async () => {
+  const recovered = host({ model: big, models: [big, small], reply: m => { if (m === small) throw Error('401'); return says('Hebrew sidebar layout'); } });
+  recovered.prepare(); recovered.input(); await settle();
+  assert.deepEqual(recovered.calls.map(c => c.id), ['claude-haiku-5-5', 'claude-opus-5-6']);
+  assert.equal(recovered.statuses.at(-1).title, 'Hebrew sidebar layout');
+  const failed = host({ model: big, models: [big, small], reply: () => says('', 'error') });
+  failed.prepare(); failed.input(); await settle();
+  assert.equal(failed.calls.length, 2);
+  assert.deepEqual(failed.statuses.map(s => s.title), ['Fix Hebrew sidebar']);
+  assert.equal(failed.warnings.length, 0);
+});
+
+test('a title finishing after shutdown is discarded', async () => {
+  let release;
+  const h = host({ model: big, models: [small], reply: () => new Promise(resolve => { release = resolve; }) });
+  h.prepare(); h.input(); h.events.get('session_shutdown')(); release(says('Too late')); await settle();
+  assert.equal(h.entries.length, 1); assert.equal(h.statuses.length, 1); assert.equal(h.calls.length, 1);
+});
+
+test('title models stay on the chat provider, visible, text-only and newest-first', () => {
+  const m = (id, provider = 'gw') => ({ provider, id, input: ['text'] });
+  const pick = (models, hidden, extra) => titleModels({ model: big, modelRegistry: { getAvailable: () => models }, ...extra }, hidden).map(x => x.id);
+  const all = [m('amazon.titan-embed-text-v2:0'), m('claude-haiku-4-5-20251001'), small, m('claude-haiku-9', 'other'), m('gemini-3.8-flash'), m('gemini-3-flash-image'), big];
+  assert.deepEqual(pick(all), ['claude-haiku-5-5', 'claude-opus-5-6']);
+  assert.deepEqual(pick(all, ['gw/claude-haiku-5-5']), ['claude-haiku-4-5-20251001', 'claude-opus-5-6']);
+  assert.deepEqual(pick(all, [], { scopedModels: [{ model: m('gemini-3.8-flash') }] }), ['gemini-3.8-flash', 'claude-opus-5-6']);
+  assert.deepEqual(pick([m('gemini-3.1-pro'), m('minimax-m2.5'), big]), ['claude-opus-5-6'], 'mini is a whole word');
+});
+
+test('model replies become one bounded clean line or nothing', () => {
+  assert.equal(cleanTitle('\n## **Title: Slow CI investigation.**\nBecause…'), 'Slow CI investigation');
+  assert.equal(cleanTitle('שמות\u200f שיחות'), 'שמות שיחות');
+  assert.ok([...cleanTitle('Investigate the extremely slow continuous integration run')].length <= 48);
+  assert.equal([...cleanTitle('界'.repeat(60))].length, 48);
+  for (const bad of ['', ' \n ', 'New conversation', 'I am sorry, but I cannot help with that request because '.repeat(3)]) assert.equal(cleanTitle(bad), undefined);
+});
+
+test('bundled helper is shipped and never sends chat messages or bypasses the model registry', async () => {
   const bundle = await readFile(new URL('../scripts/bundle-macos.sh', import.meta.url), 'utf8');
   const smoke = await readFile(new URL('../scripts/smoke-runtime-macos.py', import.meta.url), 'utf8');
   assert.match(bundle, /scripts\/titles\.ts/); assert.match(smoke, /"titles\.ts"/);
-  assert.doesNotMatch(source, /modelRegistry|sendUserMessage|setSessionName|fetch\(|writeFile|appendFile/);
+  assert.doesNotMatch(source, /sendUserMessage|setSessionName|fetch\(|writeFile|appendFile/);
 });
 
 test('real RPC dispatch prepares synchronously before the next input; setup never reaches provider', async () => {

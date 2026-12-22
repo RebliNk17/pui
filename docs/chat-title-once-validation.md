@@ -1,5 +1,7 @@
 # One-time chat titles — focused validation
 
+> **Superseded in part:** the extractive title below is now only the placeholder. `scripts/titles.ts` then makes one background model call and appends a second marker with `generated: true`, which may replace that same request's placeholder once. Everything else here still applies.
+
 ## Scope and root causes
 
 Worktree: `chat-title-once`, based on `256003a8`. No commits, integration, app restart, installations, live user-data reads or provider calls performed by this worker.
@@ -62,3 +64,15 @@ Full suite, packaged runtime execution, external-provider behavior and live app 
 3. `submit_mode`: call `prepare_initial_title(&message)` immediately before existing `deliver_message`.
 
 Packaging adds `titles.ts` to existing adapter copy/smoke lists; `ultracode.ts` has one import and one install call. Other source changes are naming/protocol/sidebar/sync/agent-restore and focused tests; browser/context/tasks implementation files are untouched.
+
+## Generated titles — validation
+
+Validated on base `879cdf1` in an isolated clone containing only this change. **The complete `scripts/test-rust.sh` runner has not passed in one clean run.**
+
+- Focused `title` tests: 48 passed. Strict Clippy (`--bin pui --tests`): passed. JS: 221 passed, 1 skipped, zero failures.
+- Live check with `claude-haiku-5-5` through the configured provider: seven sample requests each returned a usable-length title in about 1–2.5 seconds. This called the prompt and cleanup code directly, not the packaged app.
+- Complete runner, three attempts (two default, one with `PUI_TEST_THREADS=1 PUI_SERIAL_LANES=1`): each stopped in the bulk pass, at 2463 passed/1 failed, 2463/1 and 2462/2, with 2 existing ignored.
+- The serial groups, exact tests and integration tests were then run separately: all passed except one test in `app::changes::index_actions::tests::`.
+- All five failures were Git operations reaching their time limits, in different tests unrelated to titles: `abort_dialog_fits_themes…`, `local_identity_confirmation_escape…`, `read_only_real_git_diff_has_literal_pathspec…`, `push_timeout_bounds_slow_hook…` and `restore_dialog_themes_zoom_escape_no_write`. Each passed when rerun alone. No assertions or deadlines were changed.
+- Load average was about 15–21 with other sessions building, the likely cause. The base commit was not run for comparison, so this is not proven.
+- `cargo fmt --all -- --check` fails on `src/app/sidebar.rs`, `src/remote/cloud.rs`, `src/remote/tests.rs` and `src/rpc.rs`, none of which this change touches.
