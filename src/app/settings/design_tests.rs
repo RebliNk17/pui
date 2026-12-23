@@ -397,7 +397,7 @@ fn permissions_sandbox_toggles_render_enforce_dependency_and_propagate() {
     }
 
     // Search entries include both sandbox toggles under Permissions.
-    let entries = search_entries();
+    let entries: Vec<_> = search_entries().collect();
     assert!(
         entries
             .iter()
@@ -535,7 +535,7 @@ fn permissions_auto_rules_and_fallback_render_edit_and_propagate_in_both_themes(
         );
     }
 
-    let entries = search_entries();
+    let entries: Vec<_> = search_entries().collect();
     assert!(
         entries
             .iter()
@@ -622,4 +622,150 @@ fn auto_archive_defaults_to_30_days_and_spares_pinned_active_and_unarchived_chat
             .get(&app.chat_prefs_path(&stale_two.path))
             .is_some_and(|m| m.archived)
     );
+}
+
+fn settings_app(ctx: &egui::Context) -> Pui {
+    let mut app = Pui::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Options {
+            demo: true,
+            demo_settings: true,
+            ..Default::default()
+        },
+    );
+    app.prefs.remote.enabled = true;
+    app
+}
+fn settings_frame(ctx: &egui::Context, app: &mut Pui, time: f64) -> egui::FullOutput {
+    ctx.run(
+        egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1300.0, 700.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| app.session_settings(ctx),
+    )
+}
+fn seen(ctx: &egui::Context, anchor: &str) -> Option<egui::Rect> {
+    ctx.data(|d| d.get_temp(egui::Id::new(("reveal-seen", anchor))))
+}
+/// The outline drawn around a revealed setting.
+fn outline(ctx: &egui::Context, output: &egui::FullOutput) -> Option<egui::Rect> {
+    let accent = theme::palette(ctx).accent;
+    output.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Rect(r) if r.stroke.width == 1.5 && r.stroke.color == accent => {
+            s.clip_rect.contains(r.rect.center()).then_some(r.rect)
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn every_search_entry_opens_scrolls_to_and_marks_its_setting() {
+    let ctx = egui::Context::default();
+    let mut app = settings_app(&ctx);
+    let mut time = 10.0;
+    for entry in search_entries().filter(|entry| !entry.is_page()) {
+        // These rows exist only once accounts or models are loaded.
+        app.settings_view.reveal(&ctx, &entry);
+        let mut marked = None;
+        for _ in 0..12 {
+            time += 0.02;
+            marked = outline(&ctx, &settings_frame(&ctx, &mut app, time));
+        }
+        assert_eq!(app.settings_view.page.title(), entry.page);
+        let marked = marked.unwrap_or_else(|| panic!("{} › {}", entry.page, entry.title));
+        assert!(
+            marked.top() >= 0.0 && marked.top() < 700.0,
+            "{} is at {marked:?}",
+            entry.title
+        );
+        assert!(
+            seen(&ctx, entry.anchor).is_some(),
+            "{} fell back to {:?}",
+            entry.title,
+            entry.fallback
+        );
+        time += 5.0;
+        settings_frame(&ctx, &mut app, time);
+        time += 0.02;
+        let settled = settings_frame(&ctx, &mut app, time);
+        assert!(
+            outline(&ctx, &settled).is_none(),
+            "{} stays marked",
+            entry.title
+        );
+    }
+}
+
+#[test]
+fn every_setting_row_is_searchable() {
+    let ctx = egui::Context::default();
+    let mut app = settings_app(&ctx);
+    let anchors: std::collections::BTreeSet<_> =
+        search_entries().map(|entry| entry.anchor).collect();
+    // Rows drawn by the shared `row` helper, read from source so hidden ones count too.
+    let sources = [
+        include_str!("page.rs"),
+        include_str!("providers.rs"),
+        include_str!("providers/accounts.rs"),
+        include_str!("../remote_host.rs"),
+        include_str!("../pi_folder.rs"),
+    ];
+    let row = row_titles(&sources);
+    assert!(row.len() > 40, "{row:?}");
+    // Not settings: a status placeholder, and the pairing form (found as "Cloud host").
+    let ignored = ["No connected accounts yet", "Pair cloud host"];
+    let missing: Vec<_> = row
+        .iter()
+        .filter(|title| !anchors.contains(title.as_str()) && !ignored.contains(&title.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "Add these to settings/search_index.rs: {missing:?}"
+    );
+    settings_frame(&ctx, &mut app, 1.0);
+}
+
+/// Literal titles of `row(ui, "Title", …)` calls outside test modules.
+fn row_titles(sources: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for source in sources {
+        let source = source.split("\nmod tests {").next().unwrap();
+        for name in ["row(", "page_row("] {
+            for (at, _) in source.match_indices(name) {
+                let before = source[..at].chars().next_back().unwrap_or(' ');
+                if before.is_alphanumeric() || before == '_' {
+                    continue;
+                }
+                let rest = source[at + name.len()..].trim_start();
+                let Some(rest) = rest.strip_prefix("ui,").map(str::trim_start) else {
+                    continue;
+                };
+                if let Some(title) = rest.strip_prefix('"').and_then(|r| r.split('"').next()) {
+                    out.push(title.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn settings_sidebar_search_lists_matching_settings_and_opens_them() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut view = View {
+        search: "compact".into(),
+        ..Default::default()
+    };
+    let frame = sidebar_frame(&ctx, &mut view, 800.0, vec![]);
+    let row = visible_label(&frame, "Auto compact at").expect("matching setting is listed");
+    sidebar_click(&ctx, &mut view, 800.0, row);
+    assert_eq!(view.page, Page::General);
+    assert_eq!(view.search, "compact");
+    assert!(reveal::wants(&ctx, "Auto compact at"));
 }

@@ -281,11 +281,13 @@ mod providers;
 pub(in crate::app) use providers::{AuthSummary, CustomProviderSummary};
 mod resources;
 mod scale;
-pub(super) use page::{View, search_entries};
+mod search_index;
+pub(super) use page::View;
 pub(super) use page::{
     card as page_card, compact_row as compact_setting_row, row as page_row,
     section as page_section, separator as page_separator, toggle as toggle_switch,
 };
+pub(super) use search_index::{SearchEntry, remote_advanced_wanted, search_entries};
 
 #[cfg(test)]
 mod tests {

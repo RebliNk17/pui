@@ -55,7 +55,7 @@ fn result_rows_are_single_line_compact_and_metadata_is_on_the_same_baseline() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, kind) in [Kind::Setting, Kind::Chat, Kind::Message]
                         .into_iter()
                         .enumerate()
@@ -76,15 +76,16 @@ fn result_rows_are_single_line_compact_and_metadata_is_on_the_same_baseline() {
                             kind,
                             message: None,
                             attention: None,
+                            action: None,
                         };
-                        rows.push(result_row(ui, &hit, i == 0).rect);
+                        rows.push(view::result_row(ui, &hit, "matching", i == 0).rect);
                     }
                 });
             },
         );
-        assert!(rows.iter().all(|r| r.height() == 30.0));
-        assert_eq!(rows[1].top() - rows[0].bottom(), 2.0);
-        assert_eq!(rows[2].top() - rows[1].bottom(), 2.0);
+        assert!(rows.iter().all(|r| r.height() == view::ROW));
+        assert_eq!(rows[1].top() - rows[0].bottom(), 0.0);
+        assert_eq!(rows[2].top() - rows[1].bottom(), 0.0);
         for shape in output.shapes {
             if let egui::Shape::Text(text) = shape.shape {
                 assert_eq!(text.galley.rows.len(), 1);
@@ -235,7 +236,7 @@ fn stale_message_results_are_discarded_on_query_or_scope_change() {
     let mut app = app(&ctx);
     let (tx, rx) = mpsc::channel();
     app.search = "old".into();
-    app.spotlight.requested = Some(("old".into(), Scope::All, app.search_revision()));
+    app.spotlight.requested = Some(("old".into(), Scope::All));
     app.spotlight.rx = Some(rx);
     app.search = "new".into();
     app.spotlight.scope = Scope::Settings;
@@ -294,6 +295,8 @@ fn spotlight_keyboard_opens_setting_and_backdrop_cancels_without_navigation() {
     }
     frame(&ctx, &mut app, vec![key(egui::Key::ArrowDown)], size);
     assert_eq!(app.spotlight.selected, 1);
+    frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp)], size);
+    assert_eq!(app.spotlight.hits[0].candidate.title, "Interface scale");
     frame(&ctx, &mut app, vec![key(egui::Key::Enter)], size);
     assert!(app.settings_open);
     assert_eq!(app.settings_view.location(), "Appearance");
@@ -321,50 +324,214 @@ fn spotlight_keyboard_opens_setting_and_backdrop_cancels_without_navigation() {
     assert_eq!(app.settings_view.location(), "Appearance");
 }
 #[test]
-fn background_revision_updates_keep_current_message_results_visible_without_flicker() {
+fn chat_activity_never_rebuilds_moves_or_researches_an_open_list() {
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
-    app.search = "litellm".into();
-    let rev = app.search_revision();
-    app.spotlight.requested = Some(("litellm".into(), Scope::All, rev));
-    app.spotlight.messages.hits.push(Hit {
-        candidate: app.search_candidates().remove(0),
-        detail: "models syncing from litellm".into(),
-        kind: Kind::Message,
-        message: Some(Locator {
-            role: "assistant".into(),
-            timestamp: 1,
-            fingerprint: 42,
-        }),
-        attention: None,
-    });
-    // Simulate a live streaming token arriving in a chat while Search is open.
-    app.state.prose_revision += 1;
-    app.refresh_search(&ctx);
-    assert_eq!(
-        app.spotlight.messages.hits.len(),
-        1,
-        "background streaming updates must not wipe displayed Search results"
-    );
+    let size = egui::vec2(1000.0, 800.0);
+    app.search = "context".into();
+    app.open_search();
+    app.spotlight.requested = Some(("context".into(), Scope::All));
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![], size);
+    }
+    let rect = || {
+        egui::AreaState::load(&ctx, egui::Id::new("spotlight-search"))
+            .unwrap()
+            .rect()
+    };
+    let (hits, before) = (app.spotlight.hits.as_ptr(), rect());
+    let cancel = app.spotlight.cancel.clone();
+    for _ in 0..20 {
+        // A streaming reply, a new title and a refreshed session list.
+        app.state.prose_revision += 1;
+        app.state.transcript_revision += 1;
+        app.state.session_name = "Renamed context".into();
+        for session in &mut app.sessions {
+            session.modified = std::time::SystemTime::now();
+        }
+        frame(&ctx, &mut app, vec![], size);
+        assert_eq!(hits, app.spotlight.hits.as_ptr(), "list was rebuilt");
+        assert!(Arc::ptr_eq(&cancel, &app.spotlight.cancel));
+        assert!(app.spotlight.rx.is_none());
+        assert_eq!(before, rect());
+    }
 }
 
 #[test]
-fn live_branch_revision_and_visibility_changes_invalidate_workers() {
+fn late_results_keep_the_window_size_and_the_selected_result() {
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
+    let size = egui::vec2(1000.0, 800.0);
     app.search = "context".into();
-    let old = app.search_revision();
-    app.spotlight.requested = Some(("context".into(), Scope::All, old));
+    app.open_search();
+    app.spotlight.requested = Some(("context".into(), Scope::All));
     let (tx, rx) = mpsc::channel();
     app.spotlight.rx = Some(rx);
-    app.state.transcript_revision += 1;
-    app.spotlight.changed_at = 99999.0;
-    app.refresh_search(&ctx);
-    assert!(tx.send(Default::default()).is_err());
-    let revision = app.search_revision();
-    let path = app.sessions[0].path.clone();
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![], size);
+    }
+    let rect = || {
+        egui::AreaState::load(&ctx, egui::Id::new("spotlight-search"))
+            .unwrap()
+            .rect()
+    };
+    let before = rect();
+    frame(&ctx, &mut app, vec![key(egui::Key::ArrowDown)], size);
+    let selected = app.spotlight.hits[1].clone();
+    let count = app.spotlight.hits.len();
+    let message = Hit {
+        candidate: app.search_candidates().remove(0),
+        detail: "a passage about context".into(),
+        kind: Kind::Message,
+        message: None,
+        attention: None,
+        action: None,
+    };
+    tx.send(index::Found {
+        hits: vec![message],
+        ..Default::default()
+    })
+    .unwrap();
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![], size);
+    }
+    assert_eq!(app.spotlight.hits.len(), count + 1);
+    assert!(app.spotlight.hits[app.spotlight.selected].same(&selected));
+    assert!(
+        app.spotlight.hits[count].kind == Kind::Message,
+        "late results go last"
+    );
+    assert_eq!(before, rect());
+    app.search = "zzz-no-match".into();
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![], size);
+    }
+    assert!(app.spotlight.hits.is_empty());
+    assert_eq!(before, rect());
+}
+
+#[test]
+fn tab_steps_through_filters_and_keeps_typing_in_the_field() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let size = egui::vec2(1000.0, 800.0);
+    app.open_search();
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![], size);
+    }
+    for expected in Scope::ALL.into_iter().skip(1).chain([Scope::All]) {
+        frame(&ctx, &mut app, vec![key(egui::Key::Tab)], size);
+        assert_eq!(app.spotlight.scope, expected);
+        frame(&ctx, &mut app, vec![], size);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new("spotlight-query"))));
+    }
+    let mut back = key(egui::Key::Tab);
+    if let egui::Event::Key { modifiers, .. } = &mut back {
+        *modifiers = egui::Modifiers::SHIFT;
+    }
+    frame(&ctx, &mut app, vec![back], size);
+    assert_eq!(app.spotlight.scope, Scope::Files);
+    frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], size);
+    assert_eq!(app.search, "x");
+    // A filter is for one search; the next one starts with everything.
+    app.close_search();
+    app.open_search();
+    assert_eq!(app.spotlight.scope, Scope::All);
+}
+
+fn pick(app: &mut Pui, query: &str, kind: Kind) -> Hit {
+    app.open_search();
+    app.search = query.into();
+    app.build_search_hits();
+    app.spotlight
+        .hits
+        .iter()
+        .find(|hit| hit.kind == kind)
+        .unwrap_or_else(|| panic!("no {kind:?} for {query}"))
+        .clone()
+}
+
+#[test]
+fn commands_skills_models_jobs_and_factory_tasks_are_found_and_open() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    app.draft = "keep this".into();
+    app.state.commands = vec![
+        serde_json::from_value(
+            json!({"name":"skill:unity-cli","description":"Controls the Unity Editor"}),
+        )
+        .unwrap(),
+    ];
+    let messages = app.state.messages.len();
+    let hit = pick(&mut app, "unity editor", Kind::Slash);
+    app.activate_search_hit(hit);
+    assert_eq!(app.draft, "/skill:unity-cli keep this");
+    assert_eq!(app.state.messages.len(), messages, "nothing is sent");
+    assert!(!app.search_open);
+
+    let hidden = app.prefs.hide_sidebar;
+    let hit = pick(&mut app, "session sidebar", Kind::Command);
+    app.activate_search_hit(hit);
+    app.menu_commands(&ctx);
+    assert_ne!(app.prefs.hide_sidebar, hidden);
+
+    let intent = app.factory.store.intents[0].clone();
+    let hit = pick(&mut app, &intent.title, Kind::Factory);
+    app.activate_search_hit(hit);
+    assert!(app.factory.open && !app.search_open);
+
+    if let Some(model) = app.configured_models().first().cloned() {
+        let hit = pick(&mut app, &model.id, Kind::Model);
+        app.activate_search_hit(hit);
+        assert_eq!(app.settings_view.location(), "Models");
+    }
+    // An empty search stays short: recent chats only.
+    app.open_search();
+    app.search.clear();
+    app.build_search_hits();
+    assert!(app.spotlight.hits.iter().all(|hit| hit.kind == Kind::Chat));
+}
+
+#[test]
+fn closest_titles_lead_and_long_groups_offer_the_rest() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    app.open_search();
+    app.search = "completion sound".into();
+    app.build_search_hits();
+    assert_eq!(app.spotlight.hits[0].candidate.title, "Completion sound");
+    app.search = "settings".into();
+    app.build_search_hits();
+    let group = app
+        .spotlight
+        .groups
+        .iter()
+        .find(|group| group.kind == Kind::Setting)
+        .unwrap();
+    assert!(group.shown == 5 || group.shown == group.total);
+    let shown: usize = app.spotlight.groups.iter().map(|g| g.shown).sum();
+    assert_eq!(shown, app.spotlight.hits.len());
+}
+
+#[test]
+fn hiding_a_chat_removes_it_from_the_next_search() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let hit = {
+        app.open_search();
+        app.build_search_hits();
+        app.spotlight
+            .hits
+            .iter()
+            .find(|hit| hit.candidate.path.is_some())
+            .unwrap()
+            .clone()
+    };
+    let path = hit.candidate.path.clone().unwrap();
     app.prefs.chats.entry(path).or_default().hidden = true;
-    assert_ne!(revision, app.search_revision());
+    app.activate_search_hit(hit);
+    assert!(app.search_open);
+    assert!(app.spotlight.notice.is_some());
 }
 
 #[test]

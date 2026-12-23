@@ -542,7 +542,7 @@ fn delete_job_uses_the_shared_bounded_destructive_confirmation() {
                 );
                 assert!(text.iter().any(|(label, _)| label
                     == "The creator chat and any already delivered messages are kept."));
-                let danger = theme::palette(&ctx).red;
+                let danger = prompt_ui::button_colors(&ctx, prompt_ui::Button::Danger, false).0;
                 assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Rect(button) if button.fill == danger && button.rect.contains_rect(confirm)
                 )), "Destructive action must use the shared danger button");

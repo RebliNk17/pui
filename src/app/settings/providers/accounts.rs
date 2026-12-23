@@ -460,6 +460,31 @@ impl ProvidersManager {
     }
 
     /// (id, title, detail) rows for every account of families with extra accounts or subscriptions.
+    /// (id, title) of every connected account and endpoint.
+    pub(in crate::app) fn search_rows(&mut self) -> Vec<(String, String)> {
+        let mut rows: Vec<_> = self
+            .account_rows()
+            .into_iter()
+            .map(|(id, title, _)| (id, title))
+            .collect();
+        for id in self
+            .custom_providers
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone()))
+            .chain(self.saved_auth.iter().map(|auth| {
+                (
+                    auth.provider.clone(),
+                    crate::accounts::display_provider(&auth.provider),
+                )
+            }))
+            .collect::<Vec<_>>()
+        {
+            if !rows.iter().any(|row| row.0 == id.0) {
+                rows.push(id);
+            }
+        }
+        rows
+    }
     pub(super) fn account_rows(&mut self) -> Vec<(String, String, String)> {
         let registry = self.registry().clone();
         let mut bases: Vec<String> = SUBSCRIPTIONS

@@ -121,16 +121,39 @@ pub(super) fn style(ui: &mut egui::Ui) {
         .insert(egui::TextStyle::Body, FontId::proportional(13.0));
 }
 
+pub(super) const PALETTE_MARGIN: f32 = 18.0;
+
+/// Edge-to-edge command palette: the content owns its vertical spacing.
+pub(super) fn palette<R>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    width: f32,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let frame = surface(ctx).inner_margin(egui::Margin::symmetric(PALETTE_MARGIN as i8, 0));
+    framed_modal(ctx, id, width, frame, content)
+}
+
 pub(super) fn modal<R>(
     ctx: &egui::Context,
     id: egui::Id,
     width: f32,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::ModalResponse<R> {
+    framed_modal(ctx, id, width, surface(ctx), content)
+}
+
+fn framed_modal<R>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    width: f32,
+    frame: egui::Frame,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::ModalResponse<R> {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("prompt-rendered-this-pass"), pass));
     egui::Modal::new(id)
-        .frame(surface(ctx))
+        .frame(frame)
         .backdrop_color(Color32::from_black_alpha(
             if ctx.theme() == egui::Theme::Light {
                 28

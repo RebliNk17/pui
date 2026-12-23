@@ -56,6 +56,7 @@ mod remote_handoff;
 mod remote_host;
 mod resource_reload;
 mod restart;
+mod reveal;
 mod rewind;
 mod run_status;
 mod search;

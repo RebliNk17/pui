@@ -441,6 +441,39 @@ impl Pui {
     pub(super) fn insert_path(&mut self, ctx: &egui::Context, path: &std::path::Path) {
         self.insert_word(ctx, &path_reference(path));
     }
+    /// (name, description) of every command the composer accepts now.
+    pub(super) fn slash_commands(&self) -> Vec<(String, String)> {
+        LOCAL
+            .iter()
+            .map(|(name, description)| ((*name).to_owned(), (*description).to_owned()))
+            .chain(
+                self.state
+                    .commands
+                    .iter()
+                    .filter(|c| {
+                        !c.name.starts_with("pui-")
+                            && !LOCAL.iter().any(|(name, _)| *name == c.name)
+                    })
+                    .map(|c| (c.name.clone(), c.description.clone().unwrap_or_default())),
+            )
+            .collect()
+    }
+    /// Puts `/name` in the composer without sending; a draft becomes its argument.
+    pub(super) fn insert_command(&mut self, ctx: &egui::Context, name: &str) {
+        let draft = self.draft.trim_start();
+        let argument = if draft.starts_with('/') {
+            draft
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, rest)| rest.trim_start())
+        } else {
+            draft
+        };
+        self.draft = format!("/{name} {argument}");
+        self.context_chips.clear();
+        self.place_cursor(ctx, self.draft.chars().count());
+        self.completions.token = None;
+        self.completions.dismissed = true;
+    }
     /// Opens the same suggestions as typing `/` or `@`, keeping the draft.
     pub(super) fn start_completion(&mut self, ctx: &egui::Context, trigger: char) {
         if trigger == '@' {

@@ -1341,7 +1341,7 @@ mod tests {
             );
         }
 
-        let entries = settings::search_entries();
+        let entries: Vec<_> = settings::search_entries().collect();
         assert!(
             entries
                 .iter()

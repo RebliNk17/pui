@@ -70,7 +70,8 @@ impl Pui {
         self.spotlight.scope = Scope::Files;
         self.open_search();
     }
-    pub(super) fn refresh_quick_files(&mut self, ctx: &egui::Context) {
+    /// Returns true when the displayed file results changed.
+    pub(super) fn refresh_quick_files(&mut self, ctx: &egui::Context) -> bool {
         let parsed = query(&self.search);
         let path = parsed
             .as_ref()
@@ -98,6 +99,8 @@ impl Pui {
                         ctx.request_repaint();
                     }
                 });
+                // Its result is read on a later frame.
+                return false;
             } else {
                 ctx.request_repaint_after(Duration::from_millis(160));
             }
@@ -126,11 +129,15 @@ impl Pui {
         }
         let display_key = (self.prefs.cwd.clone(), self.search.clone());
         if files.displayed.as_ref() == Some(&display_key) {
-            return;
+            return false;
         }
         files.displayed = Some(display_key);
-        let line = parsed.ok().and_then(|(_, line)| line);
-        self.spotlight.hits = files
+        true
+    }
+    pub(super) fn file_hits(&self) -> Vec<Hit> {
+        let line = query(&self.search).ok().and_then(|(_, line)| line);
+        self.spotlight
+            .files
             .paths
             .iter()
             .map(|path| {
@@ -159,13 +166,10 @@ impl Pui {
                     kind: Kind::File,
                     message: None,
                     attention: None,
+                    action: None,
                 }
             })
-            .collect();
-        self.spotlight.selected = self
-            .spotlight
-            .selected
-            .min(self.spotlight.hits.len().saturating_sub(1));
+            .collect()
     }
 
     pub(super) fn activate_quick_file(&mut self, hit: &Hit) {
@@ -185,7 +189,7 @@ impl Pui {
             line.map(|line| format!(":{line}")).unwrap_or_default()
         );
         let valid = hit.candidate.title == expected_title
-            && self.spotlight.scope == Scope::Files
+            && matches!(self.spotlight.scope, Scope::Files | Scope::All)
             && hit.candidate.cwd == self.prefs.cwd
             && self
                 .spotlight

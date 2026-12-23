@@ -436,6 +436,14 @@ impl Resources {
     pub(in crate::app) fn navigation_blocked(&self) -> bool {
         self.form.open || self.remove.is_some() || self.review_open
     }
+    pub(in crate::app) fn select_category(&mut self, title: &str) {
+        if let Some(kind) = KINDS.iter().position(|k| k.1 == title) {
+            self.mode = Mode::Library;
+            self.kind = kind;
+            self.state_filter = 0;
+            self.query.clear();
+        }
+    }
     pub(in crate::app) fn select_view(&mut self, name: &str) {
         self.mode = match name.to_lowercase().as_str() {
             "workspace" => Mode::Workspace,

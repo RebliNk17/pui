@@ -147,6 +147,9 @@ pub(super) struct Automation {
     test_confirm: Option<(String, String)>,
     comparison: Option<evidence::Comparison>,
 }
+pub(super) fn reveal_key(job: &str) -> String {
+    format!("job:{job}")
+}
 impl Automation {
     fn next_wake(&self) -> Option<Duration> {
         if self.failed {

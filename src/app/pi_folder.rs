@@ -223,35 +223,38 @@ impl Pui {
                 .or_else(crate::runtime::agent_dir)
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
-            settings_row(
-                ui,
-                if managed.is_some() {
-                    "Pui's Pi folder"
-                } else {
-                    "Shared Pi folder"
-                },
-                &location,
-                |ui| {
+            reveal::around(ui, "Pi folder", |ui| {
+                settings_row(
+                    ui,
                     if managed.is_some() {
-                        if ui.button("Copy from Pi\u{2026}").clicked() {
-                            let target = managed.clone().unwrap_or_default();
-                            match pi_migration::scan(&target).into_iter().next() {
-                                Some(found) => self.pi_folder.reimport = Some(found),
-                                None => {
-                                    self.pi_folder.notice =
-                                        Some("No other Pi folder was found to copy from.".into())
+                        "Pui's Pi folder"
+                    } else {
+                        "Shared Pi folder"
+                    },
+                    &location,
+                    |ui| {
+                        if managed.is_some() {
+                            if ui.button("Copy from Pi\u{2026}").clicked() {
+                                let target = managed.clone().unwrap_or_default();
+                                match pi_migration::scan(&target).into_iter().next() {
+                                    Some(found) => self.pi_folder.reimport = Some(found),
+                                    None => {
+                                        self.pi_folder.notice = Some(
+                                            "No other Pi folder was found to copy from.".into(),
+                                        )
+                                    }
                                 }
                             }
+                        } else if ui.button("Move into Pui\u{2026}").clicked() {
+                            if let Some(target) = crate::runtime::pui_agent_dir() {
+                                self.pi_folder.offer = pi_migration::scan(&target);
+                                self.pi_folder.choice = 0;
+                                self.pi_folder.open = !self.pi_folder.offer.is_empty();
+                            }
                         }
-                    } else if ui.button("Move into Pui\u{2026}").clicked() {
-                        if let Some(target) = crate::runtime::pui_agent_dir() {
-                            self.pi_folder.offer = pi_migration::scan(&target);
-                            self.pi_folder.choice = 0;
-                            self.pi_folder.open = !self.pi_folder.offer.is_empty();
-                        }
-                    }
-                },
-            );
+                    },
+                )
+            });
             settings_separator(ui);
             let keys = crate::runtime::environment_key_names();
             let description = if keys.is_empty() {

@@ -17,6 +17,8 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 ### Changed
 
 - Session details cards open with an icon instead of a "View" or "Open" button.
+- **Search (⌘K)** has a new, aligned layout with filters (Tab switches between them) and matching words highlighted. It now also finds every setting, app commands, slash commands and skills, models, providers, scheduled tasks and Software Factory tasks. Choosing a slash command puts it in the message box without sending it.
+- **Finding a setting** now scrolls to it and highlights it for a few seconds. The search box inside Settings lists matching settings too.
 - **Dialog buttons** are calmer: a violet or red tint with an outline instead of a solid fill, and matching widths. **Skip** and **Submit** on question cards line up with the answer field.
 - **Settings** moved from the bottom of the sidebar into the menu, and Software Factory is marked as beta.
 - **Pi 1.11.0** is bundled. `@` now inserts plain file paths, and editing a custom provider keeps its headers and its classifier and image models.
@@ -30,6 +32,7 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 - The usage popup lists every day of the month without a second scrollbar inside it.
 - Queued messages are visible again when the queue is open.
+- Search no longer refreshes or changes size every few seconds while it is open.
 - Search results no longer show above, or open through, the section header while scrolling.
 - **Bypass** no longer blocks commands that look like a scan of your home folder. In other modes that check is no longer labelled Auto, and it no longer mistakes `~` inside `awk` programs for the home folder.
 - **Bypass** no longer asks before Agent Harbor uploads, shares or deletions. Other modes still ask.

@@ -79,7 +79,77 @@ fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         modifiers,
     }
 }
+/// A menu action that Search can run.
+#[derive(Clone, Copy)]
+pub(super) struct Palette(Command);
+
 impl Pui {
+    /// (title, shortcut, action) for every menu action that is available now.
+    /// Editing commands act on the focused text, so Search cannot offer them.
+    pub(super) fn palette_commands(&self) -> Vec<(String, Option<String>, Palette)> {
+        fn collect(
+            entries: &[Entry],
+            group: Option<&str>,
+            state: MenuState,
+            out: &mut Vec<(String, Option<String>, Palette)>,
+        ) {
+            for entry in entries {
+                match entry {
+                    Entry::Action(label, command) => {
+                        use Command::*;
+                        if !state.enabled(*command)
+                            || matches!(
+                                command,
+                                Undo | Redo
+                                    | Cut
+                                    | Copy
+                                    | Paste
+                                    | SelectAll
+                                    | Bold
+                                    | Italic
+                                    | Underline
+                                    | Search
+                            )
+                        {
+                            continue;
+                        }
+                        let label = label.trim_end_matches('…');
+                        out.push((
+                            group.map_or_else(|| label.into(), |g| format!("{g}: {label}")),
+                            command.shortcut().map(|shortcut| {
+                                let mac = cfg!(target_os = "macos");
+                                shortcut.format(
+                                    if mac {
+                                        &egui::ModifierNames::SYMBOLS
+                                    } else {
+                                        &egui::ModifierNames::NAMES
+                                    },
+                                    mac,
+                                )
+                            }),
+                            Palette(*command),
+                        ));
+                    }
+                    Entry::Submenu(label, children) => collect(children, Some(label), state, out),
+                    Entry::Separator => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let state = self.menu_state(&self.ctx);
+        for entries in std::iter::once(entries::APP).chain(entries::GROUPS.iter().map(|g| g.1)) {
+            collect(entries, None, state, &mut out);
+        }
+        out
+    }
+    pub(super) fn run_palette(&mut self, Palette(command): Palette) {
+        // These act on the conversation behind Settings.
+        if matches!(command, Command::Find | Command::Inspector) {
+            self.settings_open = false;
+        }
+        self.menu.pending.push(command);
+        self.ctx.request_repaint();
+    }
     pub(super) fn menu_commands(&mut self, ctx: &egui::Context) {
         for command in self.menu.take() {
             self.update_idle.touch();

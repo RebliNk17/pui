@@ -530,6 +530,13 @@ impl Factory {
     }
 }
 
+impl Factory {
+    pub(super) fn show_task(&mut self, id: &str) {
+        self.desk.select_linked_task(id);
+        self.tab = FactoryTab::Floor;
+    }
+}
+
 impl Pui {
     pub(super) fn open_factory(&mut self) {
         self.settings_open = false;

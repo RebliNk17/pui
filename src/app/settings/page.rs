@@ -1,12 +1,13 @@
 //! Full-window settings, independent of the conversation and its agent lifecycle.
-use super::*;
+use super::{search_index::SearchEntry, *};
+use crate::app::reveal;
 
 #[cfg(test)]
 #[path = "design_tests.rs"]
 mod design_tests;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Hash)]
-enum Page {
+pub(super) enum Page {
     #[default]
     General,
     Appearance,
@@ -55,12 +56,12 @@ impl Page {
             ],
         ),
     ];
-    fn all() -> impl Iterator<Item = Self> {
+    pub(super) fn all() -> impl Iterator<Item = Self> {
         Self::GROUPS
             .into_iter()
             .flat_map(|(_, pages)| pages.iter().copied())
     }
-    fn title(self) -> &'static str {
+    pub(super) fn title(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Appearance => "Appearance",
@@ -96,7 +97,7 @@ impl Page {
             Self::Remote => "Connect Pui Mobile to this computer over Tailscale.",
         }
     }
-    fn keywords(self) -> &'static str {
+    pub(super) fn keywords(self) -> &'static str {
         match self {
             Self::General => {
                 "steer queue messages enter autocomplete ghost text suggestions context compact tokens worker concurrency worktrees stale cleanup updates auto check download install auto archive inactive chats days 30"
@@ -159,179 +160,19 @@ impl Page {
             || format!("{} {}", self.title(), self.keywords())
                 .to_lowercase()
                 .contains(query)
+            || matching_settings(self, query).next().is_some()
     }
 }
-pub(in crate::app) struct SearchEntry {
-    pub title: &'static str,
-    pub page: &'static str,
-    pub keywords: &'static str,
-}
-
-/// Curated setting labels and aliases only; never search credentials/config values.
-pub(in crate::app) fn search_entries() -> Vec<SearchEntry> {
-    let mut entries: Vec<_> = Page::all()
-        .map(|page| SearchEntry {
-            title: page.title(),
-            page: page.title(),
-            keywords: page.keywords(),
-        })
-        .collect();
-    for (title, page, keywords) in [
-        (
-            "Messages while working",
-            "General",
-            "steer queue delivery enter",
-        ),
-        (
-            "Auto-archive inactive chats",
-            "General",
-            "auto archive inactive stale chats days 30",
-        ),
-        (
-            "Status line command",
-            "General",
-            "composer rail statusline custom shell command git status",
-        ),
-        (
-            "Quick Entry launcher",
-            "Keyboard shortcuts",
-            "quick entry launcher floating prompt option space command shift k",
-        ),
-        (
-            "Model context window",
-            "Models",
-            "context window max tokens limit override vision reasoning fallback pricing edit model",
-        ),
-        (
-            "Default model for new chats",
-            "Models",
-            "default model thinking effort new chat pi settings",
-        ),
-        (
-            "Auto compact at",
-            "General",
-            "context summarizing tokens threshold percentage compaction",
-        ),
-        (
-            "Keep recent context",
-            "General",
-            "tokens summarize retention",
-        ),
-        (
-            "Worker concurrency ceiling",
-            "General",
-            "agents subagents parallel limit",
-        ),
-        (
-            "Isolated Git worktrees",
-            "General",
-            "git worktrees stale cleanup prune disk usage",
-        ),
-        (
-            "Automatically check for updates",
-            "General",
-            "updates github release download install version",
-        ),
-        (
-            "Automatically download updates",
-            "General",
-            "updates github release automatic background download verified",
-        ),
-        (
-            "Automatically install updates",
-            "General",
-            "updates relaunch restart sleeping agents inactive idle",
-        ),
-        (
-            "Pi version",
-            "General",
-            "pi runtime harness agent version bundled",
-        ),
-        (
-            "Theme mode and colors",
-            "Appearance",
-            "dark light styles midnight ivory forest sage plum rose classic",
-        ),
-        ("Session sidebar", "Appearance", "layout show hide panel"),
-        (
-            "Inspector layout",
-            "Appearance",
-            "detail cards reset workspace",
-        ),
-        ("Interface scale", "Appearance", "zoom font text size"),
-        (
-            "Completion sound",
-            "Notifications",
-            "audio alerts finished deleted chat",
-        ),
-        (
-            "OS notification",
-            "Notifications",
-            "desktop banner macos access permission",
-        ),
-        (
-            "Permission mode",
-            "Permissions",
-            "manual auto accept edits plan dont ask bypass classifier safety approval tools",
-        ),
-        (
-            "Bypass confirmation",
-            "Permissions",
-            "dont ask again reset remember bypass warning confirmation",
-        ),
-        (
-            "Local sandbox",
-            "Permissions",
-            "sandbox seatbelt workspace writes credentials macos shell isolation",
-        ),
-        (
-            "Strict sandbox mode",
-            "Permissions",
-            "sandbox seatbelt strict network outbound block external isolation",
-        ),
-        (
-            "Auto mode rules",
-            "Permissions",
-            "auto mode rules allow deny patterns commands tools glob",
-        ),
-        (
-            "Interactive approval fallback",
-            "Permissions",
-            "auto mode fallback approval ask uncertain unavailable oversized prompt",
-        ),
-        (
-            "Models and thinking levels",
-            "Models",
-            "reasoning effort pricing context",
-        ),
-        (
-            "Provider authentication",
-            "Providers",
-            "login credentials connected model catalog claude code subscription anthropic",
-        ),
-        (
-            "OpenAI-compatible endpoint & auto model discovery",
-            "Providers",
-            "local openai ollama lm studio vllm llamacpp models.json discover",
-        ),
-        (
-            "Skills and extensions",
-            "Resources",
-            "install packages prompts templates plugins themes",
-        ),
-        (
-            "MCP servers",
-            "Resources",
-            "tools http stdio connections configuration",
-        ),
-    ] {
-        entries.push(SearchEntry {
-            title,
-            page,
-            keywords,
-        });
-    }
-    entries
+/// Settings on `page` that match the sidebar's search; the page's own name does not count.
+fn matching_settings(page: Page, query: &str) -> impl Iterator<Item = SearchEntry> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_owned).collect();
+    search_entries().filter(move |entry| {
+        let text = format!("{} {} {}", entry.title, entry.section, entry.keywords).to_lowercase();
+        !words.is_empty()
+            && !entry.is_page()
+            && entry.page == page.title()
+            && words.iter().all(|word| text.contains(word))
+    })
 }
 
 #[derive(Default)]
@@ -382,6 +223,32 @@ impl View {
         }
     }
 
+    /// Opens a setting: its page, scrolled to the row, which is marked briefly.
+    pub(in crate::app) fn reveal(&mut self, ctx: &egui::Context, entry: &SearchEntry) {
+        self.select(entry.page);
+        if entry.is_page() {
+            reveal::clear(ctx);
+            return;
+        }
+        if self.page == Page::Resources {
+            self.resources.select_category(entry.anchor);
+        }
+        reveal::request(ctx, entry.anchor, entry.fallback);
+    }
+    pub(in crate::app) fn reveal_model(&mut self, ctx: &egui::Context, provider: &str, id: &str) {
+        self.select(Page::Models.title());
+        self.models_search.clear();
+        reveal::request(
+            ctx,
+            &format!("model:{provider}/{id}"),
+            Some("Available models"),
+        );
+    }
+    pub(in crate::app) fn reveal_provider(&mut self, ctx: &egui::Context, id: &str) {
+        self.select(Page::Providers.title());
+        reveal::request(ctx, &format!("provider:{id}"), Some("Accounts"));
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let colors = theme::palette(ui.ctx());
         let search = ui.add(
@@ -394,6 +261,12 @@ impl View {
             && let Some(page) = Page::all().find(|p| p.matches(&query))
         {
             self.page = page;
+        }
+        let mut chosen = None;
+        if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            chosen = matching_settings(self.page, &query)
+                .next()
+                .or_else(|| Page::all().find_map(|p| matching_settings(p, &query).next()));
         }
 
         ui.add_space(6.0);
@@ -429,6 +302,11 @@ impl View {
                     if navigation(ui, page, self.page == page).clicked() {
                         self.page = page;
                     }
+                    for entry in matching_settings(page, &query) {
+                        if setting_link(ui, &entry).clicked() {
+                            chosen = Some(entry);
+                        }
+                    }
                 }
             }
             if !any {
@@ -442,13 +320,53 @@ impl View {
                 }
             }
         });
+        if let Some(entry) = chosen {
+            // Keep the query, so the other matches stay one click away.
+            let search = std::mem::take(&mut self.search);
+            self.reveal(ui.ctx(), &entry);
+            self.search = search;
+        }
     }
+}
+
+fn setting_link(ui: &mut egui::Ui, entry: &SearchEntry) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 6, colors.surface);
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        entry.title.into(),
+        FontId::proportional(11.5),
+        if response.hovered() {
+            colors.text
+        } else {
+            colors.muted
+        },
+    );
+    job.wrap.max_width = rect.width() - 42.0;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        rect.left_center() + egui::vec2(34.0, -galley.size().y / 2.0),
+        galley,
+        colors.muted,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), entry.title)
+    });
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(entry.context())
 }
 
 pub(in crate::app) fn section(ui: &mut egui::Ui, title: &str, description: &str) {
     let colors = crate::theme::palette(ui.ctx());
     ui.add_space(24.0);
-    ui.label(RichText::new(title).size(13.0).strong().color(colors.text));
+    let heading = ui.label(RichText::new(title).size(13.0).strong().color(colors.text));
+    reveal::mark(ui, title, heading.rect.expand(7.0), true);
     if !description.is_empty() {
         ui.add(egui::Label::new(RichText::new(description).size(12.0).color(colors.muted)).wrap());
     }
@@ -468,15 +386,18 @@ pub(in crate::app) fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) 
         });
 }
 pub(super) fn note(ui: &mut egui::Ui, title: &str, description: &str) {
-    let colors = theme::palette(ui.ctx());
-    card(ui, |ui| {
-        egui::Frame::new().inner_margin(18).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
-            ui.label(RichText::new(title).size(13.0).strong().color(colors.text));
-            ui.add(
-                egui::Label::new(RichText::new(description).size(12.0).color(colors.muted)).wrap(),
-            );
+    reveal::around(ui, title, |ui| {
+        let colors = theme::palette(ui.ctx());
+        card(ui, |ui| {
+            egui::Frame::new().inner_margin(18).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(RichText::new(title).size(13.0).strong().color(colors.text));
+                ui.add(
+                    egui::Label::new(RichText::new(description).size(12.0).color(colors.muted))
+                        .wrap(),
+                );
+            });
         });
     });
 }
@@ -497,57 +418,61 @@ pub(super) fn provider_row(
     description: &str,
     body: impl FnOnce(&mut egui::Ui),
 ) {
-    let colors = crate::theme::palette(ui.ctx());
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(18, 14))
-        .show(ui, |ui| {
-            let width = ui.available_width();
-            let controls = (width * 0.46).clamp(190.0, 340.0);
-            let origin = ui.cursor().min;
-            let icon_w = 24.0;
-            let label_width = (width - controls - icon_w - 18.0).max(80.0);
-            let mut labels = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt((provider, title, "label"))
-                    .max_rect(egui::Rect::from_min_size(
-                        origin + Vec2::new(icon_w, 0.0),
-                        Vec2::new(label_width, 30.0),
-                    ))
-                    .layout(Layout::top_down(Align::LEFT)),
-            );
-            labels.set_width(label_width);
-            labels.spacing_mut().item_spacing.y = 3.0;
-            labels.add(egui::Label::new(RichText::new(title).size(13.0).color(colors.text)).wrap());
-            if !description.is_empty() {
-                labels.add(
-                    egui::Label::new(RichText::new(description).size(11.5).color(colors.muted))
-                        .wrap(),
+    reveal::around(ui, &format!("provider:{provider}"), |ui| {
+        let colors = crate::theme::palette(ui.ctx());
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                let width = ui.available_width();
+                let controls = (width * 0.46).clamp(190.0, 340.0);
+                let origin = ui.cursor().min;
+                let icon_w = 24.0;
+                let label_width = (width - controls - icon_w - 18.0).max(80.0);
+                let mut labels = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt((provider, title, "label"))
+                        .max_rect(egui::Rect::from_min_size(
+                            origin + Vec2::new(icon_w, 0.0),
+                            Vec2::new(label_width, 30.0),
+                        ))
+                        .layout(Layout::top_down(Align::LEFT)),
                 );
-            }
-            let height = labels.min_rect().height().max(theme::CONTROL_HEIGHT);
-            crate::icons::draw_provider(
-                ui,
-                egui::Rect::from_center_size(
-                    egui::pos2(origin.x + 8.0, origin.y + height * 0.5),
-                    Vec2::splat(16.0),
-                ),
-                provider,
-            );
-            let mut right = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt((provider, title, "control"))
-                    .max_rect(egui::Rect::from_min_size(
-                        egui::pos2(origin.x + width - controls, origin.y),
-                        Vec2::new(controls, height),
-                    ))
-                    .layout(Layout::right_to_left(Align::Center)),
-            );
-            right.set_width(controls);
-            right.set_height(height);
-            right.spacing_mut().item_spacing.x = 8.0;
-            body(&mut right);
-            ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-        });
+                labels.set_width(label_width);
+                labels.spacing_mut().item_spacing.y = 3.0;
+                labels.add(
+                    egui::Label::new(RichText::new(title).size(13.0).color(colors.text)).wrap(),
+                );
+                if !description.is_empty() {
+                    labels.add(
+                        egui::Label::new(RichText::new(description).size(11.5).color(colors.muted))
+                            .wrap(),
+                    );
+                }
+                let height = labels.min_rect().height().max(theme::CONTROL_HEIGHT);
+                crate::icons::draw_provider(
+                    ui,
+                    egui::Rect::from_center_size(
+                        egui::pos2(origin.x + 8.0, origin.y + height * 0.5),
+                        Vec2::splat(16.0),
+                    ),
+                    provider,
+                );
+                let mut right = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt((provider, title, "control"))
+                        .max_rect(egui::Rect::from_min_size(
+                            egui::pos2(origin.x + width - controls, origin.y),
+                            Vec2::new(controls, height),
+                        ))
+                        .layout(Layout::right_to_left(Align::Center)),
+                );
+                right.set_width(controls);
+                right.set_height(height);
+                right.spacing_mut().item_spacing.x = 8.0;
+                body(&mut right);
+                ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+            });
+    });
 }
 
 pub(in crate::app) fn row(
@@ -589,49 +514,52 @@ fn settings_row(
     control_width: Option<f32>,
     body: impl FnOnce(&mut egui::Ui),
 ) {
-    let colors = crate::theme::palette(ui.ctx());
-    egui::Frame::new().inner_margin(padding).show(ui, |ui| {
-        let width = ui.available_width();
-        let controls = control_width.unwrap_or_else(|| (width * 0.40).clamp(180.0, 260.0));
-        // Pin both columns to the card's edges. A horizontal auto-sized
-        // child shrinks to its label and makes the control drift per row.
-        let origin = ui.cursor().min;
-        let label_width = (width - controls - 18.0).max(80.0);
-        let mut labels = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt((title, "label"))
-                .max_rect(egui::Rect::from_min_size(
-                    origin,
-                    Vec2::new(label_width, 30.0),
-                ))
-                .layout(Layout::top_down(Align::LEFT)),
-        );
-        labels.set_width(label_width);
-        labels.spacing_mut().item_spacing.y = 4.0;
-        labels.add(egui::Label::new(RichText::new(title).size(13.0).color(colors.text)).wrap());
-        if !description.is_empty() {
-            labels.add(
-                egui::Label::new(RichText::new(description).size(11.5).color(colors.muted)).wrap(),
+    reveal::around(ui, title, |ui| {
+        let colors = crate::theme::palette(ui.ctx());
+        egui::Frame::new().inner_margin(padding).show(ui, |ui| {
+            let width = ui.available_width();
+            let controls = control_width.unwrap_or_else(|| (width * 0.40).clamp(180.0, 260.0));
+            // Pin both columns to the card's edges. A horizontal auto-sized
+            // child shrinks to its label and makes the control drift per row.
+            let origin = ui.cursor().min;
+            let label_width = (width - controls - 18.0).max(80.0);
+            let mut labels = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt((title, "label"))
+                    .max_rect(egui::Rect::from_min_size(
+                        origin,
+                        Vec2::new(label_width, 30.0),
+                    ))
+                    .layout(Layout::top_down(Align::LEFT)),
             );
-        }
-        let height = labels.min_rect().height().max(theme::CONTROL_HEIGHT);
-        let mut right = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt((title, "control"))
-                .max_rect(egui::Rect::from_min_size(
-                    origin + egui::vec2(width - controls, 0.0),
-                    Vec2::new(controls, height),
-                ))
-                .layout(Layout::right_to_left(Align::Center)),
-        );
-        body(&mut right);
-        ui.allocate_rect(
-            egui::Rect::from_min_size(
-                origin,
-                Vec2::new(width, height.max(right.min_rect().height())),
-            ),
-            Sense::hover(),
-        );
+            labels.set_width(label_width);
+            labels.spacing_mut().item_spacing.y = 4.0;
+            labels.add(egui::Label::new(RichText::new(title).size(13.0).color(colors.text)).wrap());
+            if !description.is_empty() {
+                labels.add(
+                    egui::Label::new(RichText::new(description).size(11.5).color(colors.muted))
+                        .wrap(),
+                );
+            }
+            let height = labels.min_rect().height().max(theme::CONTROL_HEIGHT);
+            let mut right = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt((title, "control"))
+                    .max_rect(egui::Rect::from_min_size(
+                        origin + egui::vec2(width - controls, 0.0),
+                        Vec2::new(controls, height),
+                    ))
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            body(&mut right);
+            ui.allocate_rect(
+                egui::Rect::from_min_size(
+                    origin,
+                    Vec2::new(width, height.max(right.min_rect().height())),
+                ),
+                Sense::hover(),
+            );
+        });
     });
 }
 pub(in crate::app) fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) {
@@ -1026,6 +954,7 @@ impl Pui {
                         });
                     });
             });
+        reveal::settle(ctx);
         self.propagate_notifications(ctx, alerts_before);
         if theme_before != (self.prefs.theme, self.prefs.color_styles) {
             self.prefs.color_styles.apply(ctx, self.prefs.theme);
@@ -1626,8 +1555,9 @@ impl Pui {
         });
         section(ui, "Composer", "");
         card(ui, |ui| {
-            for (index, (title, keys)) in [
+            for (index, (anchor, title, keys)) in [
                 (
+                    "Send while working",
                     format!(
                         "Send / {} while working",
                         self.prefs.settings.delivery.label()
@@ -1635,15 +1565,20 @@ impl Pui {
                     vec!["Enter"],
                 ),
                 (
+                    "Send the other way while working",
                     format!(
                         "{} while working",
                         self.prefs.settings.delivery.opposite().label()
                     ),
                     vec![cmd, "Enter"],
                 ),
-                ("Recall sent messages in this chat".into(), vec!["↑", "↓"]),
-                ("New line".into(), vec!["Shift", "Enter"]),
-                ("Stop agent (chat focus)".into(), vec!["Esc"]),
+                (
+                    "",
+                    "Recall sent messages in this chat".into(),
+                    vec!["↑", "↓"],
+                ),
+                ("", "New line".into(), vec!["Shift", "Enter"]),
+                ("", "Stop agent (chat focus)".into(), vec!["Esc"]),
             ]
             .into_iter()
             .enumerate()
@@ -1651,7 +1586,9 @@ impl Pui {
                 if index > 0 {
                     separator(ui);
                 }
-                row(ui, &title, "", |ui| keycaps(ui, &keys));
+                reveal::around(ui, anchor, |ui| {
+                    row(ui, &title, "", |ui| keycaps(ui, &keys))
+                });
             }
         });
         section(
@@ -1858,58 +1795,60 @@ impl Pui {
                                    hint: &'static str,
                                    count: usize,
                                    text: &mut String| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(18, 16))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).size(13.0).color(colors.text));
-                            if count > 0 {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{count} / 32"))
-                                            .size(11.0)
-                                            .color(colors.dim),
-                                    );
-                                });
+                reveal::around(ui, title, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(18, 16))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(title).size(13.0).color(colors.text));
+                                if count > 0 {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{count} / 32"))
+                                                .size(11.0)
+                                                .color(colors.dim),
+                                        );
+                                    });
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(description).size(11.5).color(colors.muted),
+                                )
+                                .wrap(),
+                            );
+                            let response = egui::Frame::new()
+                                .fill(colors.surface)
+                                .stroke(Stroke::new(1.0_f32, colors.border))
+                                .corner_radius(7)
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::TextEdit::multiline(text)
+                                            .id_salt(id_salt)
+                                            .hint_text(hint)
+                                            .font(FontId::monospace(11.5))
+                                            .desired_rows(3)
+                                            .desired_width(f32::INFINITY)
+                                            .frame(false),
+                                    )
+                                })
+                                .inner;
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::new(("settings-rule-editor", title)),
+                                    response.rect,
+                                );
+                            });
+                            if response.changed() {
+                                changed = true;
                             }
                         });
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(description).size(11.5).color(colors.muted),
-                            )
-                            .wrap(),
-                        );
-                        let response = egui::Frame::new()
-                            .fill(colors.surface)
-                            .stroke(Stroke::new(1.0_f32, colors.border))
-                            .corner_radius(7)
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.add(
-                                    egui::TextEdit::multiline(text)
-                                        .id_salt(id_salt)
-                                        .hint_text(hint)
-                                        .font(FontId::monospace(11.5))
-                                        .desired_rows(3)
-                                        .desired_width(f32::INFINITY)
-                                        .frame(false),
-                                )
-                            })
-                            .inner;
-                        #[cfg(test)]
-                        ui.ctx().data_mut(|d| {
-                            d.insert_temp(
-                                egui::Id::new(("settings-rule-editor", title)),
-                                response.rect,
-                            );
-                        });
-                        if response.changed() {
-                            changed = true;
-                        }
-                    });
+                });
             };
             rule_editor(
                 ui,
@@ -2030,7 +1969,7 @@ impl Pui {
     }
     /// Models from configured providers (hidden ones included, so they can be
     /// shown again). App-level: never the selected chat's process.
-    fn configured_models(&self) -> Vec<protocol::Model> {
+    pub(in crate::app) fn configured_models(&self) -> Vec<protocol::Model> {
         let providers = &self.settings_view.providers;
         if self.catalog.loaded {
             self.catalog
@@ -2378,14 +2317,16 @@ impl Pui {
                     let is_selected = self.settings_view.models_selected.contains(&sel_key);
                     let mut selected = is_selected;
                     let select_mode = self.settings_view.models_select_mode;
-                    let edit_clicked = model_settings_row(
-                        ui,
-                        &target,
-                        &display,
-                        select_mode,
-                        &mut selected,
-                        &mut visible,
-                    );
+                    let edit_clicked = reveal::around(ui, &format!("model:{hidden_key}"), |ui| {
+                        model_settings_row(
+                            ui,
+                            &target,
+                            &display,
+                            select_mode,
+                            &mut selected,
+                            &mut visible,
+                        )
+                    });
                     if selected != is_selected {
                         if selected {
                             self.settings_view.models_selected.insert(sel_key);

@@ -1270,6 +1270,10 @@ impl Pui {
             .ctx()
             .data(|d| d.get_temp::<bool>(adv_id))
             .unwrap_or(false);
+        if settings::remote_advanced_wanted(ui.ctx()) && !adv_open {
+            adv_open = true;
+            ui.ctx().data_mut(|d| d.insert_temp(adv_id, true));
+        }
         let before_adv = self.prefs.remote.clone();
         settings::page_section(ui, "Advanced", "");
         settings::page_card(ui, |ui| {

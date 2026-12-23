@@ -539,7 +539,9 @@ impl Pui {
         let mut changed = false;
 
         ui.horizontal_wrapped(|ui| {
-            if pt_button(ui, "+ New hook", colors.accent, true, true).clicked() {
+            let action = pt_button(ui, "+ New hook", colors.accent, true, true);
+            reveal::mark(ui, "New hook", action.rect.expand(6.0), true);
+            if action.clicked() {
                 self.power_tools.hook_draft = HookDraft {
                     open: true,
                     event: Some(HookEvent::PostToolUse),
@@ -547,7 +549,14 @@ impl Pui {
                     ..Default::default()
                 };
             }
-            if pt_button(ui, "Import .claude/settings.json", colors.blue, false, true).clicked() {
+            let action = pt_button(ui, "Import .claude/settings.json", colors.blue, false, true);
+            reveal::mark(
+                ui,
+                "Import .claude/settings.json",
+                action.rect.expand(6.0),
+                true,
+            );
+            if action.clicked() {
                 let candidate = cwd.join(".claude").join("settings.json");
                 let path = if candidate.is_file() {
                     Some(candidate)
@@ -581,12 +590,13 @@ impl Pui {
 
         // 1-click preset pills
         ui.add_space(8.0);
-        ui.label(
+        let heading = ui.label(
             RichText::new("1-Click Presets")
                 .size(12.0)
                 .strong()
                 .color(colors.text),
         );
+        reveal::mark(ui, "1-Click Presets", heading.rect.expand(6.0), true);
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -805,15 +815,19 @@ impl Pui {
         let prev_cap = self.power_tools.memory.auto_capture_enabled;
         let prev_inj = self.power_tools.memory.auto_inject_enabled;
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(
+            let option = ui.checkbox(
                 &mut self.power_tools.memory.auto_capture_enabled,
                 "Auto-capture explicit \"Remember that…\" / \"Always use…\" cues",
             );
-            ui.checkbox(
+            reveal::mark(ui, "Auto-capture memories", option.rect.expand(6.0), true);
+            let option = ui.checkbox(
                 &mut self.power_tools.memory.auto_inject_enabled,
                 "Inject learned memories into Factory & new contexts",
             );
-            if pt_button(ui, "Export to AGENTS.md", colors.blue, false, true).clicked() {
+            reveal::mark(ui, "Inject learned memories", option.rect.expand(6.0), true);
+            let action = pt_button(ui, "Export to AGENTS.md", colors.blue, false, true);
+            reveal::mark(ui, "Export to AGENTS.md", action.rect.expand(6.0), true);
+            if action.clicked() {
                 match self.power_tools.memory.export_to_agents_md(&cwd) {
                     Ok(p) => {
                         self.power_tools.memory_notice =
@@ -841,12 +855,13 @@ impl Pui {
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
+                let heading = ui.label(
                     RichText::new("Add Memory Entry")
                         .size(12.0)
                         .strong()
                         .color(colors.text),
                 );
+                reveal::mark(ui, "Add Memory Entry", heading.rect.expand(6.0), true);
                 ui.add_space(5.0);
                 pt_input(
                     ui,
@@ -983,7 +998,7 @@ impl Pui {
             self.refresh_insights();
         }
         ui.horizontal(|ui| {
-            if pt_button(
+            let action = pt_button(
                 ui,
                 if self.power_tools.insights_loading {
                     "Analyzing sessions…"
@@ -993,9 +1008,9 @@ impl Pui {
                 colors.accent,
                 true,
                 !self.power_tools.insights_loading,
-            )
-            .clicked()
-            {
+            );
+            reveal::mark(ui, "Refresh insights", action.rect.expand(6.0), true);
+            if action.clicked() {
                 self.refresh_insights();
             }
             if self.power_tools.insights_loading {
@@ -1217,7 +1232,9 @@ impl Pui {
         let cwd = self.prefs.cwd.clone();
 
         ui.horizontal_wrapped(|ui| {
-            if pt_button(ui, "+ New persona", colors.accent, true, true).clicked() {
+            let action = pt_button(ui, "+ New persona", colors.accent, true, true);
+            reveal::mark(ui, "New persona", action.rect.expand(6.0), true);
+            if action.clicked() {
                 self.power_tools.profile_draft = ProfileDraft {
                     open: true,
                     access: "read-only".into(),
@@ -1451,12 +1468,14 @@ impl Pui {
             }
         });
         ui.add_space(6.0);
-        pt_input(
-            ui,
-            &mut self.power_tools.marketplace_query,
-            "Search curated MCP servers, skills, hook packs, and personas…",
-            false,
-        );
+        reveal::around(ui, "Search the marketplace", |ui| {
+            pt_input(
+                ui,
+                &mut self.power_tools.marketplace_query,
+                "Search curated MCP servers, skills, hook packs, and personas…",
+                false,
+            );
+        });
         if let Some(err) = self.power_tools.marketplace_error.clone() {
             ui.add_space(4.0);
             ui.label(RichText::new(err).size(11.5).color(colors.red));

@@ -355,11 +355,12 @@ fn observed_badges_stay_single_row_in_narrow_themes_and_do_not_label_message_or_
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default()
-                        .show(ctx, |ui| rect = Some(result_row(ui, hit, true).rect));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        rect = Some(view::result_row(ui, hit, "", true).rect)
+                    });
                 },
             );
-            assert_eq!(rect.unwrap().height(), 30.0);
+            assert_eq!(rect.unwrap().height(), view::ROW);
             for shape in output.shapes {
                 if let egui::Shape::Text(text) = shape.shape {
                     assert_eq!(text.galley.rows.len(), 1);

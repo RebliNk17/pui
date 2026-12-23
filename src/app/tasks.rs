@@ -235,22 +235,6 @@ impl Tasks {
             .map(|p| &p.state)
             .or_else(|| self.histories.get(run))
     }
-    pub(super) fn search_revision(&self) -> u64 {
-        self.processes
-            .iter()
-            .map(|p| {
-                p.state
-                    .transcript_revision
-                    .wrapping_add(p.state.prose_revision)
-                    .wrapping_add(p.state.messages.len() as u64)
-            })
-            .chain(self.histories.values().map(|s| {
-                s.transcript_revision
-                    .wrapping_add(s.prose_revision)
-                    .wrapping_add(s.messages.len() as u64)
-            }))
-            .fold(0, u64::wrapping_add)
-    }
     pub(super) fn search_jump(
         &mut self,
         task: &str,

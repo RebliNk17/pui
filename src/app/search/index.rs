@@ -132,6 +132,7 @@ pub(super) fn search(sources: Vec<Source>, query: &str, cancel: &Arc<AtomicBool>
                         fingerprint: text_fingerprint(&message.text),
                     }),
                     attention: None,
+                    action: None,
                 });
                 if found.hits.len() >= MAX_HITS {
                     found.limited = true;

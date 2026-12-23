@@ -2327,7 +2327,7 @@ mod tests {
             assert!(app.search_open && !app.focus_search);
             controls_frame(&ctx, &mut app, vec![egui::Event::Text("shortcut".into())]);
             assert_eq!(app.search, "shortcut");
-            click_label(&ctx, &mut app, "ESC");
+            click_label(&ctx, &mut app, "esc");
             assert!(!app.search_open && app.search.is_empty());
         }
     }

@@ -58,6 +58,14 @@ impl Pui {
         let mut filter = ctx
             .data(|data| data.get_temp::<JobFilter>(filter_id))
             .unwrap_or_default();
+        if self
+            .automation
+            .jobs
+            .iter()
+            .any(|job| reveal::wants(ctx, &reveal_key(&job.id)))
+        {
+            filter = JobFilter::All;
+        }
         let mut actions = Actions::default();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(colors.bg).inner_margin(24))
@@ -85,7 +93,9 @@ impl Pui {
                         let mut shown = false;
                         for job in self.automation.jobs.iter().filter(|j| filter.includes(j)) {
                             shown = true;
-                            self.job_entry(ui, job, access, &mut actions);
+                            reveal::around(ui, &reveal_key(&job.id), |ui| {
+                                self.job_entry(ui, job, access, &mut actions)
+                            });
                         }
                         if !shown {
                             ui.add_space(24.0);
@@ -95,6 +105,7 @@ impl Pui {
                     });
             });
         ctx.data_mut(|data| data.insert_temp(filter_id, filter));
+        reveal::settle(ctx);
         self.apply_automation_actions(ctx, actions, owner);
         self.monitor_test_dialog(ctx);
         self.cron_form(ctx);

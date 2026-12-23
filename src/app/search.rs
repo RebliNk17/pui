@@ -8,28 +8,32 @@ use std::sync::{
 mod attention_order;
 #[cfg(test)]
 mod attention_tests;
+mod catalog;
 mod files;
 mod index;
 #[cfg(test)]
 mod tests;
+mod view;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-#[allow(dead_code)]
 pub(super) enum Scope {
     #[default]
     All,
     Chats,
     Messages,
+    Tasks,
     Settings,
+    Commands,
     Files,
 }
-#[allow(dead_code)]
 impl Scope {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::All,
         Self::Chats,
         Self::Messages,
+        Self::Tasks,
         Self::Settings,
+        Self::Commands,
         Self::Files,
     ];
     fn label(self) -> &'static str {
@@ -37,12 +41,19 @@ impl Scope {
             Self::All => "All",
             Self::Chats => "Chats",
             Self::Messages => "Messages",
+            Self::Tasks => "Tasks",
             Self::Settings => "Settings",
+            Self::Commands => "Commands",
             Self::Files => "Files",
         }
     }
     fn messages(self) -> bool {
         matches!(self, Self::All | Self::Messages)
+    }
+    fn step(self, forward: bool) -> Self {
+        let count = Self::ALL.len();
+        let at = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(at + if forward { 1 } else { count - 1 }) % count]
     }
 }
 #[derive(Clone)]
@@ -53,12 +64,37 @@ pub(super) struct Candidate {
     pub path: Option<PathBuf>,
     pub target: sidebar_tree::Target,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Chat,
     Message,
     Setting,
     File,
+    Command,
+    Slash,
+    Model,
+    Provider,
+    Job,
+    Factory,
+}
+impl Kind {
+    /// The filter that lists every result of this kind.
+    fn scope(self) -> Scope {
+        match self {
+            Self::Chat => Scope::Chats,
+            Self::Message => Scope::Messages,
+            Self::Setting | Self::Model | Self::Provider => Scope::Settings,
+            Self::Command | Self::Slash => Scope::Commands,
+            Self::Job | Self::Factory => Scope::Tasks,
+            Self::File => Scope::Files,
+        }
+    }
+}
+/// Consecutive results of one kind; `total` counts matches left out of All.
+struct Group {
+    kind: Kind,
+    shown: usize,
+    total: usize,
 }
 #[derive(Clone)]
 struct Hit {
@@ -67,6 +103,18 @@ struct Hit {
     kind: Kind,
     message: Option<Locator>,
     attention: Option<attention::SearchEvent>,
+    action: Option<catalog::Action>,
+}
+impl Hit {
+    fn same(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.candidate.target == other.candidate.target
+            && self.candidate.path == other.candidate.path
+            && self.candidate.title == other.candidate.title
+            && self.detail == other.detail
+            && self.message.as_ref().map(|m| (m.timestamp, m.fingerprint))
+                == other.message.as_ref().map(|m| (m.timestamp, m.fingerprint))
+    }
 }
 #[derive(Clone)]
 struct Locator {
@@ -85,14 +133,17 @@ pub(super) struct Search {
     scope: Scope,
     selected: usize,
     hits: Vec<Hit>,
+    groups: Vec<Group>,
+    scroll_top: bool,
     messages: index::Found,
     files: files::Files,
     rx: Option<Receiver<index::Found>>,
     cancel: Arc<AtomicBool>,
-    requested: Option<(String, Scope, u64)>,
+    requested: Option<(String, Scope)>,
+    /// What `hits` was built for. Results stay put until this changes or a
+    /// background search finishes; chat activity never rebuilds an open list.
+    built: Option<(String, Scope, bool)>,
     changed_at: f64,
-    source_revision: u64,
-    source_changed_at: f64,
     jump: Option<Jump>,
     pub(super) notice: Option<String>,
     attention_order: attention_order::Order,
@@ -100,6 +151,10 @@ pub(super) struct Search {
 impl Search {
     fn cancel(&mut self) {
         self.files.cancel();
+        self.cancel_messages();
+        self.built = None;
+    }
+    fn cancel_messages(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.rx = None;
         self.requested = None;
@@ -111,109 +166,6 @@ impl Drop for Search {
     }
 }
 
-/// One 30pt line for every result type. Metadata stays inline, never under
-/// the title; full title/location and message excerpt remain available on hover.
-fn result_row(ui: &mut egui::Ui, hit: &Hit, selected: bool) -> egui::Response {
-    let colors = theme::palette(ui.ctx());
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
-    if selected || response.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            5,
-            if selected {
-                colors.accent_bg
-            } else {
-                colors.hover
-            },
-        );
-    }
-    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    let center = rect.center().y;
-    icons::draw(
-        ui,
-        egui::Rect::from_center_size(egui::pos2(rect.left() + 15.0, center), Vec2::splat(14.0)),
-        if hit.kind == Kind::Setting {
-            Icon::Sliders
-        } else {
-            Icon::File
-        },
-        colors.muted,
-    );
-    let left = rect.left() + 30.0;
-    let right = rect.right() - 9.0;
-    let available = (right - left).max(1.0);
-    let metadata = match hit.kind {
-        Kind::Setting => hit
-            .detail
-            .strip_prefix("Settings · ")
-            .unwrap_or("Settings")
-            .to_owned(),
-        Kind::Chat => hit.attention.map_or_else(
-            || sessions::project_name(&hit.candidate.project),
-            |event| event.label().into(),
-        ),
-        Kind::File => "File".into(),
-        Kind::Message => format!(
-            "Message · {}",
-            sessions::project_name(&hit.candidate.project)
-        ),
-    };
-    // Page-level settings already name their destination: don't print
-    // “General · General” just to fill a metadata column.
-    let metadata = if hit.kind == Kind::Setting && metadata == hit.candidate.title {
-        "Settings".into()
-    } else {
-        metadata
-    };
-    let mut meta_job = egui::text::LayoutJob::simple(
-        metadata,
-        FontId::proportional(10.5),
-        colors.dim,
-        (available * 0.30).min(140.0),
-    );
-    meta_job.wrap.max_rows = 1;
-    let meta = painter.layout_job(meta_job);
-    let title_width = (available - meta.size().x - 14.0).max(1.0);
-    let mut job = egui::text::LayoutJob::default();
-    let format = egui::TextFormat {
-        font_id: FontId::proportional(12.0),
-        color: colors.text,
-        ..Default::default()
-    };
-    job.append(&hit.candidate.title, 0.0, format);
-    if hit.kind == Kind::Message {
-        job.append(
-            &format!(" — {}", hit.detail),
-            0.0,
-            egui::TextFormat {
-                font_id: FontId::proportional(11.5),
-                color: colors.muted,
-                ..Default::default()
-            },
-        );
-    }
-    job.wrap.max_width = title_width;
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let title = painter.layout_job(job);
-    painter.galley(
-        egui::pos2(left, center - title.size().y / 2.0),
-        title,
-        colors.text,
-    );
-    painter.galley(
-        egui::pos2(right - meta.size().x, center - meta.size().y / 2.0),
-        meta,
-        colors.dim,
-    );
-    let tooltip = format!("{}\n{}{}", hit.candidate.title, hit.detail,
-        hit.attention.map_or_else(String::new, |event| format!("\n{} · unread event captured when search opened, not live status. Reopen search to refresh. Highlighting is not Mark read; activation is ordinary chat navigation, never an approval.",event.label())));
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
-}
-
 pub(super) fn text_fingerprint(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -222,6 +174,23 @@ pub(super) fn text_fingerprint(text: &str) -> u64 {
         .collect::<String>()
         .hash(&mut hasher);
     hasher.finish()
+}
+
+/// Lower is closer; `None` when some query word is missing.
+fn score(title: &str, extra: &str, query: &str) -> Option<u8> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let title = title.to_lowercase();
+    if title.trim_start_matches('/').starts_with(query) {
+        Some(0)
+    } else if title.contains(query) {
+        Some(1)
+    } else if index::matches(&title, query) {
+        Some(2)
+    } else {
+        index::matches(&format!("{title} {extra}"), query).then_some(3)
+    }
 }
 
 impl Pui {
@@ -282,6 +251,7 @@ impl Pui {
         );
         self.spotlight.messages = Default::default();
         self.spotlight.selected = 0;
+        self.spotlight.scroll_top = true;
         self.spotlight.notice = None;
         self.spotlight.changed_at = self.ctx.input(|i| i.time) - 1.0;
         self.files.hide_web();
@@ -293,6 +263,8 @@ impl Pui {
         self.search.clear();
         self.spotlight.cancel();
         self.spotlight.hits.clear();
+        self.spotlight.groups.clear();
+        self.spotlight.scope = Scope::All;
         self.spotlight.attention_order = Default::default();
         self.spotlight.messages = Default::default();
         self.ctx
@@ -304,6 +276,9 @@ impl Pui {
             self.open_quick_files();
         }
         let shortcut = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K));
+        if shortcut && self.search_open {
+            self.spotlight.scope = Scope::All;
+        }
         if shortcut || (self.focus_search && !self.search_open) {
             self.open_search();
         }
@@ -363,14 +338,13 @@ impl Pui {
                 },
             );
         }
-        out.truncate(512);
         out
     }
     fn search_sources(&self, candidates: Vec<Candidate>) -> Vec<index::Source> {
         // Snapshot only a bounded text tail on the UI thread; parsing/matching
         // runs on the worker. No tools, attachments, or full State clones.
         let mut budget = 8 * 1024 * 1024;
-        candidates.into_iter().filter_map(|candidate| {
+        candidates.into_iter().take(512).filter_map(|candidate| {
             let same = |state: &State| candidate.path.as_ref().is_some_and(|path| state.session_file.as_deref().is_some_and(|s| sync::identity(path) == sync::identity(std::path::Path::new(s))));
             let active = same(&self.state) || matches!(&candidate.target, sidebar_tree::Target::Agent(id) if id == &self.agents.active);
             let state = if active { Some(&self.state) } else {
@@ -403,426 +377,220 @@ impl Pui {
         }).collect()
     }
     fn refresh_search(&mut self, ctx: &egui::Context) {
-        if self.spotlight.scope == Scope::Files {
-            self.spotlight.cancel.store(true, Ordering::Relaxed);
-            self.spotlight.rx = None;
-            self.spotlight.requested = None;
+        let scope = self.spotlight.scope;
+        if self
+            .spotlight
+            .built
+            .as_ref()
+            .is_some_and(|(_, built, _)| *built != scope)
+        {
+            self.spotlight.files.cancel();
+        }
+        if scope == Scope::Files {
+            self.spotlight.cancel_messages();
             self.spotlight.messages = Default::default();
-            self.refresh_quick_files(ctx);
+            if self.refresh_quick_files(ctx) {
+                let hits = self.file_hits();
+                self.show_hits(vec![(hits, usize::MAX)]);
+            }
+            self.spotlight.built = Some((String::new(), scope, false));
             return;
         }
-        self.spotlight.files.cancel();
         let query = self.search.trim().to_lowercase();
-        let scope = self.spotlight.scope;
-        let revision = self.search_revision();
-        let now = ctx.input(|i| i.time);
-        if self.spotlight.source_revision != revision {
-            self.spotlight.source_revision = revision;
-            self.spotlight.source_changed_at = now;
+        let mut arrived = false;
+        if scope == Scope::All && query.chars().count() >= 2 {
+            arrived |= self.refresh_quick_files(ctx);
+        } else {
+            self.spotlight.files.cancel();
         }
-        let key = (query.clone(), scope, revision);
-        let query_or_scope_changed = self
-            .spotlight
-            .requested
-            .as_ref()
-            .is_none_or(|(q, s, _)| q != &query || *s != scope);
+        let key = (query.clone(), scope);
         if self.spotlight.requested.as_ref() != Some(&key) {
-            self.spotlight.cancel();
-            // Only clear displayed message hits when the user's query or scope changes.
-            // Background transcript/session updates while Search is open must never wipe
-            // current results and cause the modal to flash or jump in height.
-            if query_or_scope_changed || query.is_empty() || !scope.messages() {
-                self.spotlight.messages = Default::default();
-            }
-            let source_debounce = if query_or_scope_changed { 0.15 } else { 1.0 };
+            self.spotlight.cancel_messages();
             if query.is_empty() || !scope.messages() {
+                self.spotlight.messages = Default::default();
                 self.spotlight.requested = Some(key);
-            } else if now - self.spotlight.changed_at >= 0.15
-                && now - self.spotlight.source_changed_at >= source_debounce
-            {
-                self.spotlight.requested = Some(key);
-                self.spotlight.cancel = Arc::new(AtomicBool::new(false));
-                let cancel = self.spotlight.cancel.clone();
-                let sources = self.search_sources(self.search_candidates());
-                let (tx, rx) = mpsc::channel();
-                self.spotlight.rx = Some(rx);
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let found = index::search(sources, &query, &cancel);
-                    if !cancel.load(Ordering::Relaxed) {
-                        let _ = tx.send(found);
-                        ctx.request_repaint();
-                    }
-                });
             } else {
-                ctx.request_repaint_after(Duration::from_millis(if query_or_scope_changed {
-                    160
+                // Passages that still match stay visible while the new search runs.
+                self.spotlight
+                    .messages
+                    .hits
+                    .retain(|hit| index::matches(&hit.detail, &query));
+                if ctx.input(|i| i.time) - self.spotlight.changed_at >= 0.15 {
+                    self.spotlight.requested = Some(key);
+                    self.start_message_search(ctx, query.clone());
                 } else {
-                    350
-                }));
+                    ctx.request_repaint_after(Duration::from_millis(160));
+                }
             }
         }
-        if let Some(found) = self.spotlight.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.spotlight.messages = found;
-            self.spotlight.rx = None;
+        match self.spotlight.rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(found)) => {
+                self.spotlight.messages = found;
+                self.spotlight.rx = None;
+                arrived = true;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => self.spotlight.rx = None,
+            _ => {}
         }
-        self.build_search_hits();
+        // Chats can still be loading when Search opens during launch.
+        let built = (query, scope, self.sessions.is_empty());
+        if arrived || self.spotlight.built.as_ref() != Some(&built) {
+            self.build_search_hits();
+            self.spotlight.built = Some(built);
+        }
     }
-    fn search_revision(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.state.transcript_revision.hash(&mut h);
-        self.state.prose_revision.hash(&mut h);
-        self.state.messages.len().hash(&mut h);
-        for (id, chat) in &self.agents.parked {
-            id.hash(&mut h);
-            chat.state.transcript_revision.hash(&mut h);
-            chat.state.prose_revision.hash(&mut h);
-            chat.state.messages.len().hash(&mut h);
-        }
-        for session in &self.sessions {
-            session.path.hash(&mut h);
-            session.modified.hash(&mut h);
-        }
-        for candidate in self.search_candidates() {
-            candidate.title.hash(&mut h);
-            candidate.path.hash(&mut h);
-            candidate
-                .path
-                .as_deref()
-                .and_then(|p| self.other_window_status(p))
-                .hash(&mut h);
-        }
-        self.tasks.search_revision().hash(&mut h);
-        self.deletion.in_progress().hash(&mut h);
-        h.finish()
+    fn start_message_search(&mut self, ctx: &egui::Context, query: String) {
+        self.spotlight.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.spotlight.cancel.clone();
+        let sources = self.search_sources(self.search_candidates());
+        let (tx, rx) = mpsc::channel();
+        self.spotlight.rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let found = index::search(sources, &query, &cancel);
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(found);
+                ctx.request_repaint();
+            }
+        });
+    }
+    fn chat_hits(&self, query: &str) -> Vec<(u8, Hit)> {
+        let mut chats: Vec<_> = self
+            .search_candidates()
+            .into_iter()
+            .filter_map(|candidate| {
+                let project = candidate.project.display().to_string();
+                let score = score(&candidate.title, &project, query)?;
+                let (rank, event) = self.spotlight.attention_order.get(&candidate);
+                Some((score, rank, event, candidate))
+            })
+            .collect();
+        chats.sort_by_key(|(_, rank, event, _)| {
+            (
+                event.map_or((3, std::cmp::Reverse(0)), |event| event.order()),
+                *rank,
+            )
+        });
+        chats
+            .into_iter()
+            .map(|(score, _, attention, candidate)| {
+                let hit = Hit {
+                    detail: format!("Chat · {}", sessions::project_name(&candidate.project)),
+                    candidate,
+                    kind: Kind::Chat,
+                    message: None,
+                    attention,
+                    action: None,
+                };
+                (score, hit)
+            })
+            .collect()
     }
     fn build_search_hits(&mut self) {
         let query = self.search.trim().to_lowercase();
         let scope = self.spotlight.scope;
-        let mut hits = Vec::new();
-        if matches!(scope, Scope::All | Scope::Chats) {
-            let mut candidates = self
-                .search_candidates()
+        let all = scope == Scope::All;
+        // (best title match, results): in All, the closest matches come first.
+        let mut groups: Vec<(u8, Vec<Hit>)> = Vec::new();
+        if all || scope == Scope::Chats {
+            let chats = self.chat_hits(&query);
+            let best = chats.iter().map(|(score, _)| *score).min().unwrap_or(9);
+            groups.push((best, chats.into_iter().map(|(_, hit)| hit).collect()));
+        }
+        // An empty All shows recent chats, not an unasked-for list of settings.
+        if !(all && query.is_empty()) {
+            let mut entries: Vec<_> = self
+                .search_catalog()
                 .into_iter()
-                .map(|candidate| {
-                    let (rank, event) = self.spotlight.attention_order.get(&candidate);
-                    (candidate, event, rank)
+                .filter(|entry| all || entry.kind.scope() == scope)
+                .filter_map(|entry| {
+                    let extra = format!("{} {}", entry.context, entry.keywords);
+                    Some((score(&entry.title, &extra, &query)?, entry))
                 })
-                .collect::<Vec<_>>();
-            candidates.sort_by_key(|(_, event, rank)| {
-                (
-                    event.map_or((3, std::cmp::Reverse(0)), |event| event.order()),
-                    *rank,
-                )
-            });
-            for (candidate, attention, _) in candidates {
-                if query.is_empty()
-                    || index::matches(
-                        &format!("{} {}", candidate.title, candidate.project.display()),
-                        &query,
-                    )
-                {
-                    let detail = format!("Chat · {}", sessions::project_name(&candidate.project));
-                    hits.push(Hit {
-                        candidate,
-                        detail,
-                        kind: Kind::Chat,
-                        message: None,
-                        attention,
-                    });
-                    if hits.len() >= 20 {
-                        break;
-                    }
-                }
+                .collect();
+            if !query.is_empty() {
+                entries.sort_by_key(|(score, _)| *score);
+            }
+            for kind in [
+                Kind::Setting,
+                Kind::Command,
+                Kind::Slash,
+                Kind::Model,
+                Kind::Provider,
+                Kind::Job,
+                Kind::Factory,
+            ] {
+                let mut best = 9;
+                let hits = entries
+                    .iter()
+                    .filter(|(_, entry)| entry.kind == kind)
+                    .map(|(score, entry)| {
+                        best = best.min(*score);
+                        Hit {
+                            candidate: Candidate {
+                                title: entry.title.clone(),
+                                project: PathBuf::new(),
+                                cwd: PathBuf::new(),
+                                path: None,
+                                target: sidebar_tree::Target::Saved(PathBuf::new()),
+                            },
+                            detail: entry.context.clone(),
+                            kind,
+                            message: None,
+                            attention: None,
+                            action: Some(entry.action.clone()),
+                        }
+                    })
+                    .collect();
+                groups.push((best, hits));
             }
         }
-        if matches!(scope, Scope::All | Scope::Settings) {
-            for entry in settings::search_entries() {
-                if query.is_empty()
-                    || index::matches(
-                        &format!("{} {} {}", entry.title, entry.page, entry.keywords),
-                        &query,
-                    )
-                {
-                    hits.push(Hit {
-                        candidate: Candidate {
-                            title: entry.title.into(),
-                            project: PathBuf::new(),
-                            cwd: PathBuf::new(),
-                            path: None,
-                            target: sidebar_tree::Target::Saved(PathBuf::new()),
-                        },
-                        detail: format!("Settings · {}", entry.page),
-                        kind: Kind::Setting,
-                        message: None,
-                        attention: None,
-                    });
-                }
-            }
+        if all && !query.is_empty() {
+            groups.sort_by_key(|(best, _)| *best);
         }
+        let limit = match scope {
+            Scope::All if !query.is_empty() => 5,
+            Scope::All => 20,
+            Scope::Chats if query.is_empty() => 20,
+            _ => usize::MAX,
+        };
+        let mut groups: Vec<_> = groups.into_iter().map(|(_, hits)| (hits, limit)).collect();
+        // These arrive later, so they go last and never push other results down.
         if scope.messages() && !query.is_empty() {
-            hits.extend(self.spotlight.messages.hits.iter().cloned());
+            groups.push((
+                self.spotlight.messages.hits.clone(),
+                if all { 8 } else { usize::MAX },
+            ));
         }
-        self.spotlight.hits = hits;
-        self.spotlight.selected = self
-            .spotlight
-            .selected
-            .min(self.spotlight.hits.len().saturating_sub(1));
+        if all {
+            groups.push((self.file_hits(), 5));
+        }
+        self.show_hits(groups);
     }
-    pub(super) fn spotlight(&mut self, ctx: &egui::Context) {
-        if !self.search_open || self.search_blocked() {
-            return;
-        }
-        self.refresh_search(ctx);
-        let mut activate = None;
-        let mut close = false;
-        let response = prompt_ui::modal(ctx, egui::Id::new("spotlight-search"), 580.0, |ui| {
-            let colors = theme::palette(ctx);
-            // Reserve navigation keys before TextEdit can treat them as caret
-            // movement or submit them to a previously focused control.
-            let up = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
-            let down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
-            let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            // Input IS the header (native macOS Spotlight style — no redundant "Search" title or Close button).
-            ui.horizontal(|ui| {
-                icons::inline(ui, Icon::Search, colors.muted);
-                let esc_w = 34.0;
-                let width = (ui.available_width() - esc_w).max(80.0);
-                let input = ui.add_sized(
-                    [width, 34.0],
-                    egui::TextEdit::singleline(&mut self.search)
-                        .id(egui::Id::new("spotlight-query"))
-                        .hint_text(if self.spotlight.scope == Scope::Files {
-                            "Quick open filename or path initials, optionally :line"
-                        } else {
-                            "Search chats, messages, settings, files…"
-                        })
-                        .char_limit(256)
-                        .font(FontId::proportional(15.0))
-                        .frame(false),
-                );
-                if self.focus_search {
-                    input.request_focus();
-                    self.focus_search = false;
-                }
-                if input.changed() {
-                    self.spotlight.changed_at = ui.input(|i| i.time);
-                    self.spotlight.selected = 0;
-                    self.refresh_search(ctx);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (rect, esc) = ui.allocate_exact_size(Vec2::new(34.0, 22.0), Sense::click());
-                    if esc.hovered() {
-                        ui.painter().rect_filled(rect, 5, colors.hover);
-                    }
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "ESC",
-                        FontId::proportional(10.5),
-                        if esc.hovered() {
-                            colors.text
-                        } else {
-                            colors.dim
-                        },
-                    );
-                    if esc
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Close (Esc)")
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                });
+    /// Replaces the list, keeping the user's selection on the same result.
+    fn show_hits(&mut self, groups: Vec<(Vec<Hit>, usize)>) {
+        let search = &mut self.spotlight;
+        let selected = (search.selected > 0)
+            .then(|| search.hits.get(search.selected).cloned())
+            .flatten();
+        search.hits.clear();
+        search.groups.clear();
+        for (hits, limit) in groups {
+            let total = hits.len();
+            let Some(kind) = hits.first().map(|hit| hit.kind) else {
+                continue;
+            };
+            search.groups.push(Group {
+                kind,
+                shown: total.min(limit),
+                total,
             });
-            // Hairline flush divider right under the search header.
-            let sep_y = ui.cursor().top();
-            ui.painter().line_segment(
-                [
-                    egui::pos2(ui.cursor().left(), sep_y),
-                    egui::pos2(ui.cursor().left() + ui.available_width(), sep_y),
-                ],
-                Stroke::new(1.0, colors.border),
-            );
-            ui.add_space(1.0);
-            let mut moved = false;
-            if prompt_ui::keyboard_available(ui) {
-                for (pressed, forward) in [(down, true), (up, false)] {
-                    if pressed && !self.spotlight.hits.is_empty() {
-                        let count = self.spotlight.hits.len();
-                        self.spotlight.selected =
-                            (self.spotlight.selected + if forward { 1 } else { count - 1 }) % count;
-                        moved = true;
-                    }
-                }
-                if enter {
-                    activate = self.spotlight.hits.get(self.spotlight.selected).cloned();
-                }
-            }
-            let max_height = (ctx.screen_rect().height() - 260.0).clamp(110.0, 360.0);
-            let viewport_top = ui.cursor().top();
-            let viewport_left = ui.cursor().left();
-            let viewport_width = ui.available_width();
-            let mut sticky_group: Option<&'static str> = None;
-            // The default 3pt clip margin lets rows show above the sticky header.
-            ui.visuals_mut().clip_rect_margin = 0.0;
-            egui::ScrollArea::vertical()
-                .id_salt("spotlight-results")
-                .max_height(max_height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    if self.spotlight.hits.is_empty() {
-                        ui.add_space(10.0);
-                        ui.add(
-                            egui::Label::new(theme::small(
-                                ui,
-                                if self.search.trim().is_empty()
-                                    && self.spotlight.scope == Scope::Messages
-                                {
-                                    "Type to search conversation text."
-                                } else if self.spotlight.scope == Scope::Files
-                                    && self.spotlight.files.pending()
-                                {
-                                    "Finding workspace filenames…"
-                                } else if self.spotlight.rx.is_some() {
-                                    "Searching messages…"
-                                } else {
-                                    "No results. Try another name, phrase or setting."
-                                },
-                            ))
-                            .wrap(),
-                        );
-                        ui.add_space(6.0);
-                    }
-                    let mut last_kind: Option<Kind> = None;
-                    for (index, hit) in self.spotlight.hits.iter().enumerate() {
-                        if last_kind != Some(hit.kind) {
-                            last_kind = Some(hit.kind);
-                            let group_label = match hit.kind {
-                                Kind::Chat => "CHATS",
-                                Kind::Message => "MESSAGES",
-                                Kind::Setting => "SETTINGS",
-                                Kind::File => "FILES",
-                            };
-                            let (hdr_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 24.0),
-                                Sense::hover(),
-                            );
-                            if hdr_rect.top() <= viewport_top + 1.0 {
-                                sticky_group = Some(group_label);
-                            }
-                            ui.painter().text(
-                                egui::pos2(hdr_rect.left() + 8.0, hdr_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                group_label,
-                                FontId::new(10.0, egui::FontFamily::Name("body-bold".into())),
-                                colors.dim,
-                            );
-                        }
-                        let selected = self.spotlight.selected == index;
-                        let response = result_row(ui, hit, selected);
-                        #[cfg(test)]
-                        ctx.data_mut(|data| {
-                            data.insert_temp(egui::Id::new(("spotlight-row", index)), response.rect)
-                        });
-                        if moved && selected {
-                            response.scroll_to_me(Some(Align::Center));
-                        }
-                        response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                true,
-                                &hit.candidate.title,
-                            )
-                        });
-                        if response.clicked() {
-                            activate = Some(hit.clone());
-                        }
-                    }
-                });
-            // Paint flush opaque sticky section header at viewport_top (zero text bleed-through!).
-            if let Some(group_label) = sticky_group {
-                let sticky_rect = egui::Rect::from_min_size(
-                    egui::pos2(viewport_left, viewport_top),
-                    Vec2::new(viewport_width, 24.0),
-                );
-                // Cover the rows underneath for clicks as well as paint.
-                ui.interact(
-                    sticky_rect,
-                    ui.id().with("spotlight-sticky-header"),
-                    Sense::click(),
-                );
-                ui.painter().rect_filled(sticky_rect, 0, colors.sidebar);
-                #[cfg(test)]
-                ctx.data_mut(|d| d.insert_temp(egui::Id::new("spotlight-sticky"), sticky_rect));
-                ui.painter().line_segment(
-                    [sticky_rect.left_bottom(), sticky_rect.right_bottom()],
-                    Stroke::new(1.0, colors.border),
-                );
-                ui.painter().text(
-                    egui::pos2(sticky_rect.left() + 8.0, sticky_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    group_label,
-                    FontId::new(10.0, egui::FontFamily::Name("body-bold".into())),
-                    colors.dim,
-                );
-            }
-            if self.spotlight.scope == Scope::Files {
-                ui.add(
-                    egui::Label::new(theme::small(
-                        ui,
-                        "Ranked filename matches · workspace only · Enter opens read-only",
-                    ))
-                    .wrap(),
-                );
-                if let Some(note) = self.spotlight.files.note() {
-                    ui.add(egui::Label::new(theme::small(ui, note)).wrap());
-                }
-            }
-            if self.spotlight.rx.is_some() {
-                ui.label(theme::small(ui, "Searching saved messages…"));
-            }
-            if self.spotlight.messages.limited || self.spotlight.messages.unreadable > 0 {
-                ui.add(egui::Label::new(theme::small(ui, "Some history was unavailable or reached the search limit. Refine your query.")).wrap());
-            }
-            if let Some(notice) = &self.spotlight.notice {
-                ui.add(egui::Label::new(theme::small(ui, notice)).wrap());
-            }
-            ui.add_space(4.0);
-            let foot_y = ui.cursor().top();
-            ui.painter().line_segment(
-                [
-                    egui::pos2(ui.cursor().left(), foot_y),
-                    egui::pos2(ui.cursor().left() + ui.available_width(), foot_y),
-                ],
-                Stroke::new(1.0, colors.border),
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(theme::small(
-                    ui,
-                    format!(
-                        "{} {}",
-                        self.spotlight.hits.len(),
-                        if self.spotlight.hits.len() == 1 {
-                            "result"
-                        } else {
-                            "results"
-                        }
-                    ),
-                ));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(theme::small(ui, "↑ ↓ select · Enter open · Esc close"));
-                });
-            });
-        });
-        if response.should_close() || close {
-            self.close_search();
-        } else if let Some(hit) = activate {
-            self.activate_search_hit(hit);
+            search.hits.extend(hits.into_iter().take(limit));
         }
+        search.selected = selected
+            .and_then(|old| search.hits.iter().position(|hit| hit.same(&old)))
+            .unwrap_or(search.selected)
+            .min(search.hits.len().saturating_sub(1));
     }
     fn activate_search_hit(&mut self, hit: Hit) {
         if self.search_blocked() {
@@ -832,26 +600,15 @@ impl Pui {
             self.activate_quick_file(&hit);
             return;
         }
-        if hit.kind != Kind::Setting
-            && !self.search_candidates().iter().any(|candidate| {
-                candidate.target == hit.candidate.target && candidate.path == hit.candidate.path
-            })
-        {
-            self.spotlight.notice =
-                Some("That conversation was hidden, deleted or is no longer available.".into());
+        if let Some(action) = hit.action {
+            self.run_search_action(action);
             return;
         }
-        if hit.kind == Kind::Setting {
-            if let Some(entry) = settings::search_entries()
-                .into_iter()
-                .find(|entry| entry.title == hit.candidate.title)
-            {
-                self.remember_navigation();
-                self.settings_view.select(entry.page);
-                self.settings_open = true;
-                self.close_search();
-                self.remember_navigation();
-            }
+        if !self.search_candidates().iter().any(|candidate| {
+            candidate.target == hit.candidate.target && candidate.path == hit.candidate.path
+        }) {
+            self.spotlight.notice =
+                Some("That conversation was hidden, deleted or is no longer available.".into());
             return;
         }
         if self.open_search_candidate(&hit.candidate) {
