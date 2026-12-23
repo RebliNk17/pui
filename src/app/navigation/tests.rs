@@ -601,3 +601,33 @@ fn breadcrumb_chat_link_replaces_the_ad_hoc_back_to_chat_buttons() {
     }
     assert!(!app.kanban.open);
 }
+
+#[test]
+fn factory_title_keeps_its_beta_tag_and_other_pages_have_none() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    for factory in [true, false] {
+        app.factory.open = factory;
+        let mut tags = 0;
+        for _ in 0..3 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(900.0, 100.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.navigation_header(ui, 600.0));
+                },
+            );
+            tags = output
+                .shapes
+                .iter()
+                .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "BETA"))
+                .count();
+        }
+        assert_eq!(tags, usize::from(factory));
+    }
+}

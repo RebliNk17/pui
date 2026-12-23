@@ -1,6 +1,7 @@
 use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Visuals,
 };
+use egui::emath::GuiRounding as _;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -414,12 +415,40 @@ pub fn caption(ui: &egui::Ui, text: impl Into<String>) -> egui::RichText {
 
 /// "BETA" tag across the bottom edge of `icon`. `around` is the background behind the icon.
 pub fn beta_tag(painter: &egui::Painter, icon: egui::Rect, around: Color32) {
-    let large = icon.width() > 20.0;
-    let (font, height, pad, radius, ring, drop) = if large {
-        (8.0, 11.0, 4.0, 4.0, 2.0, 6.0)
-    } else {
-        (6.5, 8.5, 2.5, 3.0, 1.5, 5.0)
-    };
+    let center = egui::pos2(icon.center().x, icon.bottom() + 0.75);
+    paint_beta(
+        painter,
+        center,
+        6.5,
+        egui::vec2(2.5, 1.5),
+        3.0,
+        Some(around),
+    );
+}
+
+/// The same tag on its own, for use beside a title.
+pub fn beta_label(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(31.0, 14.0), egui::Sense::hover());
+    paint_beta(
+        ui.painter(),
+        rect.center(),
+        8.0,
+        egui::vec2(4.0, 2.5),
+        4.0,
+        None,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Beta"));
+    response.on_hover_text("Software Factory is in beta")
+}
+
+fn paint_beta(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    font: f32,
+    pad: egui::Vec2,
+    radius: f32,
+    around: Option<Color32>,
+) {
     let mut job = egui::text::LayoutJob::default();
     job.append(
         "BETA",
@@ -432,13 +461,20 @@ pub fn beta_tag(painter: &egui::Painter, icon: egui::Rect, around: Color32) {
         },
     );
     let galley = painter.layout_job(job);
-    let rect = egui::Rect::from_center_size(
-        egui::pos2(icon.center().x, icon.bottom() + drop - height / 2.0),
-        egui::vec2(galley.size().x + pad * 2.0, height),
-    );
-    painter.rect_filled(rect.expand(ring), radius + ring, around);
+    // Fit the tag around the letters in whole pixels. The line box has uneven space around
+    // them, and rounding the text and the tag separately leaves one side a pixel wider.
+    let scale = painter.ctx().pixels_per_point();
+    let ink = galley.mesh_bounds;
+    let pos = (center - ink.center().to_vec2()).round_to_pixels(scale);
+    let rect = ink
+        .translate(pos.to_vec2())
+        .round_to_pixels(scale)
+        .expand2(pad.round_to_pixels(scale));
+    if let Some(around) = around {
+        painter.rect_filled(rect.expand(1.5), radius + 1.5, around);
+    }
     painter.rect_filled(rect, radius, palette(painter.ctx()).accent);
-    painter.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    painter.galley(pos, galley, Color32::WHITE);
 }
 
 /// Crisp, single-row Quiet Mac badge chip (`corner_radius: 5`, exact `19px` height)
@@ -484,6 +520,48 @@ pub fn badge_custom(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beta_tag_has_equal_space_around_its_letters() {
+        for scale in [1.0, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            install(&ctx);
+            ctx.set_pixels_per_point(scale);
+            for _ in 0..2 {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let icon = egui::Rect::from_min_size(
+                            egui::pos2(100.3, 100.7),
+                            egui::Vec2::splat(16.0),
+                        );
+                        beta_tag(ui.painter(), icon, Color32::BLACK);
+                        beta_label(ui);
+                    });
+                });
+                let accent = palette(&ctx).accent;
+                let mut tag = None;
+                let mut checked = 0;
+                for shape in &output.shapes {
+                    match &shape.shape {
+                        egui::Shape::Rect(r) if r.fill == accent => tag = Some(r.rect),
+                        egui::Shape::Text(t) if t.galley.text() == "BETA" => {
+                            let tag = tag.take().unwrap();
+                            let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                            let (l, r) = (ink.left() - tag.left(), tag.right() - ink.right());
+                            let (t, b) = (ink.top() - tag.top(), tag.bottom() - ink.bottom());
+                            // At most one physical pixel, from fitting the pixel grid.
+                            let pixel = 1.0 / scale + 0.01;
+                            assert!((l - r).abs() <= pixel, "{scale}: left {l}, right {r}");
+                            assert!((t - b).abs() <= pixel, "{scale}: top {t}, bottom {b}");
+                            checked += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(checked, 2);
+            }
+        }
+    }
 
     #[test]
     fn hebrew_letters_have_glyphs_in_every_text_family() {

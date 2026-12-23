@@ -563,6 +563,9 @@ impl Pui {
                         egui::Label::new(RichText::new(&title).size(13.0).color(colors.text))
                             .truncate(),
                     );
+                    if location.page == Page::Factory && ui.available_width() >= 31.0 {
+                        crate::theme::beta_label(ui);
+                    }
                 }
                 // Only blank titlebar space drags the window, never breadcrumb links.
                 let (_, drag) = ui.allocate_exact_size(
