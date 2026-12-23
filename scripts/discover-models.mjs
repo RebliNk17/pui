@@ -54,6 +54,13 @@ if (result.ok) {
             model.model_info?.supports_vision].some(boolean) || Array.isArray(model.input);
           if (info.supports_reasoning === true && !explicitReasoning) model.supports_reasoning = true;
           if (info.supports_vision === true && !explicitVision) model.supports_vision = true;
+          for (const field of ['input_cost_per_token', 'output_cost_per_token',
+            'cache_read_input_token_cost', 'cache_creation_input_token_cost']) {
+            const quoted = value => Number.isFinite(value) && value > 0;
+            if (!quoted(model[field]) && !quoted(model.model_info?.[field]) && quoted(info[field])) {
+              model[field] = info[field];
+            }
+          }
         }
         result.body = JSON.stringify(body);
       }

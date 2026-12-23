@@ -552,11 +552,7 @@ impl Pui {
                                             &crate::transcript::time_label(timestamp),
                                         );
                                     }
-                                    inspector::detail(
-                                        ui,
-                                        "Cost",
-                                        &format!("$ {:.2}", self.state.cost),
-                                    );
+                                    inspector::detail(ui, "Cost", &session_cost_label(&self.state));
                                     if !self.demo
                                         && self.client.is_none()
                                         && ui.button("Connect to Pi").clicked()
@@ -1324,6 +1320,22 @@ struct McpConnector {
     error: Option<String>,
 }
 
+fn session_cost_label(state: &protocol::State) -> String {
+    if state.cost.is_finite() && state.cost > 0.0 {
+        if state.cost < 0.01 {
+            "< $ 0.01".into()
+        } else {
+            format!("$ {:.2}", state.cost)
+        }
+    } else {
+        match state.tokens["total"].as_f64() {
+            Some(total) if total > 0.0 => "Unavailable".into(),
+            Some(0.0) => "$ 0.00".into(),
+            _ => "—".into(),
+        }
+    }
+}
+
 fn load_mcp_connectors(cwd: &std::path::Path, diagnostics: &[String]) -> Vec<McpConnector> {
     let mut names = std::collections::BTreeSet::new();
     let mut candidates = Vec::new();
@@ -1573,6 +1585,24 @@ mod tests {
         render(&mut app, 5.0);
         assert!(app.transcript.progress.is_none());
     }
+    #[test]
+    fn cost_label_distinguishes_missing_prices_from_no_usage_and_subcent_usage() {
+        let mut state = protocol::State::default();
+        assert_eq!(session_cost_label(&state), "—");
+        for (cost, tokens, label) in [
+            (0.0, 0, "$ 0.00"),
+            (0.0, 18_000, "Unavailable"),
+            (0.0018, 12, "< $ 0.01"),
+            (0.25, 18_000, "$ 0.25"),
+        ] {
+            state.apply(json!({
+                "type": "response", "command": "get_session_stats", "success": true,
+                "data": {"cost": cost, "tokens": {"total": tokens}}
+            }));
+            assert_eq!(session_cost_label(&state), label);
+        }
+    }
+
     #[test]
     fn session_details_divider_spans_the_pane_even_with_collapsed_content() {
         fn has_divider(shape: &egui::Shape, bounds: egui::Rect) -> bool {

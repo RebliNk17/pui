@@ -51,7 +51,58 @@ const BUILTIN_KEY_PROVIDERS: [(&str, &str); 7] = [
     ("xai", "xAI (Grok)"),
 ];
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+// Pi expects USD per million tokens. Zero is its default when no rate is known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EndpointRates {
+    input: f64,
+    output: f64,
+    cache_read: f64,
+    cache_write: f64,
+}
+
+impl EndpointRates {
+    fn positive(value: &Value, multiplier: f64) -> Option<f64> {
+        let rate = value.as_f64()? * multiplier;
+        (rate.is_finite() && rate > 0.0).then_some(rate)
+    }
+
+    fn discovered(item: &Value) -> Self {
+        let rate = |key: &str| {
+            Self::positive(&item[key], 1_000_000.0)
+                .or_else(|| Self::positive(&item["model_info"][key], 1_000_000.0))
+                .unwrap_or_default()
+        };
+        Self {
+            input: rate("input_cost_per_token"),
+            output: rate("output_cost_per_token"),
+            cache_read: rate("cache_read_input_token_cost"),
+            cache_write: rate("cache_creation_input_token_cost"),
+        }
+    }
+
+    fn configured(cost: &Value) -> Self {
+        let rate = |key: &str| Self::positive(&cost[key], 1.0).unwrap_or_default();
+        Self {
+            input: rate("input"),
+            output: rate("output"),
+            cache_read: rate("cacheRead"),
+            cache_write: rate("cacheWrite"),
+        }
+    }
+
+    fn with_fallback(self, previous: Self) -> Self {
+        let rate = |new, old| if new == 0.0 { old } else { new };
+        Self {
+            input: rate(self.input, previous.input),
+            output: rate(self.output, previous.output),
+            cache_read: rate(self.cache_read, previous.cache_read),
+            cache_write: rate(self.cache_write, previous.cache_write),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::app) struct DiscoveredModel {
     pub id: String,
     pub name: String,
@@ -60,9 +111,28 @@ pub(in crate::app) struct DiscoveredModel {
     pub vision: bool,
     pub context_window: u32,
     pub max_tokens: u32,
+    rates: EndpointRates,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+impl DiscoveredModel {
+    fn endpoint_config(&self) -> Value {
+        let mut inputs = vec!["text"];
+        if self.vision {
+            inputs.push("image");
+        }
+        json!({
+            "id": self.id.trim(),
+            "name": if self.name.trim().is_empty() { self.id.trim() } else { self.name.trim() },
+            "reasoning": self.reasoning,
+            "input": inputs,
+            "contextWindow": self.context_window.max(4096),
+            "maxTokens": self.max_tokens.max(1024),
+            "cost": self.rates,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::app) struct CustomProviderSummary {
     pub id: String,
     pub name: String,
@@ -168,9 +238,14 @@ struct EndpointModal {
     manual_model_id: String,
     models: Vec<DiscoveredModel>,
     discovering: bool,
-    discover_rx: Option<Receiver<Result<Vec<DiscoveredModel>, String>>>,
+    discover_rx: Option<Receiver<EndpointDiscovery>>,
     error: Option<String>,
     notice: Option<String>,
+}
+
+struct EndpointDiscovery {
+    base_url: String,
+    result: Result<Vec<DiscoveredModel>, String>,
 }
 
 impl Default for EndpointModal {
@@ -880,9 +955,18 @@ pub(in crate::app) fn parse_discovered_models(data: &Value) -> Vec<DiscoveredMod
             vision,
             context_window,
             max_tokens,
+            rates: EndpointRates::discovered(item),
         });
     }
     models
+}
+
+fn retain_unquoted_endpoint_rates(discovered: &mut [DiscoveredModel], saved: &[DiscoveredModel]) {
+    for model in discovered {
+        if let Some(previous) = saved.iter().find(|saved| saved.id == model.id) {
+            model.rates = model.rates.with_fallback(previous.rates);
+        }
+    }
 }
 
 fn discover_models_from_endpoint(
@@ -1165,6 +1249,7 @@ impl ProvidersManager {
                                 vision,
                                 context_window,
                                 max_tokens,
+                                rates: EndpointRates::configured(&m["cost"]),
                             });
                         }
                     }
@@ -1397,9 +1482,23 @@ impl ProvidersManager {
         {
             self.endpoint.discover_rx = None;
             self.endpoint.discovering = false;
-            match result {
-                Ok(discovered) => {
+            if result.base_url.trim().trim_end_matches('/')
+                != self.endpoint.base_url.trim().trim_end_matches('/')
+            {
+                self.endpoint.notice = None;
+                self.endpoint.error = Some("Endpoint URL changed; discover models again.".into());
+                return;
+            }
+            match result.result {
+                Ok(mut discovered) => {
                     let count = discovered.len();
+                    if let Some(previous) = self.custom_providers.iter().find(|p| {
+                        self.endpoint.editing_id.as_deref() == Some(p.id.as_str())
+                            && p.base_url.trim_end_matches('/')
+                                == self.endpoint.base_url.trim().trim_end_matches('/')
+                    }) {
+                        retain_unquoted_endpoint_rates(&mut discovered, &previous.models);
+                    }
                     self.endpoint.models = discovered;
                     self.endpoint.error = None;
                     self.endpoint.notice = Some(format!(
@@ -1690,26 +1789,7 @@ impl ProvidersManager {
         };
         let models_json: Vec<Value> = selected_models
             .into_iter()
-            .map(|m| {
-                let mut inputs = vec!["text"];
-                if m.vision {
-                    inputs.push("image");
-                }
-                json!({
-                    "id": m.id.trim(),
-                    "name": if m.name.trim().is_empty() { m.id.trim() } else { m.name.trim() },
-                    "reasoning": m.reasoning,
-                    "input": inputs,
-                    "contextWindow": m.context_window.max(4096),
-                    "maxTokens": m.max_tokens.max(1024),
-                    "cost": {
-                        "input": 0,
-                        "output": 0,
-                        "cacheRead": 0,
-                        "cacheWrite": 0
-                    }
-                })
-            })
+            .map(DiscoveredModel::endpoint_config)
             .collect();
         let path = models_json_path().ok_or("Cannot resolve ~/.pi/agent/models.json.")?;
         let mut root = read_json_object(&path);
@@ -2543,6 +2623,7 @@ impl ProvidersManager {
                             || lower.contains("gemini"),
                         context_window: 128_000,
                         max_tokens: 16_384,
+                        rates: EndpointRates::default(),
                     });
                 }
                 self.endpoint.manual_model_id.clear();
@@ -2559,7 +2640,8 @@ impl ProvidersManager {
             self.endpoint.discover_rx = Some(rx);
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(discover_models_from_endpoint(&base_url, &api_key));
+                let result = discover_models_from_endpoint(&base_url, &api_key);
+                let _ = tx.send(EndpointDiscovery { base_url, result });
                 ctx.request_repaint();
             });
         }
@@ -2942,6 +3024,26 @@ mod tests {
         assert!(!models[0].reasoning);
         assert!(models[1].reasoning);
         assert!(models[2].vision);
+    }
+
+    #[test]
+    fn endpoint_discovery_saves_usd_per_million_and_preserves_unquoted_rates() {
+        let mut discovered = parse_discovered_models(&json!({"data": [
+            {"id":"priced", "input_cost_per_token":0.000004, "output_cost_per_token":-1,
+             "model_info":{"output_cost_per_token":0.00002}, "cache_creation_input_token_cost":null},
+            {"id":"unknown", "input_cost_per_token":"0.000004", "output_cost_per_token":1e308},
+        ]}));
+        let saved = DiscoveredModel {
+            id: "priced".into(),
+            rates: EndpointRates::configured(&json!({"input":6, "output":12, "cacheRead":0.2})),
+            ..Default::default()
+        };
+        retain_unquoted_endpoint_rates(&mut discovered, &[saved]);
+        assert_eq!(
+            discovered[0].endpoint_config()["cost"],
+            json!({"input":4.0,"output":20.0,"cacheRead":0.2,"cacheWrite":0.0})
+        );
+        assert_eq!(discovered[1].rates, EndpointRates::default());
     }
 
     #[test]
