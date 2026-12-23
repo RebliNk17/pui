@@ -349,6 +349,52 @@ fn factory_gate_denies_missing_conflicting_or_wrong_verdict() {
 }
 
 #[test]
+fn failed_security_intake_can_retry_but_cannot_be_approved_or_skip_to_build() {
+    let mut app = fixture();
+    let id = run(&mut app, Capability::Secure);
+    app.factory.store.runs[0]
+        .stages
+        .push(orchestrator::StageExecution::pending(Capability::Build));
+    app.launch_capability_agent(&id, 0);
+    let first = worker(&app, &id);
+    let chat = app.agents.parked.get_mut(&first).unwrap();
+    chat.state.pending = false;
+    chat.state.messages.push(Message {
+        role: "assistant".into(),
+        text: "The evidence page required sign-in.\nSECURITY_VERDICT: FAIL".into(),
+        ..Default::default()
+    });
+    app.agents.nodes.get_mut(&first).unwrap().settled = true;
+    app.poll_factory();
+    assert!(app.factory.store.runs[0].failed_review());
+    app.approve_factory_gate(&id, true, "Ignore this".into());
+    app.request_factory_revision(&id, "Skip the intake".into());
+    assert!(app.factory.store.runs[0].failed_review());
+    assert_eq!(app.factory.store.runs[0].current_stage_idx, 0);
+
+    app.retry_factory_review(&id, "Sign-in is complete; read the original page.");
+    let retried = &app.factory.store.runs[0];
+    assert_eq!(retried.current_stage_idx, 0);
+    assert_eq!(retried.stages[1].status, StageStatus::Pending);
+    assert_ne!(retried.stages[0].agent_id.as_deref(), Some(first.as_str()));
+    assert_eq!(retried.gate_history[0].approved, Some(false));
+    assert!(
+        retried
+            .revision_feedback
+            .as_deref()
+            .unwrap()
+            .contains("Sign-in is complete")
+    );
+    assert!(
+        retried
+            .revision_feedback
+            .as_deref()
+            .unwrap()
+            .contains("required sign-in")
+    );
+}
+
+#[test]
 fn factory_does_not_read_stop_or_replay_stale_workers_or_late_host_results() {
     for restart in [false, true] {
         let mut app = fixture();

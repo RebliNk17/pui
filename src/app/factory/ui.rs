@@ -1049,6 +1049,10 @@ impl Pui {
     }
 
     fn render_escalation_card(&mut self, ui: &mut egui::Ui, run: &FactoryRun) {
+        if run.failed_review() && !self.factory_host_consent_pending(&run.id) {
+            self.render_failed_review(ui, run);
+            return;
+        }
         let colors = theme::palette(ui.ctx());
         let gate_cap = run
             .pending_gate
@@ -1197,6 +1201,73 @@ impl Pui {
                                 title: run.intent_title.clone(),
                             },
                         );
+                    }
+                });
+            });
+    }
+
+    fn render_failed_review(&mut self, ui: &mut egui::Ui, run: &FactoryRun) {
+        let stage = &run.stages[run.current_stage_idx];
+        let label = stage.capability.label();
+        let intake = run.security_intake_at(run.current_stage_idx);
+        let colors = theme::palette(ui.ctx());
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0, colors.amber.gamma_multiply(0.45)))
+            .corner_radius(10)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("{label} did not pass · step {}", run.current_stage_idx + 1)).strong());
+                ui.add(egui::Label::new(stage.error.as_deref().unwrap_or("The worker did not pass this review.")).wrap());
+                ui.add(egui::Label::new(if intake {
+                    "You: confirm the worker can read the requested evidence and that it’s in scope. Factory: rerun the intake, then hand the confirmed findings to Build. No patch is required at this step."
+                } else {
+                    "You: review the evidence and clarify what’s missing. Factory: run the review again once the input is ready, or build a revision if you send it back to Build."
+                }).wrap());
+                if !run.evidence.findings.is_empty() {
+                    ui.collapsing(format!("Recorded findings ({})", run.evidence.findings.len()), |ui| {
+                        egui::ScrollArea::vertical().id_salt((&run.id, "failed-review-findings")).max_height(180.0).show(ui, |ui| {
+                            for finding in &run.evidence.findings {
+                                let location = finding.path.as_deref().unwrap_or("No file recorded");
+                                let row = format!("{} · {} · {location}\n{}", finding.severity.label(), finding.category, finding.message);
+                                ui.add(egui::Label::new(row).wrap().selectable(true));
+                            }
+                        });
+                    });
+                }
+                if !stage.artifact.trim().is_empty() {
+                    ui.collapsing("Saved worker output", |ui| {
+                        // Display as evidence, not interactive instructions or clickable links.
+                        egui::ScrollArea::vertical().id_salt((&run.id, "failed-review-output")).max_height(180.0).show(ui, |ui| {
+                            let output = crate::factory::context::truncate_utf8(&stage.artifact, 12000);
+                            ui.add(egui::Label::new(output).wrap().selectable(true));
+                        });
+                    });
+                } else {
+                    ui.label(theme::small(ui, "There is no saved worker report for this attempt."));
+                }
+                let note = self.factory.gate_note_inputs.entry(run.id.clone()).or_default();
+                factory_input(ui, note, "What changed or what should the worker check?", true);
+                let note = note.clone();
+                let live = self.agents.factory_runs.contains_key(&run.id);
+                if !live {
+                    ui.add(egui::Label::new("No worker can resume this run. Cancel the run, then start a new attempt from the task desk after fixing the input.").wrap());
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if action_pill(ui, &format!("Retry {label}"), colors.accent, true, live && !self.demo).on_disabled_hover_text("Retry needs a live run and is unavailable in previews.").clicked() {
+                        self.retry_factory_review(&run.id, &note);
+                        if self.factory.store.runs.iter().any(|current| current.id == run.id && !current.failed_review()) {
+                            self.factory.gate_note_inputs.remove(&run.id);
+                        }
+                    }
+                    if !intake && run.stages[..run.current_stage_idx].iter().any(|step| step.capability == Capability::Build)
+                        && action_pill(ui, "Send revision to Build", colors.accent, false, live && !self.demo && !note.trim().is_empty()).clicked()
+                    {
+                        self.request_factory_revision(&run.id, note.clone());
+                    }
+                    if action_pill(ui, "Cancel run…", colors.red, false, !self.demo).clicked() {
+                        request_confirm(ui.ctx(), FactoryConfirm::CancelRun { id: run.id.clone(), title: run.intent_title.clone() });
                     }
                 });
             });

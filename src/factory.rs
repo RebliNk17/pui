@@ -706,6 +706,35 @@ mod tests {
     }
 
     #[test]
+    fn security_intake_guides_build_without_replacing_the_final_audit() {
+        let intent = Intent::new(
+            "Review evidence",
+            "Check the requested findings",
+            "/fixture".into(),
+            "security-remediation",
+            0,
+        );
+        let bp = builtin_blueprints()
+            .into_iter()
+            .find(|bp| bp.id == intent.blueprint_id)
+            .unwrap();
+        let mut run = FactoryRun::from_intent(&intent, &bp, 0);
+        run.current_stage_idx = 1;
+        let intake = orchestrator::build_capability_prompt(&intent, &run, Capability::Secure, "");
+        assert!(intake.contains("not that the repository is clean"));
+        assert!(intake.contains("Do not require a remediation diff"));
+        run.stages[1].status = orchestrator::StageStatus::Passed;
+        run.stages[1].artifact = "Confirmed finding: sensitive values are printed in logs".into();
+        run.current_stage_idx = 2;
+        let build = orchestrator::build_capability_prompt(&intent, &run, Capability::Build, "");
+        assert!(build.contains("Confirmed finding: sensitive values are printed in logs"));
+        run.current_stage_idx = 4;
+        let audit = orchestrator::build_capability_prompt(&intent, &run, Capability::Secure, "");
+        assert!(audit.contains("Review the frozen diff"));
+        assert!(!audit.contains("not that the repository is clean"));
+    }
+
+    #[test]
     fn holdout_criteria_are_hidden_from_build_prompt_but_visible_to_evaluate() {
         let mut intent = Intent::new(
             "Rate limiter",

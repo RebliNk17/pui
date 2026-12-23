@@ -196,6 +196,66 @@ fn reviewed_follow_up_opens_from_original_without_queuing_or_overwriting_a_draft
 }
 
 #[test]
+fn failed_intake_explains_ownership_and_offers_retry_without_an_override() {
+    let mut app = crate::app::factory::inspector::tests::fixture();
+    let ctx = app.ctx.clone();
+    theme::install(&ctx);
+    crate::app::factory::inspector::tests::stage_run(&mut app);
+    let run = &mut app.factory.store.runs[0];
+    run.status = RunStatus::NeedsHuman;
+    run.current_stage_idx = 0;
+    run.stages = vec![
+        crate::factory::orchestrator::StageExecution::pending(Capability::Secure),
+        crate::factory::orchestrator::StageExecution::pending(Capability::Build),
+    ];
+    run.stages[0].status = StageStatus::WaitingHuman;
+    run.stages[0].error = Some("Evidence page requires sign-in".into());
+    run.stages[0].artifact = "Sign-in is required.\nSECURITY_VERDICT: FAIL".into();
+    run.pending_gate = Some(crate::factory::orchestrator::HumanGate {
+        capability: Capability::Secure,
+        reason: "Evidence page requires sign-in".into(),
+        requested_at: 1,
+        resolved_at: None,
+        approved: None,
+        note: None,
+    });
+    app.factory.store.intents[0].status = IntentStatus::NeedsHuman;
+    let id = app.factory.store.intents[0].id.clone();
+    for (theme, width) in [(theme::Theme::Dark, 1250.), (theme::Theme::Light, 760.)] {
+        theme.apply(&ctx);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 800.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let task = app
+                        .factory
+                        .store
+                        .intents
+                        .iter()
+                        .find(|task| task.id == id)
+                        .unwrap()
+                        .clone();
+                    let run = app.factory.store.runs[0].clone();
+                    app.desk_actions(ui, &task, Some(&run), TaskState::NeedsHuman);
+                });
+            },
+        );
+        assert!(pos(&out, "Secure did not pass · step 1").is_some());
+        assert!(pos(&out, "Evidence page requires sign-in").is_some());
+        assert!(pos(&out, "Saved worker output").is_some());
+        assert!(pos(&out, "Retry Secure").is_some());
+        assert!(pos(&out, "Record audited override & advance").is_none());
+        assert!(pos(&out, "Send revision to Build").is_none());
+    }
+}
+
+#[test]
 fn unresolved_worker_requires_confirm_and_prior_receipts_stay_historical() {
     let mut p = crate::app::factory::inspector::tests::fixture();
     let ctx = p.ctx.clone();

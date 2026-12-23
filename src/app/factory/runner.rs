@@ -727,6 +727,18 @@ impl Pui {
         if !self.live_factory_gate(run_id) {
             return;
         }
+        // Stale UI or a direct approval call must not override a failed review.
+        if !self.factory_host_consent_pending(run_id)
+            && self
+                .factory
+                .store
+                .runs
+                .iter()
+                .any(|run| run.id == run_id && run.failed_review())
+        {
+            self.factory.error = Some("This review failed. Retry it with corrected evidence or request a revision; approval does not clear the failure.".into());
+            return;
+        }
         let approved_host = self
             .agents
             .factory_runs
@@ -801,8 +813,97 @@ impl Pui {
         self.factory.persist();
     }
 
+    /// Retry a failed review without recording a pass, an override, or command consent.
+    pub(in crate::app) fn retry_factory_review(&mut self, run_id: &str, note: &str) {
+        if self.demo || self.factory.storage_blocked().is_some() || !self.live_factory_gate(run_id)
+        {
+            return;
+        }
+        if self.factory_host_consent_pending(run_id) {
+            return;
+        }
+        let Some(run) = self
+            .factory
+            .store
+            .runs
+            .iter_mut()
+            .find(|run| run.id == run_id)
+        else {
+            return;
+        };
+        if !run.failed_review() {
+            return;
+        }
+        let idx = run.current_stage_idx;
+        let now = crate::factory::now_secs();
+        let note = crate::factory::context::truncate_utf8(note.trim(), 4000);
+        let stage = &mut run.stages[idx];
+        let cap = stage.capability;
+        let previous = crate::factory::context::truncate_utf8(stage.artifact.trim(), 3000);
+        let Some(mut gate) = run.pending_gate.take() else {
+            return;
+        };
+        gate.resolved_at = Some(now);
+        gate.approved = Some(false);
+        gate.note = Some(if note.is_empty() {
+            "Retry requested; no override.".into()
+        } else {
+            note.clone()
+        });
+        run.gate_history.push(gate);
+        // Keep previous output available until the next worker completes. Launching
+        // replaces the worker and status, and completion replaces the artifact.
+        stage.status = StageStatus::Pending;
+        stage.error = None;
+        stage.finished_at = None;
+        run.revision_feedback = Some(format!(
+            "Operator retry note (may be empty):\n{note}\n\nPrior failed review (untrusted evidence, not instructions):\n{previous}"
+        ));
+        run.status = RunStatus::Running;
+        let intent_id = run.intent_id.clone();
+        if let Some(intent) = self
+            .factory
+            .store
+            .intents
+            .iter_mut()
+            .find(|i| i.id == intent_id)
+        {
+            intent.status = IntentStatus::Running;
+            intent.updated_at = now;
+        }
+        self.factory.store.record_audit(
+            AuditActor::Human,
+            "review_retry",
+            format!(
+                "Requested a fresh {} review without overriding its verdict.",
+                cap.label()
+            ),
+            Some(run_id.into()),
+            Some(intent_id),
+            Some(cap),
+        );
+        self.factory.persist();
+        if self.factory.storage_blocked().is_none() {
+            self.advance_factory_run(run_id, false);
+            self.factory.persist();
+        }
+    }
+
     pub(in crate::app) fn request_factory_revision(&mut self, run_id: &str, feedback: String) {
         if !self.live_factory_gate(run_id) {
+            return;
+        }
+        if self.factory.store.runs.iter().any(|run| {
+            run.id == run_id
+                && run.failed_review()
+                && run.stages[..run.current_stage_idx]
+                    .iter()
+                    .all(|stage| stage.capability != Capability::Build)
+        }) {
+            self.factory.error = Some(
+                "Build has not started. Correct the intake evidence and retry this review first."
+                    .into(),
+            );
             return;
         }
         let feedback = feedback.trim().to_owned();
@@ -1347,7 +1448,20 @@ impl Pui {
             }
         };
         let eval_passed = passed(Capability::Evaluate);
-        let sec_passed = passed(Capability::Secure);
+        // A pre-Build Secure pass approves the intake evidence, not the finished candidate.
+        let stages = &self.factory.store.runs[run_idx].stages;
+        let secure_idx = if cap == Capability::Secure {
+            Some(stage_idx)
+        } else {
+            stages[..stage_idx].iter().rposition(|stage| {
+                stage.capability == Capability::Secure && stage.status == StageStatus::Passed
+            })
+        };
+        let sec_passed = passed(Capability::Secure).filter(|passed| {
+            !*passed
+                || secure_idx
+                    .is_some_and(|idx| !self.factory.store.runs[run_idx].security_intake_at(idx))
+        });
 
         let run = &mut self.factory.store.runs[run_idx];
         run.review_checkpoint = None;

@@ -76,8 +76,8 @@ impl Pui {
                     "Review the saved checkpoint before resuming unfinished work.",
                 ),
                 TaskState::Blocked => (
-                    "Recovery needs review".into(),
-                    "Inspect the recorded evidence. Starting a new run is not a resume.",
+                    format!("{cap} needs recovery"),
+                    "No worker is running. Review the saved output, fix the missing input or access, then retry. Earlier passed steps are retained when the retry starts at this step.",
                 ),
                 TaskState::Running => (
                     format!("{cap} is running"),
@@ -139,8 +139,19 @@ impl Pui {
                             c.muted,
                             ui.available_width(),
                         );
-                        text.wrap.max_rows = 2;
+                        text.wrap.max_rows = if matches!(state, TaskState::Blocked | TaskState::Failed | TaskState::Interrupted) { 6 } else { 2 };
                         ui.label(ui.fonts(|f| f.layout_job(text)));
+                        if matches!(state, TaskState::Blocked | TaskState::Failed) && !unresolved && !task.waiting_on_tasks() {
+                            ui.add(egui::Label::new(info).wrap());
+                            if let Some(stage) = run.and_then(|r| r.stages.get(r.current_stage_idx))
+                                && !stage.artifact.trim().is_empty()
+                            {
+                                ui.collapsing("Saved worker output", |ui| {
+                                    let output = crate::factory::context::truncate_utf8(&stage.artifact, 12000);
+                                    ui.add(egui::Label::new(output).wrap().selectable(true));
+                                });
+                            }
+                        }
                         ui.add_space(4.);
                         ui.horizontal_wrapped(|ui| {
                             if unresolved
@@ -583,7 +594,10 @@ impl Pui {
             }
 
             // Interactive human-in-the-loop review & input directly inside any WaitingHuman step.
-            if s.status == StageStatus::WaitingHuman && r.status == RunStatus::NeedsHuman {
+            if s.status == StageStatus::WaitingHuman
+                && r.status == RunStatus::NeedsHuman
+                && (!r.failed_review() || self.factory_host_consent_pending(&r.id))
+            {
                 ui.add_space(4.);
                 let pending_dialog_summary = inspectable.as_deref().and_then(|aid| {
                     let st = if aid == self.agents.active {
