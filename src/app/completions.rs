@@ -48,6 +48,10 @@ const LOCAL: &[(&str, &str)] = &[
     ),
     ("compact", "Compact context; optional instructions"),
     (
+        "autocompact",
+        "Set the token limit for auto-compacting (100k to 10m)",
+    ),
+    (
         "ultrareview",
         "Launch parallel multi-agent deep code review of current branch/changes",
     ),
@@ -68,6 +72,8 @@ struct Token {
     end: usize,
     query: String,
     file: bool,
+    /// The /autocompact argument.
+    value: bool,
 }
 fn token(text: &str, cursor: usize) -> Option<Token> {
     let cursor = text
@@ -82,7 +88,8 @@ fn token(text: &str, cursor: usize) -> Option<Token> {
         .unwrap_or(0);
     let word = &before[start..];
     let file = word.starts_with('@');
-    if !(file || start == 0 && word.starts_with('/')) {
+    let value = !file && before[..start].trim_end() == autocompact::COMMAND;
+    if !(file || value || start == 0 && word.starts_with('/')) {
         return None;
     }
     let end = text[cursor..]
@@ -92,8 +99,9 @@ fn token(text: &str, cursor: usize) -> Option<Token> {
     Some(Token {
         start,
         end,
-        query: word[1..].to_lowercase(),
+        query: word[usize::from(!value)..].to_lowercase(),
         file,
+        value,
     })
 }
 fn cursor(ctx: &egui::Context, text: &str) -> Option<usize> {
@@ -124,6 +132,7 @@ fn completion_row(
     choice: &Choice,
     selected: bool,
     file: bool,
+    value: bool,
 ) -> egui::Response {
     let colors = theme::palette(ui.ctx());
     let (rect, response) =
@@ -152,19 +161,20 @@ fn completion_row(
         );
         content.min.x += 19.0;
     }
-    let description_left = content.left() + content.width() * if choice.agent { 0.6 } else { 0.36 };
-    let show_description = (!file || choice.agent) && content.width() >= 320.0;
+    let description_left = content.left()
+        + if value {
+            70.0
+        } else {
+            content.width() * if choice.agent { 0.6 } else { 0.36 }
+        };
+    let show_description = value || (!file || choice.agent) && content.width() >= 320.0;
     let label_right = if show_description {
         description_left - 12.0
     } else {
         content.right()
     };
-    let paint = |text: &str, left: f32, right: f32, size: f32, color: Color32| {
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            text.into(),
-            FontId::proportional(size),
-            color,
-        );
+    let paint = |text: &str, left: f32, right: f32, font: FontId, color: Color32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
         job.wrap.max_width = (right - left).max(0.0);
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
@@ -179,7 +189,11 @@ fn completion_row(
         &choice.label,
         content.left(),
         label_right,
-        12.0,
+        if value {
+            FontId::new(12.0, egui::FontFamily::Name("body-bold".into()))
+        } else {
+            FontId::proportional(12.0)
+        },
         colors.text,
     );
     if show_description {
@@ -187,7 +201,7 @@ fn completion_row(
             &choice.description,
             description_left,
             content.right(),
-            11.0,
+            FontId::proportional(if value { 12.0 } else { 11.0 }),
             if selected { colors.text } else { colors.muted },
         );
     }
@@ -210,6 +224,8 @@ pub(super) struct View {
     choices: Vec<Choice>,
     selected: usize,
     scroll_selection: bool,
+    /// The selection was moved with the arrow keys.
+    navigated: bool,
     dismissed: bool,
     rx: Option<Receiver<SearchResult>>,
     cancel: Arc<AtomicBool>,
@@ -232,6 +248,7 @@ impl View {
         self.rx = None;
         self.choices.clear();
         self.selected = 0;
+        self.navigated = false;
         self.scroll_selection = true;
         self.limited = false;
         self.error = None;
@@ -261,12 +278,25 @@ impl Pui {
         for (key, down) in [(egui::Key::ArrowDown, true), (egui::Key::ArrowUp, false)] {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) && count > 0 {
                 self.completions.scroll_selection = true;
+                self.completions.navigated = true;
                 self.completions.selected = if down {
                     (self.completions.selected + 1) % count
                 } else {
                     (self.completions.selected + count - 1) % count
                 };
             }
+        }
+        if let Some(token) = self.completions.token.as_ref().filter(|t| t.value) {
+            // Enter submits: with the highlighted value if one was picked or
+            // partly typed, otherwise as typed (no value opens the card).
+            let complete = self.completions.navigated
+                || !token.query.is_empty() && autocompact::parse(&token.query).is_err();
+            let tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+            let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+            if count > 0 && (tab || enter && complete) {
+                self.accept_completion(ctx, self.completions.selected);
+            }
+            return;
         }
         if count > 0
             && ctx.input_mut(|i| {
@@ -319,12 +349,34 @@ impl Pui {
                         let _ = tx.send(result);
                         ctx.request_repaint();
                     });
+                } else if t.value {
+                    self.completions.choices = autocompact::PRESETS
+                        .iter()
+                        .map(|(tokens, description, _)| (autocompact::label(*tokens), description))
+                        .filter(|(label, _)| label.starts_with(&t.query))
+                        .map(|(label, description)| Choice {
+                            insert: format!("{label} "),
+                            label,
+                            description: (*description).into(),
+                            agent: false,
+                        })
+                        .collect();
+                    let recommended = autocompact::label(autocompact::RECOMMENDED);
+                    self.completions.selected = self
+                        .completions
+                        .choices
+                        .iter()
+                        .position(|c| c.label == recommended)
+                        .unwrap_or(0);
                 }
             }
         }
         let Some(t) = self.completions.token.clone() else {
             return;
         };
+        if t.value {
+            return;
+        }
         if !t.file {
             self.completions.choices = LOCAL
                 .iter()
@@ -481,9 +533,24 @@ impl Pui {
             )
         });
         let file = self.completions.token.as_ref().is_some_and(|t| t.file);
+        let value = self
+            .completions
+            .token
+            .as_ref()
+            .filter(|t| t.value)
+            .map(|t| t.query.clone());
         let width = anchor
             .width()
-            .clamp(180.0, if file { 480.0 } else { 440.0 })
+            .clamp(
+                180.0,
+                if value.is_some() {
+                    620.0
+                } else if file {
+                    480.0
+                } else {
+                    440.0
+                },
+            )
             .min((ctx.screen_rect().width() - 16.0).max(0.0));
         let mut chosen = None;
         let mut reload = false;
@@ -511,7 +578,14 @@ impl Pui {
                 ui.label(theme::small(ui, error));
             }
             if self.completions.choices.is_empty() && self.completions.rx.is_none() {
-                ui.label(theme::small(ui, "No matches"));
+                let text = match value.as_deref().map(autocompact::parse) {
+                    Some(Ok(tokens)) => {
+                        format!("Press Enter to use {}", autocompact::label(tokens))
+                    }
+                    Some(Err(error)) => error.into(),
+                    None => "No matches".into(),
+                };
+                ui.label(theme::small(ui, text));
             }
             egui::ScrollArea::vertical()
                 .id_salt("composer-completion-results")
@@ -520,7 +594,7 @@ impl Pui {
                 .show(ui, |ui| {
                     for (index, choice) in self.completions.choices.iter().enumerate() {
                         let selected = index == self.completions.selected;
-                        let response = completion_row(ui, choice, selected, file);
+                        let response = completion_row(ui, choice, selected, file, value.is_some());
                         if selected && self.completions.scroll_selection {
                             response.scroll_to_me(Some(Align::Center));
                         }
@@ -534,6 +608,9 @@ impl Pui {
                     ui,
                     "Search limited · type a more specific path",
                 ));
+            }
+            if value.is_some() {
+                return;
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -632,6 +709,10 @@ impl Pui {
         }
         if name == "btw" {
             self.start_docked_side_chat(&args);
+            return true;
+        }
+        if name == "autocompact" {
+            self.open_autocompact(&args);
             return true;
         }
         if name == "ultrareview" {

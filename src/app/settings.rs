@@ -111,6 +111,8 @@ pub(super) struct Settings {
     pub permission: PermissionMode,
     pub permission_classifier: Option<String>,
     pub compact_percent: u32,
+    /// /autocompact token limits, oldest first; the newest match wins.
+    pub compact_limits: Vec<autocompact::Limit>,
     pub keep_recent_tokens: u32,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
@@ -177,6 +179,7 @@ impl Default for Settings {
             permission: PermissionMode::Auto,
             permission_classifier: None,
             compact_percent: 85,
+            compact_limits: Vec::new(),
             keep_recent_tokens: 20000,
             auto_check_updates: true,
             auto_download_updates: true,
@@ -240,6 +243,7 @@ impl Settings {
             "permission": self.permission.key(),
             "permissionClassifier": self.permission_classifier,
             "compactPercent": self.compact_percent.clamp(50, 95),
+            "compactLimits": self.compact_limits,
             "keepRecentTokens": self.keep_recent_tokens.clamp(1000, 200000),
             "localSandbox": self.local_sandbox,
             "strictSandbox": strict_sandbox,
@@ -258,6 +262,7 @@ impl Settings {
         self.permission.key().hash(state);
         self.permission_classifier.hash(state);
         self.compact_percent.clamp(50, 95).hash(state);
+        self.compact_limits.hash(state);
         self.keep_recent_tokens.clamp(1000, 200000).hash(state);
         self.local_sandbox.hash(state);
         (self.local_sandbox && self.strict_sandbox).hash(state);

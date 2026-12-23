@@ -424,6 +424,7 @@ impl Pui {
         self.prefs.hide_inspector = false;
         self.close_model_popovers();
         self.bypass_pending = None;
+        self.autocompact = None;
         self.undo_rewind = None;
         self.state = State::default();
         self.draft.clear();

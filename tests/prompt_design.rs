@@ -49,6 +49,7 @@ fn custom_prompt_dialogs_do_not_keep_stock_headings_or_decision_buttons() {
     // These files contain prompt presentation only. Compact question navigation,
     // ordinary page controls and the resizable diff viewer are not decision UI.
     for path in [
+        "src/app/autocompact.rs",
         "src/app/confirmations.rs",
         "src/app/context_capture/file_blocks.rs",
         "src/app/resource_reload.rs",

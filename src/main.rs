@@ -76,6 +76,8 @@ pub struct Options {
     pub demo_approval: bool,
     pub demo_questions: bool,
     pub demo_question_designs: bool,
+    /// `menu`, `size`, `models` or `chats`.
+    pub demo_autocompact: Option<String>,
     pub demo_agents: bool,
     pub demo_sidebar_density: bool,
     pub demo_kanban: bool,
@@ -434,6 +436,10 @@ fn main() -> eframe::Result {
             "--demo-question-designs" => {
                 options.demo = true;
                 options.demo_question_designs = true;
+            }
+            "--demo-autocompact" => {
+                options.demo = true;
+                options.demo_autocompact = args.next();
             }
             "--demo-questions" => {
                 options.demo = true;

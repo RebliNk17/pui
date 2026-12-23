@@ -28,6 +28,18 @@ pub fn number(value: f64) -> String {
     }
 }
 
+/// Tokens at which this chat auto-compacts, as reported by the adapter.
+pub fn compact_threshold(state: &State) -> Option<f64> {
+    if state.context_window <= 0.0 || state.compaction_settings_error.is_some() {
+        return None;
+    }
+    state.compact_tokens.map(|t| t as f64).or_else(|| {
+        state
+            .compact_percent
+            .map(|p| state.context_window * f64::from(p) / 100.0)
+    })
+}
+
 fn usage(state: &State) -> Option<f64> {
     state
         .context_tokens
@@ -74,11 +86,7 @@ pub fn show_with_cwd(ui: &mut egui::Ui, state: &State, cwd: &std::path::Path, de
     let used = state.context_tokens.or_else(|| parts.map(|p| p.total()));
     let prefix = if estimated_total { "~" } else { "" };
     let scaled = parts.map(|p| p.scaled(used.unwrap_or_default()));
-    let autocompact_buffer = state
-        .compact_percent
-        .filter(|&p| p < 100 && window > 0.0 && state.compaction_settings_error.is_none())
-        .map(|p| window * f64::from(100 - p) / 100.0)
-        .unwrap_or(0.0);
+    let autocompact_buffer = compact_threshold(state).map_or(0.0, |t| (window - t).max(0.0));
     let free_tokens = used.map(|t| (window - t - autocompact_buffer).max(0.0));
     {
         let (header_rect, _) = ui.allocate_exact_size(
@@ -376,12 +384,12 @@ pub fn show_with_cwd(ui: &mut egui::Ui, state: &State, cwd: &std::path::Path, de
         }
         if !demo {
             ui.add_space(3.0);
-            let threshold = match state.compact_percent {
-                Some(percent) if state.compaction_settings_error.is_none() && window > 0.0 => {
-                    format!(
-                        "Auto-compacts at {percent}% · {} tokens",
-                        number(window * f64::from(percent) / 100.0)
-                    )
+            let threshold = match (compact_threshold(state), state.compact_percent) {
+                (Some(tokens), _) if state.compact_tokens.is_some() => {
+                    format!("Auto-compacts at {} tokens", number(tokens))
+                }
+                (Some(tokens), Some(percent)) => {
+                    format!("Auto-compacts at {percent}% · {} tokens", number(tokens))
                 }
                 _ if state.compaction_settings_error.is_some() => {
                     "Auto-compaction override unavailable".into()
@@ -391,7 +399,7 @@ pub fn show_with_cwd(ui: &mut egui::Ui, state: &State, cwd: &std::path::Path, de
             ui.add(
                 egui::Label::new(RichText::new(threshold).size(10.0).color(colors.dim)).wrap(),
             )
-            .on_hover_text("The model limit is not the auto-compaction trigger. Settings → General controls the threshold; the remaining space is a safety buffer. Overflow or truncated-response recovery can compact earlier.");
+            .on_hover_text("The model limit is not the auto-compaction trigger. Use /autocompact or Settings → General to change it; the remaining space is a safety buffer. Overflow or truncated-response recovery can compact earlier.");
         }
     }
 

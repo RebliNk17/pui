@@ -4,6 +4,7 @@ mod approval_view;
 mod attachments;
 mod attention;
 mod auth_prompt;
+mod autocompact;
 mod automation;
 mod background_tasks;
 mod catalog;
@@ -243,6 +244,7 @@ pub struct Pui {
     settings_open: bool,
     settings_view: settings::View,
     bypass_pending: Option<String>,
+    autocompact: Option<autocompact::Card>,
     worker_upgrade_pending: Option<(String, settings::PermissionMode)>,
     history_view: rewind::View,
     history_pending: Option<rewind::Pending>,
@@ -472,6 +474,7 @@ impl Pui {
             settings_open: false,
             settings_view: Default::default(),
             bypass_pending: None,
+            autocompact: None,
             worker_upgrade_pending: None,
             history_view: Default::default(),
             history_pending: None,
@@ -689,6 +692,9 @@ impl Pui {
             if options.demo_questions {
                 app.state.busy = true;
                 app.state.dialogs.push_back(questions::demo_dialog());
+            }
+            if let Some(page) = options.demo_autocompact.as_deref() {
+                app.demo_autocompact(page);
             }
             if options.demo_model_picker || options.demo_effort_picker {
                 app.model_picker_open = options.demo_model_picker;
@@ -2436,6 +2442,7 @@ impl Pui {
         self.agent_question(ui);
         let settings_before = self.prefs.settings.clone();
         self.permission_confirmation(ui);
+        self.autocompact_card(ui);
         self.propagate_settings(&settings_before);
         self.auth_error_banner(ui, ctx);
         self.usage_limit_banner(ui);
@@ -2590,6 +2597,7 @@ impl Pui {
                 }
                 self.composer_hints(ui, &output);
                 self.paint_text_autocomplete(ui, &output);
+                self.paint_autocompact_hint(ui, &output);
                 if response.has_focus()
                     && !self.attention.open
                     && !self.model_picker_open
@@ -2912,8 +2920,11 @@ impl Pui {
             return;
         };
         let colors = crate::theme::palette(ui.ctx());
-        let compact_threshold =
-            (self.prefs.settings.compact_percent as f32 / 100.0).clamp(0.1, 0.99);
+        let compact_threshold = crate::context::compact_threshold(&self.state)
+            .map_or(self.prefs.settings.compact_percent as f32 / 100.0, |t| {
+                (t / self.state.context_window) as f32
+            })
+            .clamp(0.01, 0.99);
         let ring_color = if fraction >= 0.90 {
             colors.red
         } else if fraction >= compact_threshold {
@@ -3441,6 +3452,7 @@ impl eframe::App for Pui {
             && self.state.dialogs.is_empty()
             && !self.completion_active(ctx)
             && self.active_ghost_suggestion(ctx).is_none()
+            && !self.autocompact_owns_escape(ctx)
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && !self.transcript.gallery.is_open()
             && !self.draft_images.gallery.is_open()

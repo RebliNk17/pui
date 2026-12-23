@@ -261,6 +261,8 @@ pub struct State {
     pub permission_cost: f64,
     pub compaction_settings_error: Option<String>,
     pub compact_percent: Option<u32>,
+    /// Token limit from /autocompact when one applies to this chat and model.
+    pub compact_tokens: Option<u64>,
     pub pending: bool,
     pub cost: f64,
     pub context_tokens: Option<f64>,
@@ -526,6 +528,7 @@ impl State {
                             .as_u64()
                             .filter(|p| (50..=95).contains(p))
                             .map(|p| p as u32);
+                        self.compact_tokens = value["limitTokens"].as_u64().filter(|t| *t > 0);
                         self.compaction_settings_error = value["error"].as_str().map(str::to_owned);
                         return;
                     }

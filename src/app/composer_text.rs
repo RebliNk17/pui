@@ -7,6 +7,8 @@ use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Style {
+    /// The /autocompact command name.
+    command: bool,
     bold: bool,
     heading: u8,
     italic: bool,
@@ -369,6 +371,9 @@ fn layout_presentation(
             }
         }
     }
+    if !document && autocompact::is_command(source) {
+        presentation.apply(0..autocompact::COMMAND.len(), |s| s.command = true);
+    }
     let colors = theme::palette(ctx);
     let mut display = LayoutJob::default();
     let inset = if presentation.lists.is_empty() && presentation.blocks.is_empty() {
@@ -406,7 +411,7 @@ fn layout_presentation(
             } else {
                 FontId::proportional(14.0)
             },
-            color: if style.link {
+            color: if style.link || style.command {
                 colors.accent
             } else if style.block {
                 colors.code_text

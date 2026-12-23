@@ -456,6 +456,7 @@ impl Pui {
             && !self.deletion.in_progress()
             && !self.automation.confirming()
             && self.bypass_pending.is_none()
+            && !self.autocompact_visible()
             && ctx.memory(|m| m.is_above_modal_layer(ui.layer_id()))
             && !ctx.memory(|m| m.top_modal_layer().is_some())
             && !prompt_ui::modal_owns_current_pass(ctx)

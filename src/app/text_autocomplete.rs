@@ -249,6 +249,7 @@ impl Pui {
         if !self.prefs.settings.text_autocomplete
             || self.draft.is_empty()
             || self.completion_active(ctx)
+            || autocompact::awaiting_value(&self.draft)
             || self.attention.open
             || self.model_picker_open
             || self.effort_picker_open
