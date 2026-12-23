@@ -189,7 +189,8 @@ fn inspector_and_collapsed_summary_follow_session_and_click_the_displayed_task()
     assert!(text.iter().any(|(s, _)| s == "Second session workflow"));
     app.state.session_file = Some("/fixture/task-parent.jsonl".into());
     let text = labels(&inspector(&mut app, vec![]));
-    let pos = text.iter().find(|(s, _)| s == "Open").unwrap().1.center();
+    assert!(text.iter().any(|(s, _)| s == "First session workflow"));
+    let pos = workflow_action(&app).unwrap().center();
     for pressed in [true, false] {
         inspector(
             &mut app,
@@ -211,6 +212,12 @@ fn inspector_and_collapsed_summary_follow_session_and_click_the_displayed_task()
     assert_eq!(app.workflow_task().unwrap().id, second);
     assert!(app.tasks.processes.is_empty());
     assert!(app.tasks.job.is_none());
+}
+
+fn workflow_action(app: &Pui) -> Option<egui::Rect> {
+    app.ctx.data(|d| {
+        d.get_temp::<egui::Rect>(egui::Id::new(("inspector-header-action", Card::Workflow)))
+    })
 }
 
 #[test]
@@ -235,16 +242,13 @@ fn workflow_header_action_stays_next_to_title_when_collapsed_and_does_not_toggle
             .find(|(s, _)| s == Card::Workflow.label())
             .unwrap()
             .1;
-        let buttons: Vec<_> = text.iter().filter(|(s, _)| s == "Open").collect();
-        assert_eq!(buttons.len(), 1, "one action, not a second footer button");
-        assert!((buttons[0].1.center().y - title.center().y).abs() < 1.0);
-        assert!(buttons[0].1.left() > title.right());
-        let rect = app
-            .ctx
-            .data(|d| {
-                d.get_temp::<egui::Rect>(egui::Id::new(("inspector-header-action", Card::Workflow)))
-            })
-            .unwrap();
+        assert!(
+            !text.iter().any(|(s, _)| s == "Open"),
+            "one action, not a second footer button"
+        );
+        let rect = workflow_action(&app).unwrap();
+        assert!((rect.center().y - title.center().y).abs() < 1.0);
+        assert!(rect.left() > title.right());
         for pressed in [true, false] {
             let pos = rect.center();
             inspector(
@@ -274,8 +278,8 @@ fn workflow_header_action_stays_next_to_title_when_collapsed_and_does_not_toggle
     proposal(&mut app);
     app.tasks.open = false;
     app.state.session_file = Some("/fixture/unrelated.jsonl".into());
-    let text = labels(&inspector(&mut app, vec![]));
-    assert!(!text.iter().any(|(s, _)| s == "Open"));
+    inspector(&mut app, vec![]);
+    assert!(workflow_action(&app).is_none());
 }
 
 #[test]

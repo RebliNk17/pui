@@ -243,7 +243,8 @@ impl Pui {
                 }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.;
-                    let w = (ui.available_width() - 34. - 8.).max(60.);
+                    // 34px filter button, 8px gap and the search box's own 1px border on each side.
+                    let w = (ui.available_width() - 34. - 8. - 2.).max(60.);
                     let escape = ui.is_enabled()
                         && (ui.memory(|m| {
                             m.has_focus(search_id) || m.focus_lost_by_escape(search_id)

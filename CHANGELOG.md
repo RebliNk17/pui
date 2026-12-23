@@ -16,6 +16,8 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Changed
 
+- Session details cards open with an icon instead of a "View" or "Open" button.
+- **Settings** moved from the bottom of the sidebar into the menu, and Software Factory is marked as beta.
 - **Pi 1.11.0** is bundled. `@` now inserts plain file paths, and editing a custom provider keeps its headers and its classifier and image models.
 - **Plan strip:** opens on the current step, folds finished steps into one line, shows one segment per step, and opens smoothly.
 - **Chat names:** new chats now get a short generated title instead of the opening words of the first message. Those words show for a moment while a small model from the chat's own provider writes the title in the background; renames always win.
@@ -25,10 +27,13 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Fixed
 
+- Queued messages are visible again when the queue is open.
+- Search results no longer show above, or open through, the section header while scrolling.
 - **Bypass** no longer blocks commands that look like a scan of your home folder. In other modes that check is no longer labelled Auto, and it no longer mistakes `~` inside `awk` programs for the home folder.
 - **Bypass** no longer asks before Agent Harbor uploads, shares or deletions. Other modes still ask.
 - **Pinned chats** no longer lose their pin to another Pui window, a settings reset, or Send to Software Factory. Settings that cannot be read are kept as a copy.
 - **Subagents** stay under their parent chat even when Pui's saved agent list is lost.
+- **Side panes** such as Session details and the Software Factory task list no longer grow wider on their own while the mouse moves.
 - Collapsed cards in Session details show their summary on the title row; Pin uses a pin icon; the account row has equal space above and below.
 
 ## [1.1.1] - 2026-11-24

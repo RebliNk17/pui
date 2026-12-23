@@ -192,45 +192,19 @@ impl Pui {
                     .show_inside(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.add(egui::Separator::default().spacing(1.0));
-                        let mut open_settings = false;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let footer_w = (ui.available_width() - 32.0).max(80.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(footer_w, 36.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    self.usage.footer(ui, self.demo);
-                                },
+                        let row = ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 36.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| self.usage.footer(ui, self.demo),
+                        );
+                        #[cfg(test)]
+                        ctx.data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::new("sidebar-account-row-rect"),
+                                row.response.rect,
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let settings_resp = icons::toggle_button(
-                                    ui,
-                                    Icon::Settings,
-                                    "Settings · ⌘,",
-                                    self.settings_open,
-                                );
-                                #[cfg(test)]
-                                ctx.data_mut(|d| {
-                                    d.insert_temp(
-                                        egui::Id::new("sidebar-settings-gear-rect"),
-                                        settings_resp.rect,
-                                    );
-                                });
-                                if settings_resp.clicked() {
-                                    open_settings = true;
-                                }
-                            });
                         });
-                        if open_settings {
-                            self.settings_open = !self.settings_open;
-                            if self.settings_open {
-                                self.kanban.open = false;
-                                self.factory.open = false;
-                                self.automation.open = false;
-                                self.tasks.open = false;
-                            }
-                        }
+                        let _ = row;
                     });
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
@@ -1510,7 +1484,11 @@ impl Pui {
                 .is_some_and(|o| o.platform == crate::remote::OriginPlatform::Slack);
             let prefix = match (cloud_meta.as_ref(), is_slack_origin) {
                 (Some(cm), true) => {
-                    format!("{} · Slack · {}", cm.host.name, sessions::project_name(&s.project))
+                    format!(
+                        "{} · Slack · {}",
+                        cm.host.name,
+                        sessions::project_name(&s.project)
+                    )
                 }
                 (Some(cm), false) => {
                     format!("{} · {}", cm.host.name, sessions::project_name(&s.project))
@@ -1875,6 +1853,7 @@ mod tests {
         frame(&ctx, &mut app, vec![]);
         let memory = ctx.data(|data| serde_json::to_string(data).unwrap());
         let restored = egui::Context::default();
+        crate::theme::install(&restored);
         restored.data_mut(|data| *data = serde_json::from_str(&memory).unwrap());
         app.projects = !app.projects;
         frame(&restored, &mut app, vec![]);
@@ -2793,8 +2772,13 @@ mod tests {
                 frame(&ctx, &mut app, vec![]);
             }
             let title = labels.iter().find(|(s, _)| s == "Agents board").unwrap().1;
-            let navigation = ["Agents board", "Software Factory", "Scheduled tasks"]
-                .map(|label| labels.iter().find(|(s, _)| s == label).unwrap().1);
+            let navigation = [
+                "Agents board",
+                "Software Factory",
+                "Scheduled tasks",
+                "Settings",
+            ]
+            .map(|label| labels.iter().find(|(s, _)| s == label).unwrap().1);
             assert!(!labels.iter().any(|(s, _)| s == "Search sessions"));
             let heading = labels.iter().find(|(s, _)| s == "SESSIONS").unwrap().1;
             assert!(!labels.iter().any(|(s, _)| matches!(
@@ -3358,8 +3342,8 @@ mod tests {
         let mut app = app(&ctx);
         frame(&ctx, &mut app, vec![]);
         let output = frame(&ctx, &mut app, vec![]);
-        let gear = ctx
-            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("sidebar-settings-gear-rect")))
+        let row = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("sidebar-account-row-rect")))
             .unwrap();
         let divider = output
             .shapes
@@ -3367,17 +3351,17 @@ mod tests {
             .filter_map(|s| match &s.shape {
                 egui::Shape::LineSegment { points, .. }
                     if points[0].y == points[1].y
-                        && points[0].x < gear.left()
-                        && points[1].x >= gear.right() - 2.0
-                        && points[0].y < gear.top() =>
+                        && points[0].x <= row.left()
+                        && points[1].x >= row.right() - 2.0
+                        && points[0].y < row.top() =>
                 {
                     Some(points[0].y)
                 }
                 _ => None,
             })
             .fold(0.0_f32, f32::max);
-        let above = gear.center().y - divider;
-        let below = ctx.screen_rect().bottom() - gear.center().y;
+        let above = row.center().y - divider;
+        let below = ctx.screen_rect().bottom() - row.center().y;
         assert!((above - below).abs() <= 1.5, "above {above}, below {below}");
     }
     #[test]

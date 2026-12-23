@@ -128,6 +128,7 @@ pub fn stack(
     )
 }
 
+/// `header_action` returns the tooltip of a card's open button, if it has one.
 pub fn stack_actions<'a>(
     ui: &mut egui::Ui,
     layout: &mut CardLayout,
@@ -158,7 +159,9 @@ pub fn stack_actions<'a>(
         let drag_layer = egui::LayerId::new(egui::Order::Tooltip, id);
         let layer = if dragging { drag_layer } else { ui.layer_id() };
         let source = ui.scope_builder(egui::UiBuilder::new().id_salt(card).layer_id(layer), |ui| {
-            let inner_w = (width - 20.0).max(40.0);
+            // 10px padding and a 1px border on each side. Missing the border made every card 2px
+            // wider than the last, until the stack pushed the whole pane wider on each repaint.
+            let inner_w = (width - 22.0).max(40.0);
             let frame = egui::Frame::new()
                 .fill(colors.surface)
                 .stroke(Stroke::new(
@@ -181,16 +184,13 @@ pub fn stack_actions<'a>(
                     let button = header_action(card);
                     let gear = button.is_none() && !collapsed && card == Card::Connectors;
                     let grip_width = 18.0;
-                    let button_width = 44.0;
-                    let gear_width = 22.0;
+                    let icon_width = ui.spacing().interact_size.y;
                     let spacing_x = ui.spacing().item_spacing.x;
                     let label_width = (ui.available_width()
                         - grip_width
                         - spacing_x
-                        - if button.is_some() {
-                            button_width + spacing_x
-                        } else if gear {
-                            gear_width + spacing_x
+                        - if button.is_some() || gear {
+                            icon_width + spacing_x
                         } else {
                             0.0
                         })
@@ -289,49 +289,17 @@ pub fn stack_actions<'a>(
                     }
                     response.context_menu(|ui| layout.menu(ui));
                     let mut action_hot = false;
-                    if let Some(label) = button {
-                        let (btn_rect, btn_resp) = ui.allocate_exact_size(
-                            Vec2::new(button_width, crate::theme::COMPACT_HEIGHT),
-                            Sense::click(),
-                        );
-                        let btn_resp = btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let hot = btn_resp.hovered() || btn_resp.has_focus();
-                        action_hot = hot;
-                        if hot {
-                            ui.painter().rect_filled(
-                                egui::Rect::from_center_size(
-                                    btn_rect.center(),
-                                    Vec2::new(button_width, 22.0),
-                                ),
-                                5,
-                                colors.hover,
-                            );
-                        }
-                        let text_color = if hot { colors.text } else { colors.muted };
-                        let galley = ui.painter().layout_no_wrap(
-                            label.to_owned(),
-                            egui::FontId::proportional(11.0),
-                            text_color,
-                        );
-                        ui.painter().galley(
-                            egui::pos2(
-                                btn_rect.right() - galley.size().x - 6.0,
-                                btn_rect.center().y - galley.size().y / 2.0,
-                            ),
-                            galley,
-                            text_color,
-                        );
-                        btn_resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
-                        });
+                    if let Some(tip) = button {
+                        let open = icons::button(ui, Icon::Expand, tip);
+                        action_hot = open.hovered() || open.has_focus();
                         #[cfg(test)]
                         ui.ctx().data_mut(|d| {
                             d.insert_temp(
                                 egui::Id::new(("inspector-header-action", card)),
-                                btn_rect,
+                                open.rect,
                             )
                         });
-                        if btn_resp.clicked() {
+                        if open.clicked() {
                             action = Some(card);
                         }
                     } else if gear {
@@ -410,9 +378,8 @@ pub fn stack_actions<'a>(
                 });
                 if !collapsed {
                     ui.add_space(4.0);
-                    let inner_width = (width - 20.0).max(40.0);
-                    ui.set_width(inner_width);
-                    ui.set_max_width(inner_width);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
                     contents(ui, card);
                 }
             });
@@ -824,6 +791,70 @@ mod tests {
         );
     }
     #[test]
+    fn contents_of_any_width_never_resize_a_resizable_side_panel() {
+        for right in [false, true] {
+            for content in [120.0, 302.0, 900.0] {
+                let ctx = egui::Context::default();
+                for _ in 0..20 {
+                    let _ = ctx.run(Default::default(), |ctx| {
+                        let panel = if right {
+                            egui::SidePanel::right("any-pane")
+                        } else {
+                            egui::SidePanel::left("any-pane")
+                        };
+                        let panel = panel
+                            .resizable(true)
+                            .default_width(300.0)
+                            .width_range(220.0..=600.0)
+                            .show(ctx, |ui| {
+                                ui.allocate_exact_size(Vec2::new(content, 20.0), Sense::hover());
+                            });
+                        assert_eq!(panel.response.rect.width(), 300.0, "{right} {content}");
+                    });
+                }
+            }
+        }
+    }
+    #[test]
+    fn many_cards_never_widen_a_side_panel_while_it_repaints() {
+        for collapsed in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut layout = CardLayout::default();
+            layout.hidden.clear();
+            if collapsed {
+                layout.collapsed.extend(Card::ALL);
+            }
+            let mut widths = vec![];
+            for _ in 0..30 {
+                let _ = ctx.run(Default::default(), |ctx| {
+                    let panel = egui::SidePanel::right("details-growth")
+                        .default_width(300.0)
+                        .width_range(220.0..=600.0)
+                        .show(ctx, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width() - 12.0);
+                                    stack(
+                                        ui,
+                                        &mut layout,
+                                        |_| "1".into(),
+                                        None,
+                                        None,
+                                        |ui, _| {
+                                            detail(ui, "Branch", "a-long-branch-name-that-is-cut");
+                                        },
+                                    );
+                                });
+                        });
+                    widths.push(panel.response.rect.width());
+                });
+            }
+            assert!(widths.iter().all(|w| *w == widths[0]), "{widths:?}");
+        }
+    }
+    #[test]
     fn collapsed_summary_shares_the_title_row_with_the_header_action() {
         for (width, fits) in [(184.0, false), (280.0, true), (400.0, true)] {
             let ctx = egui::Context::default();
@@ -842,7 +873,7 @@ mod tests {
                                 ui,
                                 &mut layout,
                                 |card| if card == Card::Pulls { "3" } else { "" }.into(),
-                                |card| (card == Card::Pulls).then_some("View"),
+                                |card| (card == Card::Pulls).then_some("Open pull request"),
                                 None,
                                 |_, _| panic!("collapsed body rendered"),
                             );
@@ -862,14 +893,22 @@ mod tests {
             }
             let find = |text: &str| labels.iter().find(|(s, _)| s == text).map(|(_, r)| *r);
             let title = find("Pull requests").unwrap();
-            let view = find("View").unwrap();
+            let open = ctx
+                .data(|d| {
+                    d.get_temp::<egui::Rect>(egui::Id::new((
+                        "inspector-header-action",
+                        Card::Pulls,
+                    )))
+                })
+                .unwrap();
+            assert!((open.center().y - title.center().y).abs() < 1.5);
             match find("3") {
                 Some(count) => {
                     assert!(
                         (count.center().y - title.center().y).abs() < 1.5,
                         "{labels:?}"
                     );
-                    assert!(count.left() > title.right() && count.right() < view.left());
+                    assert!(count.left() > title.right() && count.right() < open.left());
                 }
                 None => assert!(!fits, "count missing at {width}: {labels:?}"),
             }

@@ -176,6 +176,7 @@ impl Pui {
                 ] {
                     ui.painter().line_segment([a, b], stroke);
                 }
+                theme::beta_tag(ui.painter(), logo, colors.bg);
                 ui.label(
                     RichText::new("Software Factory")
                         .size(if compact { 13. } else { 15. })

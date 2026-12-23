@@ -4,6 +4,9 @@ mod continue_tests;
 #[cfg(test)]
 #[path = "send_now_tests.rs"]
 mod send_now_tests;
+
+/// Height of the queued drawer header and of each queued message.
+const QUEUE_ROW: f32 = 30.0;
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct WaitingMessage {
     pub text: String,
@@ -465,6 +468,37 @@ impl Pui {
             self.waiting.entry(path).or_default().insert(index, message);
         }
     }
+    /// Open state, animation progress and visible rows height of the queued drawer.
+    fn queue_motion(
+        ctx: &egui::Context,
+        path: &std::path::Path,
+        count: usize,
+    ) -> (egui::Id, bool, f32, f32) {
+        let id = egui::Id::new(("queued-messages-open", path));
+        let open = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
+        let progress = ctx.animate_bool_with_time_and_easing(
+            id.with("anim"),
+            open,
+            if theme::allow_motion(ctx) { 0.22 } else { 0.0 },
+            egui::emath::easing::cubic_out,
+        );
+        let height = (count as f32 * QUEUE_ROW).min(132.0) * progress;
+        // Whole pixels keep the message box still.
+        let scale = ctx.pixels_per_point();
+        (id, open, progress, (height * scale).round() / scale)
+    }
+    /// Height the queued drawer takes this frame, including its header.
+    pub(super) fn queue_height(&self, ctx: &egui::Context) -> f32 {
+        let Some(path) = self.state.session_file.as_ref().map(PathBuf::from) else {
+            return 0.0;
+        };
+        match self.waiting.get(&path) {
+            Some(queue) if !queue.is_empty() => {
+                QUEUE_ROW + Self::queue_motion(ctx, &path, queue.len()).3
+            }
+            _ => 0.0,
+        }
+    }
     pub(super) fn waiting_messages(&mut self, ui: &mut egui::Ui) {
         let colors = crate::theme::palette(ui.ctx());
         let Some(path) = self.state.session_file.as_ref().map(PathBuf::from) else {
@@ -479,11 +513,8 @@ impl Pui {
         let mut remove = None;
         let mut edit = None;
         let mut steer = None;
-        let collapse_id = egui::Id::new(("queued-messages-open", &path));
-        let open = ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(collapse_id))
-            .unwrap_or(true);
+        let (collapse_id, open, open_t, animated_h) =
+            Self::queue_motion(ui.ctx(), &path, queue.len());
         let first_preview = queue
             .first()
             .map(|m| {
@@ -506,7 +537,7 @@ impl Pui {
         // (zero inner border, zero box-inside-a-box) matching the approved HTML mockup.
         let header_w = ui.available_width();
         let (hdr_rect, hdr_resp) =
-            ui.allocate_exact_size(Vec2::new(header_w, 30.0), Sense::click());
+            ui.allocate_exact_size(Vec2::new(header_w, QUEUE_ROW), Sense::click());
         let hdr_resp = hdr_resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(if open {
@@ -543,12 +574,6 @@ impl Pui {
             title_galley.clone(),
             colors.accent,
         );
-        let open_t = ui.ctx().animate_bool_with_time_and_easing(
-            collapse_id.with("anim"),
-            open,
-            0.22,
-            egui::emath::easing::cubic_out,
-        );
         if open_t < 0.99 && !first_preview.is_empty() {
             let preview_alpha = (1.0 - open_t).clamp(0.0, 1.0);
             let preview_x = title_x + title_galley.size().x + 8.0;
@@ -581,15 +606,14 @@ impl Pui {
             Stroke::new(1.0, colors.border),
         );
 
-        let full_rows_h = ((queue.len() as f32) * 30.0).min(132.0);
-        let animated_h = full_rows_h * open_t;
         if animated_h > 0.5 {
             // Bounded animated vertical scroll keeps large queues smooth and bounded.
             egui::ScrollArea::vertical()
                 .id_salt(("queued-messages-scroll", &path))
                 .max_height(animated_h)
-                // The default minimum of 64 made the drawer jump open.
-                .min_scrolled_height(0.0)
+                // The panel only offers last frame's height, so ask for the exact
+                // height: 0 never opens, and the default 64 jumps.
+                .min_scrolled_height(animated_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -598,7 +622,7 @@ impl Pui {
                         ui.push_id(index, |ui| {
                             let row_w = ui.available_width();
                             let (row_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(row_w, 30.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::new(row_w, QUEUE_ROW), Sense::hover());
                             let row_hovered = ui.rect_contains_pointer(row_rect);
                             let row_bg = if row_hovered {
                                 colors.hover
@@ -649,6 +673,10 @@ impl Pui {
                             );
                             #[cfg(test)]
                             ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::new(("queued-row-visible", index)),
+                                    row_rect.intersect(ui.clip_rect()),
+                                );
                                 d.insert_temp(egui::Id::new(("queued-send-now", index)), send_rect);
                             });
 

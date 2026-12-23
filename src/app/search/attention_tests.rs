@@ -372,3 +372,62 @@ fn observed_badges_stay_single_row_in_narrow_themes_and_do_not_label_message_or_
         }
     }
 }
+
+#[test]
+fn scrolled_results_neither_show_nor_click_through_the_sticky_header() {
+    let (ctx, mut app) = fixture();
+    app.sessions.clear();
+    for n in 0..20 {
+        add(&mut app, &format!("sticky-{n}"));
+    }
+    app.open_search();
+    for _ in 0..4 {
+        crate::app::files::tests::frame(&ctx, &mut app, vec![]);
+    }
+    let row = |ctx: &egui::Context, n: usize| {
+        ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("spotlight-row", n))))
+            .unwrap()
+    };
+    let pointer = row(&ctx, 3).center();
+    crate::app::files::tests::frame(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -60.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let mut output = None;
+    for _ in 0..30 {
+        output = Some(crate::app::files::tests::frame(&ctx, &mut app, vec![]));
+    }
+    let header = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("spotlight-sticky")))
+        .expect("scrolled list has a sticky header");
+    let covered = (0..app.spotlight.hits.len())
+        .map(|n| row(&ctx, n))
+        .find(|r| r.intersects(header.shrink(2.0)))
+        .expect("a row is under the header");
+    for shape in &output.unwrap().shapes {
+        if let egui::Shape::Text(text) = &shape.shape
+            && text.galley.text().starts_with("sticky-")
+            // The hovered row's tooltip is a separate layer.
+            && !text.galley.text().contains('\n')
+        {
+            assert!(
+                shape.clip_rect.top() >= header.top(),
+                "{:?} at {:?} clipped to {:?} shows above {header:?}",
+                text.galley.text(),
+                text.pos,
+                shape.clip_rect
+            );
+        }
+    }
+    let target = covered.intersect(header).center();
+    crate::app::files::tests::click(&ctx, &mut app, target);
+    assert!(app.search_open, "clicking the header opened a hidden row");
+}

@@ -546,6 +546,7 @@ impl Pui {
             &self.agents.active,
             panel,
             ui.available_height(),
+            self.queue_height(ui.ctx()),
         );
     }
 
@@ -2038,5 +2039,77 @@ mod tests {
             .try_recv()
             .expect("option 1 should send immediately");
         assert_eq!(sent["message"], "Proceed with UI polish");
+    }
+
+    #[test]
+    fn open_queue_shows_its_rows_and_never_jumps_or_moves_the_composer() {
+        for (count, rows_height) in [(1, 30.0), (3, 90.0), (8, 132.0)] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut app = test_app(&ctx);
+            let path = PathBuf::from("/fixture/queue.jsonl");
+            app.state.session_file = Some(path.display().to_string());
+            app.state.busy = true;
+            let size = Vec2::new(900.0, 700.0);
+            let height = |ctx: &egui::Context| {
+                egui::containers::panel::PanelState::load(ctx, egui::Id::new("composer-v2"))
+                    .unwrap()
+                    .rect
+                    .height()
+            };
+            let composer = |ctx: &egui::Context| {
+                ctx.read_response(composer_text::widget_id(ctx, "composer"))
+                    .unwrap()
+                    .rect
+                    .top()
+            };
+            let visible = |ctx: &egui::Context, row: usize| {
+                ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("queued-row-visible", row))))
+                    .map_or(0.0, |r| r.height())
+            };
+            for _ in 0..4 {
+                render_frame(&ctx, &mut app, size, vec![]);
+            }
+            let (empty, still) = (height(&ctx), composer(&ctx));
+            app.waiting.insert(
+                path.clone(),
+                (0..count)
+                    .map(|n| run_status::WaitingMessage {
+                        text: format!("queued {n}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+            );
+            let open = egui::Id::new(("queued-messages-open", &path));
+            for _ in 0..30 {
+                render_frame(&ctx, &mut app, size, vec![]);
+            }
+            assert!(visible(&ctx, 0) >= 29.0, "{count}: first row is hidden");
+            let full = height(&ctx);
+            assert!(
+                (full - empty - 30.0 - rows_height).abs() < 1.0,
+                "{count}: {empty} -> {full}"
+            );
+            ctx.data_mut(|d| d.insert_temp(open, false));
+            for _ in 0..30 {
+                render_frame(&ctx, &mut app, size, vec![]);
+            }
+            let mut heights = vec![height(&ctx)];
+            assert!((heights[0] - empty - 30.0).abs() < 1.0, "{heights:?}");
+            ctx.data_mut(|d| d.insert_temp(open, true));
+            for _ in 0..30 {
+                render_frame(&ctx, &mut app, size, vec![]);
+                heights.push(height(&ctx));
+                assert!((composer(&ctx) - still).abs() < 0.51, "composer moved");
+            }
+            assert!(
+                heights
+                    .windows(2)
+                    .all(|h| h[1] >= h[0] - 0.01 && h[1] - h[0] < rows_height * 0.5),
+                "{heights:?}"
+            );
+            assert!((heights[30] - full).abs() < 0.6, "{heights:?}");
+            assert!(visible(&ctx, 0) >= 29.0, "{count}: hidden after reopening");
+        }
     }
 }

@@ -412,6 +412,35 @@ pub fn caption(ui: &egui::Ui, text: impl Into<String>) -> egui::RichText {
         .extra_letter_spacing(1.0)
 }
 
+/// "BETA" tag across the bottom edge of `icon`. `around` is the background behind the icon.
+pub fn beta_tag(painter: &egui::Painter, icon: egui::Rect, around: Color32) {
+    let large = icon.width() > 20.0;
+    let (font, height, pad, radius, ring, drop) = if large {
+        (8.0, 11.0, 4.0, 4.0, 2.0, 6.0)
+    } else {
+        (6.5, 8.5, 2.5, 3.0, 1.5, 5.0)
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "BETA",
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::new(font, FontFamily::Name("body-bold".into())),
+            extra_letter_spacing: 0.3,
+            color: Color32::WHITE,
+            ..Default::default()
+        },
+    );
+    let galley = painter.layout_job(job);
+    let rect = egui::Rect::from_center_size(
+        egui::pos2(icon.center().x, icon.bottom() + drop - height / 2.0),
+        egui::vec2(galley.size().x + pad * 2.0, height),
+    );
+    painter.rect_filled(rect.expand(ring), radius + ring, around);
+    painter.rect_filled(rect, radius, palette(painter.ctx()).accent);
+    painter.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+}
+
 /// Crisp, single-row Quiet Mac badge chip (`corner_radius: 5`, exact `19px` height)
 /// that centers its text geometrically and never inflates parent row height.
 pub fn badge(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {

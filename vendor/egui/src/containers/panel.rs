@@ -318,12 +318,18 @@ impl SidePanel {
         panel_ui.set_clip_rect(panel_rect); // If we overflow, don't do so visibly (#4475)
 
         let frame = frame.unwrap_or_else(|| Frame::side_top_panel(ui.style()));
-        let inner_response = frame.show(&mut panel_ui, |ui| {
+        let mut inner_response = frame.show(&mut panel_ui, |ui| {
             ui.set_min_height(ui.max_rect().height()); // Make sure the frame fills the full height
             ui.set_min_width((width_range.min - frame.inner_margin.sum().x).at_least(0.0));
             add_contents(ui)
         });
 
+        if resizable {
+            // Pui: only dragging or the keyboard resizes a side panel. Contents that are even
+            // slightly too wide would otherwise widen it a little more on every repaint.
+            let rect = &mut inner_response.response.rect;
+            (rect.min.x, rect.max.x) = (panel_rect.min.x, panel_rect.max.x);
+        }
         let rect = inner_response.response.rect;
 
         {

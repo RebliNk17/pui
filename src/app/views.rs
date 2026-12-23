@@ -231,7 +231,17 @@ impl Pui {
                         bottom: 12,
                     }),
             )
-            .show(ctx, |ui| self.inspector_contents(ui));
+            .show(ctx, |ui| {
+                // Only dragging the edge may resize this pane, never its contents.
+                let rect = ui.available_rect_before_wrap();
+                let mut contents = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                self.inspector_contents(&mut contents);
+                ui.advance_cursor_after_rect(rect);
+            });
     }
 
     pub(super) fn inspector_contents(&mut self, ui: &mut egui::Ui) {
@@ -377,13 +387,13 @@ impl Pui {
                                 .clone()
                             },
                             |card| match card {
-                                Card::Workflow if workflow_id.is_some() => Some("Open"),
+                                Card::Workflow if workflow_id.is_some() => Some("Open workflow"),
                                 Card::BackgroundTasks
                                     if active_bg_count > 0 || finished_bg_count > 0 =>
                                 {
-                                    Some("View")
+                                    Some("Open Background tasks")
                                 }
-                                Card::Pulls => Some("View"),
+                                Card::Pulls => Some("Open pull request"),
                                 _ => None,
                             },
                             crate::context::usage_fraction(&self.state),

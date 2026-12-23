@@ -429,3 +429,45 @@ fn ui_key(key: egui::Key) -> egui::Event {
         modifiers: egui::Modifiers::NONE,
     }
 }
+
+#[test]
+fn moving_the_mouse_never_changes_the_task_list_width() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = Pui::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        crate::Options {
+            demo: true,
+            ..Default::default()
+        },
+    );
+    let mut widths = vec![];
+    for step in 0..40 {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1500., 900.),
+                )),
+                events: vec![egui::Event::PointerMoved(egui::pos2(
+                    60. + step as f32,
+                    80. + 10. * step as f32,
+                ))],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.task_desk(ui));
+            },
+        );
+        let id = egui::Id::new("factory-approved-task-rail");
+        widths.push(
+            egui::containers::panel::PanelState::load(&ctx, id)
+                .unwrap()
+                .size()
+                .x,
+        );
+    }
+    assert!(widths.iter().all(|w| *w == 340.), "{widths:?}");
+}
