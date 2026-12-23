@@ -261,7 +261,7 @@ async function litellm(runtime) {
   return { provider: "LiteLLM", spend: safeNumber(user.spend), max: typeof user.max_budget === "number" && user.max_budget > 0 ? user.max_budget : null,
     reset: typeof user.budget_reset_at === "string" ? user.budget_reset_at : null, duration: label(user.budget_duration || ""), month: start,
     month_spend: spend, requests, total: (info.keys || []).reduce((sum, k) => sum + safeNumber(k.spend), 0),
-    models: [...models].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([name, spend]) => ({ name, spend })),
+    models: [...models].sort((a, b) => b[1] - a[1]).slice(0, 100).map(([name, spend]) => ({ name, spend })),
     days: [...days.values()].sort((a, b) => b.date.localeCompare(a.date)), fetched: Date.now() };
 }
 

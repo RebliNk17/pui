@@ -14,7 +14,7 @@ test("LiteLLM helper emits budget aggregates, never credentials or key hashes", 
     res.setHeader("Content-Type", "application/json");
     if (req.headers["x-fixture-denied"]) { res.statusCode = 403;res.end('{}');return; }
     if (req.url === "/user/info") res.end(JSON.stringify({ user_info: { spend: 119, max_budget: 2500, budget_duration: "30d", budget_reset_at: "2026-12-01" }, keys: [{ token: "private-key-hash", spend: 15433 }] }));
-    else res.end(JSON.stringify({ metadata: { total_spend: 119, total_api_requests: 1195, has_more: false }, results: [{ date: new Date().toISOString().slice(0, 10), metrics: { spend: 119, api_requests: 1195 }, breakdown: { model_groups: { "fixture-model": { metrics: { spend: 119 } } } } }] }));
+    else res.end(JSON.stringify({ metadata: { total_spend: 119, total_api_requests: 1195, has_more: false }, results: [{ date: new Date().toISOString().slice(0, 10), metrics: { spend: 119, api_requests: 1195 }, breakdown: { model_groups: { "fixture-model": { metrics: { spend: 119 } }, ...Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`small-${i}`, { metrics: { spend: 1 } }])) } } }] }));
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
@@ -26,6 +26,7 @@ test("LiteLLM helper emits budget aggregates, never credentials or key hashes", 
     const usage = JSON.parse(stdout).usage.litellm;
     assert.equal(usage.spend, 119);assert.equal(usage.max, 2500);assert.equal(usage.requests, 1195);assert.equal(usage.total, 15433);
     assert.equal(usage.models[0].name, "fixture-model");
+    assert.equal(usage.models.length, 12, "Every model reaches the popover, which groups the smaller ones");
     assert.deepEqual(usage.days, [{ date: new Date().toISOString().slice(0, 10), spend: 119, requests: 1195 }]);
     assert.ok(!stdout.includes("fixture-not-a-real-key"));assert.ok(!stdout.includes("private-key-hash"));
   } finally { await new Promise(resolve => server.close(resolve)); }

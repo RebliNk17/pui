@@ -17,6 +17,7 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 ### Changed
 
 - Session details cards open with an icon instead of a "View" or "Open" button.
+- **Usage popup:** the LiteLLM budget now shows when it will run out at your recent pace, a suggested daily spend, a daily chart and your top models, with the rest one click away. Hover the chart for requests per day and the budget bar for the all-time total. It updates when opened, so the refresh button is gone; **Retry** appears if an update fails.
 - **Settings** moved from the bottom of the sidebar into the menu, and Software Factory is marked as beta.
 - **Pi 1.11.0** is bundled. `@` now inserts plain file paths, and editing a custom provider keeps its headers and its classifier and image models.
 - **Plan strip:** opens on the current step, folds finished steps into one line, shows one segment per step, and opens smoothly.
@@ -27,7 +28,7 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Fixed
 
-- The usage popup lists every day of the month without a second scrollbar inside it.
+- The usage popup no longer scrolls when the window has room for all of it.
 - Queued messages are visible again when the queue is open.
 - Search results no longer show above, or open through, the section header while scrolling.
 - **Bypass** no longer blocks commands that look like a scan of your home folder. In other modes that check is no longer labelled Auto, and it no longer mistakes `~` inside `awk` programs for the home folder.
