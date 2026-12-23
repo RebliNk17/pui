@@ -209,22 +209,67 @@ pub(super) enum Button {
     Danger,
 }
 
+/// Equal width for the paired actions that close a prompt.
+pub(super) const ACTION_WIDTH: f32 = 84.0;
+
+/// Fill, text and outline. Tinted, never solid: the label keeps full contrast.
+pub(super) fn button_colors(
+    ctx: &egui::Context,
+    kind: Button,
+    hovered: bool,
+) -> (Color32, Color32, Color32) {
+    let colors = theme::palette(ctx);
+    let tint = |fill: Color32, tone: Color32| {
+        (
+            if hovered {
+                fill.lerp_to_gamma(tone, 0.12)
+            } else {
+                fill
+            },
+            tone.lerp_to_gamma(colors.text, 0.5),
+            fill.lerp_to_gamma(tone, 0.5),
+        )
+    };
+    match kind {
+        Button::Secondary => (
+            if hovered {
+                colors.hover
+            } else {
+                colors.surface
+            },
+            colors.text,
+            colors.border,
+        ),
+        Button::Primary => tint(colors.accent_bg, colors.accent),
+        Button::Danger => tint(colors.error_bg, colors.red),
+    }
+}
+
 pub(super) fn button(
     ui: &mut egui::Ui,
     label: &str,
     kind: Button,
     enabled: bool,
 ) -> egui::Response {
+    sized_button(ui, label, kind, enabled, 0.0, false)
+}
+
+/// `enter` adds the Return glyph; use it only where Enter triggers this button.
+pub(super) fn sized_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    kind: Button,
+    enabled: bool,
+    min_width: f32,
+    enter: bool,
+) -> egui::Response {
     let colors = theme::palette(ui.ctx());
-    let (fill, text, stroke) = if !enabled {
-        (subtle(ui.ctx()), colors.muted, border(ui.ctx()))
+    let states = if enabled {
+        [false, true].map(|hovered| button_colors(ui.ctx(), kind, hovered))
     } else {
-        match kind {
-            Button::Secondary => (background(ui.ctx()), colors.text, border(ui.ctx())),
-            Button::Primary => (colors.accent, colors.bg, colors.accent),
-            Button::Danger => (colors.red, colors.bg, colors.red),
-        }
+        [(subtle(ui.ctx()), colors.muted, border(ui.ctx())); 2]
     };
+    let text = states[0].1;
     let wrap_mode =
         if ui.layout().main_dir() == egui::Direction::LeftToRight && ui.layout().main_wrap() {
             let pad_x = ui.spacing().button_padding.x * 2.0 + 8.0;
@@ -245,15 +290,36 @@ pub(super) fn button(
         } else {
             ui.style().wrap_mode.unwrap_or(egui::TextWrapMode::Extend)
         };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(label).size(12.0).color(text))
-            .fill(fill)
-            .stroke(Stroke::new(1.0, stroke))
+    let glyph = egui::Id::new("prompt-button-return");
+    let mut content = egui::Atoms::new(RichText::new(label).size(12.0).color(text));
+    if enter {
+        content.push_right(egui::Atom::custom(glyph, Vec2::splat(12.0)));
+    }
+    ui.add_enabled(enabled, |ui: &mut egui::Ui| {
+        // Interaction states come from the widget itself, so hover, press and
+        // keyboard focus all lift the tint without predicting widget ids.
+        let saved = ui.visuals().widgets.clone();
+        let widgets = &mut ui.visuals_mut().widgets;
+        for (state, (fill, _, stroke)) in [
+            (&mut widgets.noninteractive, states[0]),
+            (&mut widgets.inactive, states[0]),
+            (&mut widgets.hovered, states[1]),
+            (&mut widgets.active, states[1]),
+        ] {
+            state.weak_bg_fill = fill;
+            state.bg_stroke = Stroke::new(1.0, stroke);
+        }
+        let button = egui::Button::new(content)
             .corner_radius(7)
             .wrap_mode(wrap_mode)
-            .min_size(egui::vec2(0.0, 32.0)),
-    )
+            .min_size(egui::vec2(min_width, 32.0))
+            .atom_ui(ui);
+        ui.visuals_mut().widgets = saved;
+        if let Some(rect) = button.rect(glyph) {
+            icons::draw_fitted(ui, rect.center(), 11.0, Icon::Return, text);
+        }
+        button.response
+    })
 }
 
 /// Compact, named icon action for dense popovers and inline footers.

@@ -207,6 +207,9 @@ impl Pui {
                         let cmd = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
                         let cols = if permission.always { 3 } else { 2 };
                         let gap = 8.0_f32;
+                        let [allow, deny] =
+                            [prompt_ui::Button::Primary, prompt_ui::Button::Danger]
+                                .map(|kind| prompt_ui::button_colors(ui.ctx(), kind, false));
                         let col_w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32)
                             .max(72.0);
                         ui.horizontal(|ui| {
@@ -215,10 +218,10 @@ impl Pui {
                                 .add_sized(
                                     Vec2::new(col_w, 30.0),
                                     egui::Button::new(
-                                        RichText::new("Deny").size(12.0).color(colors.red),
+                                        RichText::new("Deny").size(12.0).color(deny.1),
                                     )
-                                    .fill(colors.red.linear_multiply(0.10))
-                                    .stroke(Stroke::new(1.0, colors.red.linear_multiply(0.32)))
+                                    .fill(deny.0)
+                                    .stroke(Stroke::new(1.0, deny.2))
                                     .corner_radius(7),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -252,11 +255,10 @@ impl Pui {
                                     egui::Button::new(
                                         RichText::new("Allow once")
                                             .size(12.0)
-                                            .strong()
-                                            .color(colors.bg),
+                                            .color(allow.1),
                                     )
-                                    .fill(colors.accent)
-                                    .stroke(Stroke::NONE)
+                                    .fill(allow.0)
+                                    .stroke(Stroke::new(1.0, allow.2))
                                     .corner_radius(7),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)

@@ -527,3 +527,43 @@ fn keyboard_answers_and_chat_switches_preserve_the_composer_and_question_state()
     assert_eq!(app.draft, "Keep my unsent message");
     assert!(app.deliveries.is_empty());
 }
+
+#[test]
+fn skip_submit_and_the_answer_field_share_one_row_and_height() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut rects = Vec::new();
+    for enabled in [true, false] {
+        for last in [true, false] {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    prompt_ui::style(ui);
+                    let mut draft = String::new();
+                    let top = ui.cursor().top();
+                    let field = ui.horizontal(|ui| {
+                        components::inline_custom_input(
+                            ui,
+                            &mut draft,
+                            egui::Id::new("field"),
+                            300.0,
+                            false,
+                        );
+                        ui.min_rect()
+                    });
+                    assert_eq!(field.inner.height(), 32.0);
+                    assert_eq!(field.inner.top(), top);
+                    ui.horizontal(|ui| {
+                        rects.push(components::skip(ui).rect.size());
+                        rects.push(components::submit(ui, enabled, last).rect.size());
+                    });
+                });
+            });
+        }
+    }
+    assert!(
+        rects
+            .iter()
+            .all(|size| *size == Vec2::new(prompt_ui::ACTION_WIDTH, 32.0)),
+        "{rects:?}"
+    );
+}

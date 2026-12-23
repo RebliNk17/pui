@@ -43,7 +43,28 @@ fn prompts_popovers_and_actions_follow_every_selected_palette() {
                 assert!(!disabled.clicked());
             });
         });
-        for color in [colors.accent, colors.red] {
+        let luminance = |c: Color32| {
+            let l = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * l(c.r()) + 0.7152 * l(c.g()) + 0.0722 * l(c.b())
+        };
+        for kind in [Button::Primary, Button::Danger, Button::Secondary] {
+            for hovered in [false, true] {
+                let (fill, text, _) = button_colors(&ctx, kind, hovered);
+                let (a, b) = (luminance(fill), luminance(text));
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(contrast >= 4.5, "{style:?}: {contrast}");
+            }
+        }
+        let primary = button_colors(&ctx, Button::Primary, false);
+        let danger = button_colors(&ctx, Button::Danger, false);
+        for color in [primary.0, danger.0] {
             assert!(
                 output
                     .shapes
@@ -54,11 +75,12 @@ fn prompts_popovers_and_actions_follow_every_selected_palette() {
         }
         for s in &output.shapes {
             if let egui::Shape::Text(text) = &s.shape {
-                if ["Continue", "Delete"].contains(&text.galley.job.text.as_str()) {
-                    assert_eq!(text.galley.job.sections[0].format.color, colors.bg);
-                }
-                if text.galley.job.text == "Unavailable" {
-                    assert_ne!(text.galley.job.sections[0].format.color, colors.bg);
+                let color = text.galley.job.sections[0].format.color;
+                match text.galley.job.text.as_str() {
+                    "Continue" => assert_eq!(color, primary.1),
+                    "Delete" => assert_eq!(color, danger.1),
+                    "Unavailable" => assert_ne!(color, primary.1),
+                    _ => {}
                 }
             }
         }

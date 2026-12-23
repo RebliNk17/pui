@@ -17,6 +17,7 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 ### Changed
 
 - Session details cards open with an icon instead of a "View" or "Open" button.
+- **Dialog buttons** are calmer: a violet or red tint with an outline instead of a solid fill, and matching widths. **Skip** and **Submit** on question cards line up with the answer field.
 - **Settings** moved from the bottom of the sidebar into the menu, and Software Factory is marked as beta.
 - **Pi 1.11.0** is bundled. `@` now inserts plain file paths, and editing a custom provider keeps its headers and its classifier and image models.
 - **Plan strip:** opens on the current step, folds finished steps into one line, shows one segment per step, and opens smoothly.

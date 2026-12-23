@@ -20,6 +20,7 @@ pub enum Icon {
     ArrowDown,
     ArrowLeft,
     ArrowRight,
+    Return,
     Globe,
     Cloud,
     Slack,
@@ -235,6 +236,12 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
             line((-6.0, 0.0), (6.0, 0.0));
             line((6.0, 0.0), (2.0, -4.0));
             line((6.0, 0.0), (2.0, 4.0));
+        }
+        Icon::Return => {
+            line((6.0, -5.0), (6.0, 1.5));
+            line((6.0, 1.5), (-6.0, 1.5));
+            line((-6.0, 1.5), (-2.5, -2.0));
+            line((-6.0, 1.5), (-2.5, 5.0));
         }
         Icon::Globe => {
             p.circle_stroke(c, 6.5 * scale, s);

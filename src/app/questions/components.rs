@@ -133,13 +133,16 @@ pub(super) fn inline_custom_input(
             },
         ))
         .corner_radius(7)
-        .inner_margin(egui::Margin::symmetric(10, 6))
+        .inner_margin(egui::Margin::symmetric(10, 0))
         .show(ui, |ui| {
-            ui.set_width((width - 20.0).max(60.0));
+            // Same height as the buttons beside it.
+            ui.set_width((width - 22.0).max(60.0));
             let response = ui.add(
                 egui::TextEdit::singleline(draft)
                     .id(id)
                     .frame(false)
+                    .min_size(Vec2::new(0.0, 30.0))
+                    .vertical_align(Align::Center)
                     .desired_width(f32::INFINITY)
                     .font(FontId::proportional(12.5))
                     .char_limit(4000)
@@ -155,11 +158,25 @@ pub(super) fn inline_custom_input(
         .inner
 }
 
+/// Skip and Submit share one width, so the pair stays put between questions.
 pub(super) fn submit(ui: &mut egui::Ui, enabled: bool, last: bool) -> egui::Response {
-    prompt_ui::button(
+    prompt_ui::sized_button(
         ui,
         if last { "Submit" } else { "Next" },
         prompt_ui::Button::Primary,
         enabled,
+        prompt_ui::ACTION_WIDTH,
+        true,
+    )
+}
+
+pub(super) fn skip(ui: &mut egui::Ui) -> egui::Response {
+    prompt_ui::sized_button(
+        ui,
+        "Skip",
+        prompt_ui::Button::Secondary,
+        true,
+        prompt_ui::ACTION_WIDTH,
+        false,
     )
 }

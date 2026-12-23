@@ -457,7 +457,7 @@ impl View {
                     || self.answers[self.page].is_some();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let right_reserve = if is_last { 132.0 } else { 118.0 };
+                    let right_reserve = 2.0 * (prompt_ui::ACTION_WIDTH + 8.0);
                     let input_w = (ui.available_width() - right_reserve).max(120.0);
                     let edit = components::inline_custom_input(
                         ui,
@@ -492,7 +492,7 @@ impl View {
                         action = Some(Action::SubmitCustom);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if components::submit(ui, can_primary, is_last).clicked() {
                             if has_text
                                 || !self.checked[self.page].is_empty()
@@ -503,13 +503,7 @@ impl View {
                                 action = Some(Action::Next);
                             }
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Skip").size(12.0).color(colors.muted),
-                                )
-                                .frame(false),
-                            )
+                        if components::skip(ui)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text("Leave this question unanswered")
                             .clicked()
