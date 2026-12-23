@@ -889,12 +889,14 @@ impl Pui {
             self.finalize_undo_rewind(pending_undo, &value, saved_draft_pushed);
         }
         self.state.error = None;
-        self.state.notice = Some(match (request.operation, request.mode) {
-            (MessageAction::Fork, _) => "Fork created including the selected response. The original chat is unchanged. Send a new message when ready.",
-            (_, Mode::Code) => "Captured files restored. Conversation and draft kept; nothing was rerun.",
-            (_, Mode::Both) => "Captured files restored and prompt ready to edit. Review the draft, then send when ready.",
-            (_, Mode::Messages) => "Prompt ready to edit. Files kept unchanged; nothing was rerun. Review the draft, then send when ready.",
-        }.into());
+        self.state.notice = match (request.operation, request.mode) {
+            (MessageAction::Fork, _) => Some("Fork created including the selected response. The original chat is unchanged. Send a new message when ready."),
+            (_, Mode::Code) => Some("Captured files restored. Conversation and draft kept; nothing was rerun."),
+            (_, Mode::Both) => Some("Captured files restored and prompt ready to edit. Review the draft, then send when ready."),
+            // The prompt is already in the focused composer; a toast would only repeat that.
+            (_, Mode::Messages) => None,
+        }
+        .map(Into::into);
         self.refresh_sessions();
         true
     }

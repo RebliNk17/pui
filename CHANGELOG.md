@@ -17,6 +17,7 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Changed
 
+- Editing an earlier message no longer shows a "Prompt ready to edit" notice when no files changed.
 - Session details cards open with an icon instead of a "View" or "Open" button.
 - **Usage popup:** the LiteLLM budget now shows when it will run out at your recent pace, a suggested daily spend, a daily chart and your top models, with the rest one click away. Hover the chart for requests per day and the budget bar for the all-time total. It updates when opened, so the refresh button is gone; **Retry** appears if an update fails.
 - **Settings** moved from the bottom of the sidebar into the menu, and Software Factory is marked as beta.
