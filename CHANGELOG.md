@@ -27,6 +27,7 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Fixed
 
+- The usage popup lists every day of the month without a second scrollbar inside it.
 - Queued messages are visible again when the queue is open.
 - Search results no longer show above, or open through, the section header while scrolling.
 - **Bypass** no longer blocks commands that look like a scan of your home folder. In other modes that check is no longer labelled Auto, and it no longer mistakes `~` inside `awk` programs for the home folder.

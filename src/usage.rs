@@ -622,25 +622,20 @@ impl Usage {
             if data.days.is_empty() {
                 ui.label(crate::theme::small(ui, "No daily activity reported yet."));
             } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("usage_days")
-                    .max_height(120.0)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.spacing_mut().interact_size.y = 16.0;
-                        for day in &data.days {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&day.date).size(11.0));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(crate::theme::small(ui, money(day.spend)));
-                                    ui.label(crate::theme::small(
-                                        ui,
-                                        format!("{} req", day.requests),
-                                    ));
-                                });
+                // The popup scrolls as a whole, so the days need no scroll area of their own.
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.spacing_mut().interact_size.y = 16.0;
+                    for day in &data.days {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&day.date).size(11.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(crate::theme::small(ui, money(day.spend)));
+                                ui.label(crate::theme::small(ui, format!("{} req", day.requests)));
                             });
-                        }
-                    });
+                        });
+                    }
+                });
             }
             ui.label(
                 RichText::new(format!(
@@ -1048,6 +1043,45 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    #[test]
+    fn a_full_month_of_days_is_listed_without_a_second_scroll_area() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut usage = Usage::demo();
+        let days = &mut usage.data.as_mut().unwrap().days;
+        let template = serde_json::to_value(&days[0]).unwrap();
+        *days = (1..=31)
+            .rev()
+            .map(|n| {
+                let mut day = template.clone();
+                day["date"] = format!("2026-12-{n:02}").into();
+                serde_json::from_value(day).unwrap()
+            })
+            .collect();
+        let mut labels = Vec::new();
+        for _ in 0..3 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(320.0, 2000.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| usage.panel(ui, true));
+                },
+            );
+            labels.clear();
+            for shape in output.shapes {
+                painted_labels(&shape.shape, &mut labels);
+            }
+        }
+        for n in 1..=31 {
+            let date = format!("2026-12-{n:02}");
+            assert!(labels.iter().any(|(s, _)| *s == date), "{date} is cut off");
         }
     }
     #[test]
