@@ -627,6 +627,7 @@ async function localMove(cwd: string, command: string) {
   return true;
 }
 export function installPermissions(pi: any, initial: any = {}) {
+  const taskRole = process.env.PUI_TASK_ROLE;
   let mode = PERMISSION_MODES.includes(initial.permission) ? initial.permission : "auto";
   let revision = 0;
   let classifier = typeof initial.permissionClassifier === "string" ? initial.permissionClassifier : null;
@@ -762,6 +763,8 @@ export function installPermissions(pi: any, initial: any = {}) {
     // Native previews enforce their own path/format limits; pages can execute
     // network requests, so URL opens still pass the normal permission gate.
     if (!initial.readonly && name === "pui_open" && typeof args.target === "string" && !/^[a-z][a-z\d+.-]*:/i.test(args.target)) return;
+    // The desktop host asks for consent and binds inspection to the approved page.
+    if (initial.readonly && !taskRole && ["pui_browser_navigate", "pui_browser_read"].includes(name)) return;
     if (initial.readonly && ![...reads, "pui_agents", "pui_message_agent"].includes(name)) return block("Read-only Pui worker: tool not allowed");
     // Read-only workers still need bounded parent/descendant communication.
     // The host validates the target relationship; generic Plan chats cannot delegate.

@@ -8,7 +8,7 @@ import { installTitles } from "./titles.ts";
 import { installRewind } from "./rewind.ts";
 import { installQuestions } from "./questions.ts";
 import { installOpen } from "./open.ts";
-import { installBrowser, BROWSER_GUIDANCE, BROWSER_TOOLS } from "./browser.ts";
+import { installBrowser, BROWSER_GUIDANCE, BROWSER_TOOLS, READ_ONLY_BROWSER_TOOLS } from "./browser.ts";
 import { installVisual } from "./visual.ts";
 import { installTurnUx, TURN_UX_GUIDANCE } from "./turn_ux.ts";
 import { installPrTools, PR_TOOLS_GUIDANCE } from "./pr_tools.ts";
@@ -104,7 +104,7 @@ export default function puiExtension(pi: any) {
   const setMode = (on: boolean) => {
     enabled = on && !readonly && !taskRole;
     const tools = pi.getActiveTools().filter((name: string) => !orchestrationTools.includes(name) && !unmanagedAgentLaunch(name, {}));
-    const controls = taskRole ? (taskRole==="builder" ? ["pui_run_check"] : []) : readonly ? ["pui_agents", "pui_message_agent", "pui_pr_status"] : orchestrationTools;
+    const controls = taskRole ? (taskRole==="builder" ? ["pui_run_check"] : []) : readonly ? ["pui_agents", "pui_message_agent", "pui_pr_status", ...READ_ONLY_BROWSER_TOOLS] : orchestrationTools;
     pi.setActiveTools([...new Set([...tools, ...controls, ...(enabled && pi.getAllTools().some((tool: any) => tool.name === "codemode") ? ["codemode"] : [])])]);
   };
   // Record a new worker's parent in its own session, once: later sessions in this process are not its children.

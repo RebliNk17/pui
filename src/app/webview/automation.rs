@@ -374,6 +374,14 @@ pub(in crate::app) fn parse_console_params(request: &Value) -> Result<ConsolePar
     Ok(ConsoleParams { limit, level })
 }
 
+/// Checks the URL inside the renderer as well, before extracting any text.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn build_scoped_read_page_script(params: &ReadPageParams, url: &str) -> String {
+    let url = serde_json::to_string(url).expect("serializable URL");
+    let read = build_read_page_script(params);
+    format!("(() => window.location.href === {url} ? ({read}) : null)()")
+}
+
 /// Builds the fixed read-only JS extraction script for `read_page`.
 /// Never reads values of `<input type="password">`.
 pub(in crate::app) fn build_read_page_script(params: &ReadPageParams) -> String {

@@ -8,6 +8,8 @@ export const BROWSER_TOOLS = [
   "pui_browser_console",
 ] as const;
 
+export const READ_ONLY_BROWSER_TOOLS = ["pui_browser_navigate", "pui_browser_read"] as const;
+
 export const BROWSER_GUIDANCE =
   "Built-in Browser automation: use pui_browser_navigate, pui_browser_read, pui_browser_act, pui_browser_screenshot, and pui_browser_console to preview localhost dev servers, read live pages, verify UI, and interact with forms directly inside Pui's visible Browser pane (the user watches the same tab live and can take over anytime). Prefer pui_browser_read over pui_browser_screenshot when inspecting text, DOM structure, or interactive element selectors; use pui_browser_screenshot for visual/layout checks and pui_browser_console to inspect browser logs/errors.";
 
@@ -64,8 +66,8 @@ export function installBrowser(pi: any, options: { readonly?: boolean; taskRole?
   const taskRole = options.taskRole || "";
 
   async function request(action: string, params: Record<string, unknown>, signal: AbortSignal | undefined, ctx: any) {
-    if (readonly || taskRole) {
-      throw new Error("This worker cannot use browser automation.");
+    if (taskRole || (readonly && action !== "browser_navigate" && action !== "browser_read")) {
+      throw new Error("This worker cannot use this browser action.");
     }
     if (!ctx?.hasUI || ctx.mode !== "rpc") {
       throw new Error("Browser automation requires the native Pui app.");
@@ -75,7 +77,7 @@ export function installBrowser(pi: any, options: { readonly?: boolean; taskRole?
     const value = await ctx.ui.input(
       "Pui agent control",
       JSON.stringify({ version: 1, id, action, ...params }),
-      { signal, timeout: 20000 },
+      { signal, timeout: readonly && action === "browser_navigate" ? 120000 : 20000 },
     );
     signal?.throwIfAborted();
     if (value === undefined) throw new Error("Browser automation request was cancelled.");

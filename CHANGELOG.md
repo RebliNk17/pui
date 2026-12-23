@@ -7,6 +7,10 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Added
 
+- **Read-only worker browser inspection:** approve an exact page for a local worker, including an active Factory stage, to read. Sign in yourself if needed; the worker cannot interact with the page or read other tabs.
+
+### Added
+
 - **Tag another chat:** type `@` and pick an open chat. This chat's agent can then see its status and message it, only because you tagged it.
 - **Send a chat to your cloud host:** when a host is connected, choose Remote in a running local chat to continue a copy there with its history, commit and uncommitted changes. You review what is sent first; the local chat stays as it is. The cloud host must be updated to this version.
 

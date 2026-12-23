@@ -160,6 +160,15 @@ test('managed spawn errors propagate without falling back to a detached process'
   await assert.rejects(h.tools.get('pui_spawn_agent').execute('', {}, undefined, null, h.ctx), /Plan mode/);
   assert.equal(h.messages.length, 0);
 });
+test('read-only chat workers expose only scoped browser inspection, not browser interaction', async () => {
+  const worker = await host(true);
+  const workflow = await host(true, 'reviewer');
+  for (const tool of ['navigate', 'read', 'act', 'screenshot', 'console']) {
+    assert.equal(worker.active().includes(`pui_browser_${tool}`), ['navigate', 'read'].includes(tool));
+    assert.equal(workflow.active().includes(`pui_browser_${tool}`), false);
+  }
+});
+
 test('read-only workers cannot bypass restrictions through shell, codemode, or MCP', async () => {
   const h = await host(true); const gate = h.events.get('tool_call');
   for (const name of ['bash','write','edit','codemode','mcp__remote__mutate','pui_spawn_agent']) assert.equal((await gate({toolName:name},h.ctx)).block,true);

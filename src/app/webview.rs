@@ -1571,6 +1571,25 @@ impl BrowserView {
         key: &str,
         params: automation::ReadPageParams,
     ) -> Result<(), String> {
+        self.start_page_read(source, rpc_id, key, params, false)
+    }
+    pub(super) fn start_scoped_automation_read(
+        &mut self,
+        source: &str,
+        rpc_id: &str,
+        key: &str,
+        params: automation::ReadPageParams,
+    ) -> Result<(), String> {
+        self.start_page_read(source, rpc_id, key, params, true)
+    }
+    fn start_page_read(
+        &mut self,
+        source: &str,
+        rpc_id: &str,
+        key: &str,
+        params: automation::ReadPageParams,
+        scoped: bool,
+    ) -> Result<(), String> {
         self.check_automation_ready(key)?;
         let mailbox = self.automation.push_cdp(
             source.to_owned(),
@@ -1581,14 +1600,18 @@ impl BrowserView {
         )?;
         #[cfg(target_os = "macos")]
         {
-            let script = automation::build_read_page_script(&params);
+            let script = if scoped {
+                automation::build_scoped_read_page_script(&params, key)
+            } else {
+                automation::build_read_page_script(&params)
+            };
             if let Err(err) = self.engine.automation_eval(key, script, mailbox.clone()) {
                 mailbox.complete(Err(err));
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (params, mailbox);
+            let _ = (params, mailbox, scoped);
         }
         Ok(())
     }

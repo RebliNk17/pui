@@ -218,10 +218,14 @@ test('client-side parameter validation rejects unsafe URLs, invalid actions, and
   await assert.rejects(h.run('pui_browser_console', { level: 'debug' }));
   assert.equal(h.requests.length, 0);
 
-  // Read-only and task workers cannot execute directly either.
   const ro = browserHost({ readonly: true });
-  await assert.rejects(ro.run('pui_browser_read', {}), /cannot use browser automation/);
-  assert.equal(ro.requests.length, 0);
+  await ro.run('pui_browser_navigate', { url: 'https://example.com/evidence' });
+  await ro.run('pui_browser_read', {});
+  await assert.rejects(ro.run('pui_browser_act', { kind: 'wait', ms: 100 }), /cannot use this browser action/);
+  assert.equal(ro.requests.length, 2);
+  const workflow = browserHost({ readonly: true, taskRole: 'reviewer' });
+  await assert.rejects(workflow.run('pui_browser_read', {}), /cannot use this browser action/);
+  assert.equal(workflow.requests.length, 0);
 
   // Non-RPC/missing UI fails cleanly.
   const noUi = browserHost();
@@ -264,12 +268,13 @@ test('isLocalBrowserUrl allows loopback only and rejects spoofed or credentialed
 });
 
 test('permission gating across read-only, Plan, Auto, Manual, DontAsk, and Bypass modes', async () => {
-  // 1. Read-only workers cannot use ANY browser automation tool in any mode.
+  // 1. Read-only workers only reach the host for scoped navigation and inspection.
   for (const mode of ['manual', 'plan', 'auto', 'bypassPermissions']) {
     const ro = permHost(mode, { readonly: true, approve: true, decision: 'allow' });
     for (const tool of BROWSER_TOOLS) {
       const res = await ro.gate(tool, { url: 'http://localhost:3000', kind: 'click', selector: 'a' });
-      assert.equal(res?.block, true, `readonly ${mode} should block ${tool}`);
+      const inspection = ['pui_browser_navigate', 'pui_browser_read'].includes(tool);
+      assert.equal(res?.block, inspection ? undefined : true, `readonly ${mode}: ${tool}`);
     }
     assert.equal(ro.prompts.length, 0);
     assert.equal(ro.calls.length, 0);

@@ -5,6 +5,8 @@ use std::{collections::BTreeMap, path::Path};
 #[cfg(test)]
 mod comms_tests;
 mod idle;
+#[path = "worker_browser.rs"]
+mod worker_browser;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum FactoryWorkerOwner {
@@ -255,6 +257,7 @@ pub(super) struct Agents {
     mail: BTreeMap<String, (String, Vec<String>)>,
     pub(super) pending_side_reports: BTreeMap<String, Vec<SideSessionReport>>,
     waits: Vec<AgentWait>,
+    pub(super) worker_browser: worker_browser::Access,
     pub(super) retiring: Vec<Receiver<()>>,
     pub(super) idle: idle::Idle,
     /// Messaging allowed outside a family, keyed (sender, recipient).
@@ -2787,15 +2790,15 @@ impl Pui {
         rpc_id: &str,
         request: &Value,
     ) -> Option<Result<Value, String>> {
-        if self
-            .agents
-            .nodes
-            .get(source)
-            .is_some_and(|n| n.access == "read-only")
-        {
-            return Some(Err(
-                "Read-only workers cannot use browser automation.".into()
-            ));
+        if let Some(node) = self.agents.nodes.get(source) {
+            if node.access == "read-only" {
+                return self.worker_browser_request(source, rpc_id, request);
+            }
+            if node.factory_owner.is_some() {
+                return Some(Err(
+                    "Writable Factory workers cannot use browser automation.".into(),
+                ));
+            }
         }
         if self.agents.background {
             return Some(Err(
@@ -2920,30 +2923,27 @@ impl Pui {
             _ => Some(Err("Unsupported browser automation action.".into())),
         }
     }
+    fn send_browser_result(&mut self, source: &str, rpc_id: &str, result: Result<Value, String>) {
+        let value = result.unwrap_or_else(|error| json!({"error": error}));
+        let response = json!({
+            "type": "extension_ui_response",
+            "id": rpc_id,
+            "value": value.to_string(),
+        });
+        let client = if source == self.agents.active {
+            self.client.as_mut()
+        } else {
+            self.agents.parked.get_mut(source).and_then(|chat| chat.client.as_mut())
+        };
+        if let Some(client) = client {
+            let _ = client.send(response);
+        }
+    }
+
     pub(super) fn finish_browser_automation(&mut self) {
-        let ready = self.files.web_mut().poll_automation(&self.ctx);
-        for item in ready {
-            let value = match item.result {
-                Ok(value) => value,
-                Err(error) => json!({"error": error}),
-            };
-            let response = json!({
-                "type": "extension_ui_response",
-                "id": item.rpc_id,
-                "value": value.to_string(),
-            });
-            if item.source == self.agents.active {
-                if let Some(client) = self.client.as_mut() {
-                    let _ = client.send(response);
-                }
-            } else if let Some(client) = self
-                .agents
-                .parked
-                .get_mut(&item.source)
-                .and_then(|c| c.client.as_mut())
-            {
-                let _ = client.send(response);
-            }
+        for item in self.files.web_mut().poll_automation(&self.ctx) {
+            let result = self.filter_worker_browser_result(&item.source, item.result);
+            self.send_browser_result(&item.source, &item.rpc_id, result);
         }
     }
     pub(super) fn poll_other_agents(&mut self) {

@@ -3462,7 +3462,10 @@ impl eframe::App for Pui {
             {
                 self.attention_panel(ctx);
             }
-            let terminal_expanded = !self.kanban.open
+            let worker_browser_visible =
+                self.agents.worker_browser.showing() && self.files.browser_open();
+            let terminal_expanded = !worker_browser_visible
+                && !self.kanban.open
                 && !self.factory.open
                 && !self.automation.open
                 && self.terminals.is_open()
@@ -3478,13 +3481,28 @@ impl eframe::App for Pui {
                 self.files
                     .bind_browser_owner(&self.prefs.cwd, &capture_owner);
             }
-            let side_chat_workspace = self.side_chat_workspace(ctx);
+            let side_chat_workspace = !worker_browser_visible && self.side_chat_workspace(ctx);
+            if worker_browser_visible && self.factory.open {
+                egui::TopBottomPanel::top("factory-worker-browser-banner").show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if prompt_ui::text_link(ui, "Back to Factory", Icon::ArrowLeft, true)
+                            .clicked()
+                        {
+                            self.files.close();
+                        }
+                        ui.label(theme::small(
+                            ui,
+                            "Worker inspection · Sign in here if the site asks",
+                        ));
+                    });
+                });
+            }
             let central = if side_chat_workspace {
                 false
             } else if self.automation.open {
                 self.automation_panel(ctx);
                 true
-            } else if self.factory.open {
+            } else if self.factory.open && !worker_browser_visible {
                 self.factory_panel(ctx);
                 true
             } else if self.kanban.open {
@@ -3601,6 +3619,7 @@ impl eframe::App for Pui {
         self.show_quick_entry(ctx);
         self.teleport_dialog(ctx);
         self.handoff_dialog(ctx);
+        self.worker_browser_dialog(ctx);
         self.show_toasts(ctx);
         self.task_watch_source();
         self.menu_windows(ctx);
