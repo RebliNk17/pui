@@ -4,6 +4,7 @@ pub(super) use panels::DETAILS_MIN_WIDTH;
 
 /// Shared unified titlebar height across the sidebar header and workspace top bar.
 pub(super) const TOP_BAR_HEIGHT: f32 = 46.0;
+pub(super) const SESSION_DETAILS_PANE: &str = "session-details-sized-v1";
 
 impl Pui {
     pub(super) fn top_bar(&mut self, ctx: &egui::Context) {
@@ -216,10 +217,11 @@ impl Pui {
 
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
         let colors = crate::theme::palette(ctx);
-        egui::SidePanel::right("floating-inspector-v2")
+        egui::SidePanel::right(SESSION_DETAILS_PANE)
             .default_width(300.0)
             .width_range(220.0..=(ctx.available_rect().width() - 320.0).clamp(220.0, 600.0))
             .resizable(true)
+            .constrain_content_width(true)
             .show_separator_line(true)
             .frame(
                 egui::Frame::new()

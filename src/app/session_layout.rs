@@ -5,14 +5,17 @@ use egui::containers::panel::PanelState;
 pub(super) use persistence::Saved;
 use std::collections::BTreeMap;
 
-const PANELS: [&str; 7] = [
+const PANELS: [&str; 8] = [
     "workspace-files-dock",
     "workspace-files-stack",
     "files-tree",
     "workspace-changes-dock",
     "workspace-changes-stack",
     "project-terminal",
+    // Keep the serialized slot, but do not restore a legacy Details width:
+    // it may have been expanded by the contents rather than by the user.
     "floating-inspector-v2",
+    views::SESSION_DETAILS_PANE,
 ];
 
 #[derive(Default)]
@@ -132,6 +135,10 @@ impl Pui {
         self.ctx.data_mut(|data| {
             for (index, name) in PANELS.iter().enumerate() {
                 let id = egui::Id::new(name);
+                if *name == "floating-inspector-v2" {
+                    data.remove::<PanelState>(id);
+                    continue;
+                }
                 if let Some(Some(state)) = panels.get(index).filter(|state| {
                     state.as_ref().is_some_and(|state| {
                         let size = state.rect.size();
