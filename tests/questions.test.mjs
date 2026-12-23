@@ -106,3 +106,22 @@ test('unavailable UI and duplicate question IDs fail before opening a card', asy
   await assert.rejects(h.run(undefined, [questions[0], questions[0]]), /unique IDs/);
   assert.equal(h.requests.length, 0);
 });
+test('a typed change to a design option asks for another look, a picked option does not', async () => {
+  const qs = [
+    { id: 'buttons', question: 'Which button style should I use?', options: [{ label: 'A' }, { label: 'B' }] },
+    { id: 'where', question: 'Where should it apply?', options: [{ label: 'Everywhere' }] },
+  ];
+  const ask = async first => {
+    const h = host(async () => JSON.stringify({ answers: [{ id: 'buttons', ...first }, { id: 'where', answer: 'Everywhere', custom: false }] }));
+    return JSON.parse((await h.run(undefined, qs)).content[0].text).note;
+  };
+  const typed = await ask({ answer: 'can we add the icon of A to B maybe? lets try it', custom: true });
+  assert.match(typed, /show the updated design and wait for the user's approval before editing any files, even if other answers were picked/);
+  assert.doesNotMatch(typed, /Continue using these answers/);
+  assert.match(typed, /not permission/);
+  assert.match(await ask({ answer: 'B', custom: false }), /^Continue using these answers/);
+  // The instruction must survive shortening of long answers.
+  const many = Array.from({ length: 8 }, (_, i) => ({ id: `q${i}`, question: 'Q'.repeat(2000), options: [{ label: 'A' }] }));
+  const h = host(async () => JSON.stringify({ answers: many.map(q => ({ id: q.id, answer: '\u05d0'.repeat(4000), custom: true })) }));
+  assert.match(JSON.parse((await h.run(undefined, many)).content[0].text).note, /wait for the user's approval.*truncated/);
+});
