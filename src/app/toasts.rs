@@ -70,7 +70,7 @@ pub(super) struct ToastItem {
 #[derive(Default)]
 pub(super) struct ToastDeck {
     next_id: u64,
-    items: Vec<ToastItem>,
+    pub(super) items: Vec<ToastItem>,
     expand_t: f32,
     expanded_hover: bool,
     last_time: Option<f64>,

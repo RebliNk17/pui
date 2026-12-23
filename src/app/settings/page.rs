@@ -1216,6 +1216,8 @@ impl Pui {
                     },
                 );
                 separator(ui);
+                self.autocompact_limits_row(ui);
+                separator(ui);
                 row(
                     ui,
                     "Keep recent context",

@@ -713,6 +713,7 @@ fn every_setting_row_is_searchable() {
         include_str!("providers/accounts.rs"),
         include_str!("../remote_host.rs"),
         include_str!("../pi_folder.rs"),
+        include_str!("../autocompact.rs"),
     ];
     let row = row_titles(&sources);
     assert!(row.len() > 40, "{row:?}");

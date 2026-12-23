@@ -36,7 +36,7 @@ fn text(
     )
 }
 
-pub(super) fn row_height(ui: &egui::Ui, label: &str, description: &str, width: f32) -> f32 {
+pub(in crate::app) fn row_height(ui: &egui::Ui, label: &str, description: &str, width: f32) -> f32 {
     let (title, detail) = text(ui, label, description, width - 70.0);
     (16.0
         + title.size().y
@@ -48,10 +48,23 @@ pub(super) fn row_height(ui: &egui::Ui, label: &str, description: &str, width: f
     .max(38.0)
 }
 
-pub(super) fn choice(
+pub(in crate::app) fn choice(
     ui: &mut egui::Ui,
     number: usize,
     label: &str,
+    description: &str,
+    checked: bool,
+    focused: bool,
+) -> egui::Response {
+    tagged_choice(ui, number, label, "", description, checked, focused)
+}
+
+/// `choice` with a short green tag after the label, such as "Recommended".
+pub(in crate::app) fn tagged_choice(
+    ui: &mut egui::Ui,
+    number: usize,
+    label: &str,
+    tag: &str,
     description: &str,
     checked: bool,
     focused: bool,
@@ -92,6 +105,15 @@ pub(super) fn choice(
     );
     let pos = rect.min + egui::vec2(39.0, 8.0);
     let detail_pos = pos + egui::vec2(0.0, title.size().y + 3.0);
+    if !tag.is_empty() {
+        ui.painter().text(
+            pos + egui::vec2(title.size().x + 7.0, title.size().y / 2.0),
+            egui::Align2::LEFT_CENTER,
+            tag,
+            FontId::proportional(11.0),
+            colors.green,
+        );
+    }
     ui.painter().galley(pos, title, colors.text);
     if !description.is_empty() {
         ui.painter().galley(detail_pos, detail, colors.muted);
@@ -113,12 +135,13 @@ pub(super) fn choice(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-pub(super) fn inline_custom_input(
+pub(in crate::app) fn inline_custom_input(
     ui: &mut egui::Ui,
     draft: &mut String,
     id: egui::Id,
     width: f32,
     focus: bool,
+    hint: &str,
 ) -> egui::Response {
     let colors = theme::palette(ui.ctx());
     let focused = focus || ui.memory(|m| m.has_focus(id));
@@ -146,9 +169,7 @@ pub(super) fn inline_custom_input(
                     .desired_width(f32::INFINITY)
                     .font(FontId::proportional(12.5))
                     .char_limit(4000)
-                    .hint_text(
-                        RichText::new("Or type your own answer and press Enter…").color(colors.dim),
-                    ),
+                    .hint_text(RichText::new(hint).color(colors.dim)),
             );
             if focus {
                 response.request_focus();

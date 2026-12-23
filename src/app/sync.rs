@@ -1027,6 +1027,7 @@ impl Pui {
         self.state.permission_cost.to_bits().hash(&mut hash);
         self.state.compaction_settings_error.hash(&mut hash);
         self.state.compact_percent.hash(&mut hash);
+        self.state.compact_tokens.hash(&mut hash);
         self.state.cost.to_bits().hash(&mut hash);
         self.state.context_tokens.map(f64::to_bits).hash(&mut hash);
         self.state.context_window.to_bits().hash(&mut hash);
@@ -1514,6 +1515,7 @@ impl Pui {
                 self.prefs.settings.delivery = settings.delivery;
                 self.prefs.settings.permission_classifier = settings.permission_classifier;
                 self.prefs.settings.compact_percent = settings.compact_percent;
+                self.prefs.settings.compact_limits = settings.compact_limits;
                 self.prefs.settings.keep_recent_tokens = settings.keep_recent_tokens;
                 if before.payload() != self.prefs.settings.payload() {
                     self.apply_settings();

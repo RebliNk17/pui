@@ -3,7 +3,7 @@ use super::*;
 
 const TITLE: &str = "Pui questions";
 
-mod components;
+pub(super) mod components;
 pub(super) mod designs;
 
 #[derive(Clone, Deserialize)]
@@ -465,6 +465,7 @@ impl View {
                         edit_id,
                         input_w,
                         self.editing && self.focus && keyboard,
+                        "Or type your own answer and press Enter…",
                     );
                     if edit.gained_focus() {
                         self.editing = true;

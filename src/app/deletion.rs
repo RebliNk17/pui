@@ -716,6 +716,7 @@ impl Pui {
             self.connected = false;
             self.loading_chat = false;
             self.bypass_pending = None;
+            self.autocompact = None;
             self.worker_upgrade_pending = None;
             self.output_revision = u64::MAX;
         }

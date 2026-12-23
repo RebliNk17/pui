@@ -42,6 +42,7 @@ const ROWS: &[(&str, &str, &str, &str)] = &[
     ("Send shortcuts", "General", "Messages", "enter shift new line steer queue"),
     ("Inline text auto-complete", "General", "Messages", "autocomplete ghost text suggestions tab"),
     ("Auto compact at", "General", "Context", "autocompact summarizing tokens threshold percentage compaction"),
+    ("Token limits", "General", "Context", "autocompact auto compact clear limits model chat"),
     ("Keep recent context", "General", "Context", "tokens summarize retention compaction"),
     ("Auto-archive inactive chats", "General", "Sessions", "auto archive stale days 30"),
     ("Dynamic workflows", "General", "Ultracode & Workflows", "multi-agent phases parallel background"),

@@ -7,6 +7,7 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Added
 
+- **`/autocompact`:** set the token limit where chats auto-compact, from 100k to 10m. Pick 250k, 400k (recommended), 600k, 800k or your own value, then choose which models and chats it covers. Clear limits in Settings → General.
 - **Software Factory overhaul:** a dedicated New task page with Markdown editing, a single-list queue, icon actions, and decisions beside their notes. Share a signed-in page with a review worker, continue from evidence you accept, answer worker questions in place, and retry without losing work. See `docs/software-factory-overhaul.md`.
 - **Read-only worker browser inspection:** approve an exact page for a local worker, including an active Factory stage, to read. Sign in yourself if needed; the worker cannot interact with the page or read other tabs.
 

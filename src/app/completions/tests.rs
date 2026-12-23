@@ -109,7 +109,8 @@ fn tokens_are_cursor_aware_unicode_safe_and_ignore_email_and_prose_slashes() {
             start: 3,
             end: 14,
             query: "src/".into(),
-            file: true
+            file: true,
+            value: false
         })
     );
     assert_eq!(token("/mod", 4).unwrap().query, "mod");
