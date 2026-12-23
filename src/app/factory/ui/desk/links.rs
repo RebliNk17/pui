@@ -307,7 +307,7 @@ impl Pui {
             }
         };
         match outcome {
-            Some(Ok(())) => self.factory.notice = Some("Task connections updated.".into()),
+            Some(Ok(())) => {}
             Some(Err(e)) => self.factory.error = Some(e),
             None => self.factory.desk.link_edit = Some(edit),
         }

@@ -1289,10 +1289,7 @@ impl Pui {
                         summary.deleted,
                         group.parent_cwd.display()
                     );
-                    group.last_notice = Some(msg.clone());
-                    if self.agents.active == parent_id {
-                        self.state.notice = Some(msg);
-                    }
+                    group.last_notice = Some(msg);
                     self.changes.invalidate();
                     self.refresh_workspace();
                 }

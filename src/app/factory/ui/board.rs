@@ -118,9 +118,6 @@ pub(super) fn intent_removable(intent: &Intent) -> bool {
 /// `None` means the runner reported the outcome itself (error or held draft).
 pub(super) fn launch_outcome(status: Option<IntentStatus>) -> Option<&'static str> {
     match status? {
-        IntentStatus::Running | IntentStatus::NeedsHuman => {
-            Some("Intent launched in Software Factory.")
-        }
         IntentStatus::Queued => Some("Intent queued. It starts when a lane is free."),
         _ => None,
     }
@@ -421,7 +418,6 @@ impl Pui {
                     Some(id.clone()),
                     None,
                 );
-                self.factory.notice = Some(format!("Removed \u{201c}{title}\u{201d}."));
                 self.factory.persist();
                 if has_files
                     && self.factory.storage_blocked().is_none()

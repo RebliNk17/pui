@@ -623,3 +623,55 @@ fn auto_archive_defaults_to_30_days_and_spares_pinned_active_and_unarchived_chat
             .is_some_and(|m| m.archived)
     );
 }
+
+#[test]
+fn settings_search_icon_and_text_share_the_center_of_the_box() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut view = View::default();
+    sidebar_frame(&ctx, &mut view, 800.0, vec![]);
+    let frame = sidebar_frame(&ctx, &mut view, 800.0, vec![]);
+    let hint = visible_label(&frame, "Search settings").unwrap();
+    let icon = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings-search-icon")))
+        .unwrap();
+    let field = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.rect.contains_rect(icon) && r.rect.height() < 40.0 => {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!((icon.center().y - field.center().y).abs() <= 0.6);
+    assert!((hint.center().y - field.center().y).abs() <= 1.0);
+    assert!((field.height() - theme::CONTROL_HEIGHT).abs() <= 1.0);
+    let row = visible_label(&frame, Page::General.title()).unwrap();
+    assert!((hint.left() - row.left()).abs() <= 1.0, "{hint:?} {row:?}");
+    let widest = frame
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.rect.contains_rect(row) && r.rect.height() < 40.0 => {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .next()
+        .unwrap();
+    assert!((field.left() - widest.left()).abs() <= 1.0);
+    assert!(
+        (field.right() - widest.right()).abs() <= 1.0,
+        "{field:?} {widest:?}"
+    );
+    sidebar_click(&ctx, &mut view, 800.0, icon);
+    sidebar_frame(
+        &ctx,
+        &mut view,
+        800.0,
+        vec![egui::Event::Text("key".into())],
+    );
+    assert_eq!(view.search, "key", "the icon focuses the field");
+}

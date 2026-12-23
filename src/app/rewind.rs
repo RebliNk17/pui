@@ -1139,14 +1139,12 @@ impl Pui {
 
         self.undo_rewind = None;
         self.state.error = None;
-        self.state.notice = Some(
-            match undo.mode {
-                Mode::Messages => "Rewind undone. Previous conversation and draft restored.",
-                Mode::Both => "Rewind undone. Previous conversation, files and draft restored.",
-                Mode::Code => "Rewind undone. Previous workspace files restored.",
-            }
-            .into(),
-        );
+        self.state.notice = match undo.mode {
+            Mode::Messages => None,
+            Mode::Both => Some("Rewind undone. Previous conversation, files and draft restored."),
+            Mode::Code => Some("Rewind undone. Previous workspace files restored."),
+        }
+        .map(Into::into);
         self.refresh_workspace();
         self.refresh_sessions();
         true

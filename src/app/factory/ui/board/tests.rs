@@ -94,11 +94,8 @@ fn admitted_queued_intents_do_not_offer_a_duplicate_launch() {
 
 #[test]
 fn launch_notice_follows_the_runner_outcome() {
-    assert!(
-        launch_outcome(Some(IntentStatus::Running))
-            .unwrap()
-            .contains("launched")
-    );
+    // The task list already shows a started run.
+    assert_eq!(launch_outcome(Some(IntentStatus::Running)), None);
     assert!(
         launch_outcome(Some(IntentStatus::Queued))
             .unwrap()

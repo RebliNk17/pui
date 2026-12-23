@@ -17,7 +17,8 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Changed
 
-- Editing an earlier message no longer shows a "Prompt ready to edit" notice when no files changed.
+- **Fewer notices:** Pui no longer pops up a message for something already visible on screen, such as an edited prompt, a deleted chat or a started Factory task. Errors still appear.
+- **Settings search** has a magnifier and centered text.
 - Session details cards open with an icon instead of a "View" or "Open" button.
 - **Usage popup:** the LiteLLM budget now shows when it will run out at your recent pace, a suggested daily spend, a daily chart and your top models, with the rest one click away. Hover the chart for requests per day and the budget bar for the all-time total. It updates when opened, so the refresh button is gone; **Retry** appears if an update fails.
 - **Settings** moved from the bottom of the sidebar into the menu, and Software Factory is marked as beta.
@@ -31,6 +32,8 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 ### Fixed
 
 - The usage popup no longer scrolls when the window has room for all of it.
+- Finished background helpers and Factory workers no longer appear as chats after a restart, and leftover ones are removed.
+- Every saved chat has the same menu, with Rename, Move to project, Archive and keyboard shortcuts.
 - Queued messages are visible again when the queue is open.
 - Search results no longer show above, or open through, the section header while scrolling.
 - **Bypass** no longer blocks commands that look like a scan of your home folder. In other modes that check is no longer labelled Auto, and it no longer mistakes `~` inside `awk` programs for the home folder.

@@ -584,6 +584,15 @@ impl Pui {
         }
     }
     pub(super) fn restore_agents(&mut self) {
+        // Background history is keyed by agent ID; a new agent must not reuse one.
+        let helpers: Vec<_> = self
+            .prefs
+            .saved_background_tasks
+            .agents
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        self.reserve_composer_agent_ids(&helpers);
         // Restoration is bounded independently of retention. Reserve every saved
         // numeric identity so a new worker cannot replace an unloaded record.
         self.agents.next = self.agents.next.max(

@@ -339,7 +339,9 @@ impl Pui {
         let hn_cur = self.power_tools.hook_notice.clone();
         if hn_cur != self.toasts.seen_hook_notice {
             self.toasts.seen_hook_notice = hn_cur.clone();
-            if let Some(msg) = hn_cur {
+            // The Hooks page already shows its own notice.
+            let shown = self.settings_open && self.settings_view.location() == "Hooks";
+            if let Some(msg) = hn_cur.filter(|_| !shown) {
                 let (title, detail) = split_title_detail(&msg);
                 self.toasts.push(
                     ToastKind::Info,
@@ -355,10 +357,12 @@ impl Pui {
                     .retain(|t| t.source != ToastSource::HookNotice);
             }
         }
+        // Likewise for Marketplace.
+        let shown = self.settings_open && self.settings_view.location() == "Marketplace";
         let mn_cur = self.power_tools.marketplace_notice.clone();
         if mn_cur != self.toasts.seen_marketplace_notice {
             self.toasts.seen_marketplace_notice = mn_cur.clone();
-            if let Some(msg) = mn_cur {
+            if let Some(msg) = mn_cur.filter(|_| !shown) {
                 let (title, detail) = split_title_detail(&msg);
                 self.toasts.push(
                     ToastKind::Success,
@@ -377,7 +381,7 @@ impl Pui {
         let me_cur = self.power_tools.marketplace_error.clone();
         if me_cur != self.toasts.seen_marketplace_error {
             self.toasts.seen_marketplace_error = me_cur.clone();
-            if let Some(msg) = me_cur {
+            if let Some(msg) = me_cur.filter(|_| !shown) {
                 let (title, detail) = split_title_detail(&msg);
                 self.toasts.push(
                     ToastKind::Error,

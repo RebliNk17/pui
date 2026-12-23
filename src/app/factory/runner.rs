@@ -206,12 +206,8 @@ impl Pui {
             None,
         ) {
             Ok(aid) => {
-                self.factory.draft.refining_agent = Some(aid.clone());
+                self.factory.draft.refining_agent = Some(aid);
                 self.start_waiting_agents();
-                self.factory.notice = Some(format!(
-                    "AI intent refiner: {}",
-                    self.factory_worker_live_status(&aid)
-                ));
             }
             Err(err) => {
                 self.factory.draft.error = Some(format!("Could not start AI refiner: {err}"));
@@ -294,7 +290,6 @@ impl Pui {
             if self.owns_factory_worker(&aid, &FactoryWorkerOwner::Refiner) {
                 self.stop_agent_tree(&aid);
             }
-            self.factory.notice = Some("Cancelled AI intent structuring.".into());
         }
     }
 
@@ -541,7 +536,6 @@ impl Pui {
         {
             Some(IntentStatus::Running | IntentStatus::NeedsHuman) => {
                 self.factory.tab = FactoryTab::Floor;
-                self.factory.notice = Some(format!("Started a Factory run for {}.", ticket.key));
             }
             Some(IntentStatus::Queued) => {
                 self.factory.notice = Some(format!(

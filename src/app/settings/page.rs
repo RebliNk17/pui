@@ -384,11 +384,55 @@ impl View {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let colors = theme::palette(ui.ctx());
-        let search = ui.add(
-            theme::text_field(&mut self.search, "Search settings")
-                .id_salt("settings-search")
-                .desired_width(ui.available_width()),
-        );
+        let search_id = ui.make_persistent_id("settings-search");
+        let focused = ui.memory(|m| m.has_focus(search_id));
+        let search = egui::Frame::new()
+            .fill(colors.bg)
+            .stroke(Stroke::new(
+                1.0,
+                if focused {
+                    colors.accent
+                } else {
+                    colors.border
+                },
+            ))
+            .corner_radius(7)
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    // The frame's 1px border adds the rest.
+                    Vec2::new(ui.available_width(), theme::CONTROL_HEIGHT - 2.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(ui.available_width());
+                        // Icon and text line up with the page rows below.
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(7.5);
+                        let (icon, click) =
+                            ui.allocate_exact_size(Vec2::splat(13.0), Sense::click());
+                        icons::draw(ui, icon, Icon::Search, colors.muted);
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new("settings-search-icon"), icon)
+                        });
+                        ui.add_space(12.5);
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .id(search_id)
+                                .frame(false)
+                                .hint_text(RichText::new("Search settings").color(colors.dim))
+                                .font(FontId::proportional(12.0))
+                                .margin(egui::Margin::ZERO)
+                                .desired_width((ui.available_width() - 8.0).max(24.0)),
+                        );
+                        if click.clicked() {
+                            edit.request_focus();
+                        }
+                        edit
+                    },
+                )
+                .inner
+            })
+            .inner;
         let query = self.search.trim().to_lowercase();
         if !self.page.matches(&query)
             && let Some(page) = Page::all().find(|p| p.matches(&query))
