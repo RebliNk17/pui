@@ -450,6 +450,12 @@ impl Pui {
                     Command::Automation,
                     state.automation,
                 ),
+                (
+                    "Settings",
+                    Icon::Settings,
+                    Command::Settings,
+                    self.settings_open,
+                ),
             ] {
                 if command == Command::Automation && !self.prefs.sidebar_view.scheduled {
                     continue;
@@ -467,15 +473,19 @@ impl Pui {
                 } else {
                     colors.muted
                 };
-                icons::draw(
-                    ui,
-                    egui::Rect::from_center_size(
-                        rect.left_center() + egui::vec2(16.0, 0.0),
-                        Vec2::splat(16.0),
-                    ),
-                    icon,
-                    color,
+                let icon_rect = egui::Rect::from_center_size(
+                    rect.left_center() + egui::vec2(16.0, 0.0),
+                    Vec2::splat(16.0),
                 );
+                icons::draw(ui, icon_rect, icon, color);
+                if command == Command::Factory {
+                    let around = if highlighted {
+                        colors.hover
+                    } else {
+                        colors.sidebar
+                    };
+                    theme::beta_tag(ui.painter(), icon_rect, around);
+                }
                 let badge = if command == Command::Automation && active_tasks > 0 {
                     Some((
                         ui.painter().layout_no_wrap(
@@ -534,11 +544,18 @@ impl Pui {
                 response.widget_info(|| {
                     let label = if command == Command::Automation && active_tasks > 0 {
                         format!("{label}, {active_tasks} active")
+                    } else if command == Command::Factory {
+                        format!("{label}, beta")
                     } else {
                         label.into()
                     };
                     egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
                 });
+                let response = match command {
+                    Command::Factory => response.on_hover_text("Software Factory is in beta"),
+                    Command::Settings => response.on_hover_text("Settings · ⌘,"),
+                    _ => response,
+                };
                 if response
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()

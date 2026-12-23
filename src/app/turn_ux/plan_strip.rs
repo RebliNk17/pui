@@ -103,8 +103,9 @@ pub(super) fn prepare(
     chat: &str,
     panel: egui::Id,
     available: f32,
+    queue: f32,
 ) {
-    let height = plan.map_or(0.0, |plan| advance(ctx, plan, chat, available));
+    let height = queue + plan.map_or(0.0, |plan| advance(ctx, plan, chat, available));
     let last_id = egui::Id::new("turn-plan-last-height");
     let last = ctx.data(|d| d.get_temp::<f32>(last_id)).unwrap_or(height);
     ctx.data_mut(|d| d.insert_temp(last_id, height));

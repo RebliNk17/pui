@@ -665,6 +665,8 @@ impl Pui {
             let viewport_left = ui.cursor().left();
             let viewport_width = ui.available_width();
             let mut sticky_group: Option<&'static str> = None;
+            // The default 3pt clip margin lets rows show above the sticky header.
+            ui.visuals_mut().clip_rect_margin = 0.0;
             egui::ScrollArea::vertical()
                 .id_salt("spotlight-results")
                 .max_height(max_height)
@@ -746,7 +748,15 @@ impl Pui {
                     egui::pos2(viewport_left, viewport_top),
                     Vec2::new(viewport_width, 24.0),
                 );
+                // Cover the rows underneath for clicks as well as paint.
+                ui.interact(
+                    sticky_rect,
+                    ui.id().with("spotlight-sticky-header"),
+                    Sense::click(),
+                );
                 ui.painter().rect_filled(sticky_rect, 0, colors.sidebar);
+                #[cfg(test)]
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("spotlight-sticky"), sticky_rect));
                 ui.painter().line_segment(
                     [sticky_rect.left_bottom(), sticky_rect.right_bottom()],
                     Stroke::new(1.0, colors.border),
