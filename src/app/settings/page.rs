@@ -556,53 +556,83 @@ pub(in crate::app) fn row(
     description: &str,
     body: impl FnOnce(&mut egui::Ui),
 ) {
+    settings_row(
+        ui,
+        title,
+        description,
+        egui::Margin::symmetric(18, 16),
+        None,
+        body,
+    );
+}
+
+pub(in crate::app) fn compact_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    settings_row(
+        ui,
+        title,
+        "",
+        egui::Margin::symmetric(0, 4),
+        Some(40.),
+        body,
+    );
+}
+
+fn settings_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    padding: egui::Margin,
+    control_width: Option<f32>,
+    body: impl FnOnce(&mut egui::Ui),
+) {
     let colors = crate::theme::palette(ui.ctx());
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(18, 16))
-        .show(ui, |ui| {
-            let width = ui.available_width();
-            let controls = (width * 0.40).clamp(180.0, 260.0);
-            // Pin both columns to the card's edges. A horizontal auto-sized
-            // child shrinks to its label and makes the control drift per row.
-            let origin = ui.cursor().min;
-            let label_width = (width - controls - 18.0).max(80.0);
-            let mut labels = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt((title, "label"))
-                    .max_rect(egui::Rect::from_min_size(
-                        origin,
-                        Vec2::new(label_width, 30.0),
-                    ))
-                    .layout(Layout::top_down(Align::LEFT)),
-            );
-            labels.set_width(label_width);
-            labels.spacing_mut().item_spacing.y = 4.0;
-            labels.add(egui::Label::new(RichText::new(title).size(13.0).color(colors.text)).wrap());
-            if !description.is_empty() {
-                labels.add(
-                    egui::Label::new(RichText::new(description).size(11.5).color(colors.muted))
-                        .wrap(),
-                );
-            }
-            let height = labels.min_rect().height().max(theme::CONTROL_HEIGHT);
-            let mut right = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt((title, "control"))
-                    .max_rect(egui::Rect::from_min_size(
-                        origin + egui::vec2(width - controls, 0.0),
-                        Vec2::new(controls, height),
-                    ))
-                    .layout(Layout::right_to_left(Align::Center)),
-            );
-            body(&mut right);
-            ui.allocate_rect(
-                egui::Rect::from_min_size(
+    egui::Frame::new().inner_margin(padding).show(ui, |ui| {
+        let width = ui.available_width();
+        let controls = control_width.unwrap_or_else(|| (width * 0.40).clamp(180.0, 260.0));
+        // Pin both columns to the card's edges. A horizontal auto-sized
+        // child shrinks to its label and makes the control drift per row.
+        let origin = ui.cursor().min;
+        let label_width = (width - controls - 18.0).max(80.0);
+        let mut labels = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt((title, "label"))
+                .max_rect(egui::Rect::from_min_size(
                     origin,
-                    Vec2::new(width, height.max(right.min_rect().height())),
-                ),
-                Sense::hover(),
+                    Vec2::new(label_width, 30.0),
+                ))
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        labels.set_width(label_width);
+        labels.spacing_mut().item_spacing.y = 4.0;
+        labels.add(egui::Label::new(RichText::new(title).size(13.0).color(colors.text)).wrap());
+        if !description.is_empty() {
+            labels.add(
+                egui::Label::new(RichText::new(description).size(11.5).color(colors.muted)).wrap(),
             );
-        });
+        }
+        let height = labels.min_rect().height().max(theme::CONTROL_HEIGHT);
+        let mut right = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt((title, "control"))
+                .max_rect(egui::Rect::from_min_size(
+                    origin + egui::vec2(width - controls, 0.0),
+                    Vec2::new(controls, height),
+                ))
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        body(&mut right);
+        ui.allocate_rect(
+            egui::Rect::from_min_size(
+                origin,
+                Vec2::new(width, height.max(right.min_rect().height())),
+            ),
+            Sense::hover(),
+        );
+    });
 }
 pub(in crate::app) fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) {
     let colors = theme::palette(ui.ctx());

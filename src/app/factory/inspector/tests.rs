@@ -80,7 +80,10 @@ fn frame(
             events,
             ..Default::default()
         },
-        |ctx| app.factory_panel(ctx),
+        |ctx| {
+            app.top_bar(ctx);
+            app.factory_panel(ctx);
+        },
     );
     let mut found = Vec::new();
     for s in &out.shapes {
@@ -102,6 +105,10 @@ fn click(ctx: &egui::Context, app: &mut Pui, label: &str) -> Vec<(String, egui::
         })
         .1
         .center();
+    click_at(ctx, app, pos)
+}
+
+fn click_at(ctx: &egui::Context, app: &mut Pui, pos: egui::Pos2) -> Vec<(String, egui::Rect)> {
     let button = |pressed| egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
@@ -421,7 +428,11 @@ fn chat_header_and_narrow_keyboard_back_preserve_the_task_and_factories_draft() 
     theme::install(&ctx);
     let (_, aid) = stage_run(&mut app);
     let root = app.agents.active.clone();
-    let shown = click(&ctx, &mut app, "Orchestrator");
+    frame(&ctx, &mut app, vec![]);
+    let rect = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("factory-toolbar", "Orchestrator"))))
+        .unwrap();
+    let shown = click_at(&ctx, &mut app, rect.center());
     assert!(has(&shown, "Factory orchestrator"));
     assert!(
         ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("factory-step-inspect-rect")))
@@ -467,7 +478,8 @@ fn chat_header_and_narrow_keyboard_back_preserve_the_task_and_factories_draft() 
             modifiers: egui::Modifiers::NONE,
         }],
     );
-    assert!(app.factory.inspector.is_none() && has(&shown, "Software Factory"));
+    assert!(app.factory.inspector.is_none() && !has(&shown, "Worker output"));
+    assert!(has(&shown, "Tasks") || has(&shown, "Webhook retries"));
     assert_eq!(app.factory.desk.selected, task);
     assert_eq!(app.factory.draft.title, "untouched");
     assert_eq!(app.agents.active, root);

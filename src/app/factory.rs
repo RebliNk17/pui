@@ -35,6 +35,12 @@ pub(in crate::app) enum FactoryTab {
     DemoTools,
 }
 
+impl FactoryTab {
+    pub(super) fn is_handbook(self) -> bool {
+        !matches!(self, Self::Floor | Self::Queue)
+    }
+}
+
 #[cfg(test)]
 impl FactoryTab {
     pub const ALL: [Self; 7] = [

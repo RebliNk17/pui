@@ -51,6 +51,8 @@ pub enum Icon {
     Play,
     Quote,
     Pin,
+    Message,
+    More,
     Agents,
     Trash,
     Box,
@@ -483,6 +485,26 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
             line((-7.0, 0.0), (-3.0, 5.0));
             line((3.0, -5.0), (7.0, 0.0));
             line((7.0, 0.0), (3.0, 5.0));
+        }
+        Icon::Message => {
+            let points = [
+                (-6., -5.),
+                (6., -5.),
+                (6., 3.),
+                (0., 3.),
+                (-4., 6.),
+                (-4., 3.),
+                (-6., 3.),
+                (-6., -5.),
+            ];
+            for edge in points.windows(2) {
+                line(edge[0], edge[1]);
+            }
+        }
+        Icon::More => {
+            for x in [-4., 0., 4.] {
+                p.circle_filled(pt(x, 0.), 0.95 * scale, color);
+            }
         }
         Icon::Quote => {
             // Two filled quotation marks: a round head with a short curved tail.

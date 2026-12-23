@@ -16,7 +16,10 @@ fn frame(
             events,
             ..Default::default()
         },
-        |ctx| app.factory_panel(ctx),
+        |ctx| {
+            app.top_bar(ctx);
+            app.factory_panel(ctx);
+        },
     )
 }
 fn app(ctx: &egui::Context) -> Pui {
@@ -61,6 +64,13 @@ fn choose(ctx: &egui::Context, p: &mut Pui, w: f32, title: &str) {
     let pos = text(&out, title).unwrap_or_else(|| panic!("missing control {title}"));
     click(ctx, p, w, pos);
 }
+fn choose_toolbar(ctx: &egui::Context, app: &mut Pui, width: f32, label: &'static str) {
+    frame(ctx, app, width, vec![]);
+    let rect = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("factory-toolbar", label))))
+        .expect("available icon action");
+    click(ctx, app, width, rect.center());
+}
 fn key(k: egui::Key) -> egui::Event {
     egui::Event::Key {
         key: k,
@@ -72,12 +82,85 @@ fn key(k: egui::Key) -> egui::Event {
 }
 
 #[test]
+fn factory_settings_pane_keeps_one_breadcrumb_and_restores_the_underlying_page() {
+    for width in [1440., 390.] {
+        let ctx = egui::Context::default();
+        let mut p = app(&ctx);
+        p.factory.tab = FactoryTab::Queue;
+        p.factory.draft.open = true;
+        p.factory.draft.title = "Keep the draft title".into();
+        choose_toolbar(&ctx, &mut p, width, "Factory settings");
+        let out = frame(&ctx, &mut p, width, vec![]);
+        assert_eq!(p.factory.tab, FactoryTab::Context);
+        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Software Factory")).count(), 1);
+        assert!(text(&out, "Factory only").is_none());
+        assert!(text(&out, "SOFTWARE FACTORY / HANDBOOK").is_none());
+        assert!(
+            text(&out, "Orchestrator").is_none(),
+            "toolbar uses icons only"
+        );
+        assert_eq!(text(&out, "Intent editor").is_some(), width > 920.);
+        frame(&ctx, &mut p, width, vec![key(egui::Key::Escape)]);
+        assert_eq!(p.factory.tab, FactoryTab::Queue);
+        assert_eq!(p.factory.draft.title, "Keep the draft title");
+        assert!(p.factory.draft.open);
+    }
+}
+
+#[test]
+fn run_rules_dropdowns_align_and_keep_review_confirmation() {
+    for (width, mode) in [(1400., theme::Theme::Dark), (390., theme::Theme::Light)] {
+        let ctx = egui::Context::default();
+        let mut p = app(&ctx);
+        mode.apply(&ctx);
+        p.factory.tab = FactoryTab::Governance;
+        let out = frame(&ctx, &mut p, width, vec![]);
+        let policy = text(&out, "Review policy for new tasks").unwrap();
+        let lanes = text(&out, "Tasks at once").unwrap();
+        let retry = text(&out, "Retry limit per task").unwrap();
+        assert!(retry.y > lanes.y);
+        if width > 920. {
+            assert!(
+                policy.x > width * 0.5,
+                "settings opens in the trailing pane"
+            );
+            assert!((policy.y - lanes.y).abs() < 2. && lanes.x > policy.x);
+        } else {
+            assert!(lanes.y > policy.y && lanes.x < width);
+        }
+        let active_recovery = |label| {
+            ctx.data(|data| {
+                data.get_temp::<(egui::Rect, bool)>(egui::Id::new(("settings-toggle-rect", label)))
+            })
+            .unwrap()
+            .0
+        };
+        let disconnect = active_recovery("Restart a disconnected worker");
+        let relaunch = active_recovery("Resume eligible tasks on relaunch");
+        assert_eq!(disconnect.center().x, relaunch.center().x);
+        assert!(disconnect.right() < width && disconnect.center().x > width * 0.65);
+        choose(&ctx, &mut p, width, "Gate on Release");
+        choose(&ctx, &mut p, width, "Autonomous");
+        assert!(board::pending_confirm(&ctx).is_some());
+        assert_eq!(
+            p.factory.store.policy.default_autonomy,
+            AutonomyMode::GateOnRelease
+        );
+        frame(&ctx, &mut p, width, vec![key(egui::Key::Escape)]);
+        assert_eq!(
+            p.factory.store.policy.default_autonomy,
+            AutonomyMode::GateOnRelease
+        );
+    }
+}
+
+#[test]
 fn chapters_and_keyboard_switch_are_scoped_and_guarded_in_dark_and_narrow_light() {
     for (width, mode) in [(1200., theme::Theme::Dark), (390., theme::Theme::Light)] {
         let ctx = egui::Context::default();
         let mut app = app(&ctx);
         mode.apply(&ctx);
-        choose(&ctx, &mut app, width, "Factory settings");
+        choose_toolbar(&ctx, &mut app, width, "Factory settings");
         for (tab, label, _) in CHAPTERS {
             if app.factory.tab != tab {
                 choose(&ctx, &mut app, width, label);
@@ -140,7 +223,7 @@ fn chapters_and_keyboard_switch_are_scoped_and_guarded_in_dark_and_narrow_light(
         choose(&ctx, &mut app, width, "Apply setting");
         assert!(app.factory.store.policy.auto_restart_readonly_worker);
         assert_eq!(app.factory.store.audit.len(), audit + 1);
-        choose(&ctx, &mut app, width, "Back to tasks");
+        choose_toolbar(&ctx, &mut app, width, "Close Factory settings");
         assert_eq!(app.factory.tab, FactoryTab::Floor);
         assert!(!app.settings_open);
     }

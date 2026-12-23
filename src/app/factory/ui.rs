@@ -560,67 +560,68 @@ impl Pui {
             });
             return;
         }
-        self.prepare_factory_conversation(ctx);
-        let overlay = self.factory_conversation_is_overlay(ctx);
         let width = ctx.available_rect().width();
-        if !self.factory_conversation_full_width(ctx) {
-            egui::TopBottomPanel::top("factory-masthead")
-                .exact_height(54.)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(colors.bg)
-                        .inner_margin(egui::Margin::symmetric(24, 0)),
-                )
-                .show(ctx, |ui| {
-                    let rect = ui.available_rect_before_wrap();
-                    if overlay {
-                        ui.disable();
-                        ui.set_opacity(1.);
-                    }
-                    self.factory_header(ui);
-                    let edge = rect.bottom() - 1.;
-                    let span = ui.max_rect().expand2(Vec2::new(24., 0.));
-                    ui.painter()
-                        .hline(span.x_range(), edge, Stroke::new(1., colors.border));
-                });
-        }
-        if self.factory_conversation_panel(ctx, width) {
-            return;
-        }
-        let desk_rect = ctx.available_rect();
         let now = crate::factory::now_secs();
         let metrics =
             telemetry::compute_metrics(&self.factory.store.intents, &self.factory.store.runs, now);
+        if self.factory.tab.is_handbook()
+            && !ctx.memory(|m| m.top_modal_layer().is_some())
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.close_factory_handbook();
+        }
+        let settings_open = self.factory.tab.is_handbook();
+        if settings_open && width <= 920. {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(colors.surface))
+                .show(ctx, |ui| self.render_factory_handbook(ui, &metrics, now));
+            return;
+        }
+        if !settings_open {
+            self.prepare_factory_conversation(ctx);
+        }
+        let overlay = !settings_open && self.factory_conversation_is_overlay(ctx);
+        if !settings_open && self.factory_conversation_panel(ctx, width) {
+            return;
+        }
+        let tab = if settings_open {
+            egui::SidePanel::right("factory-settings-pane")
+                .exact_width((width * 0.48).clamp(455., 680.))
+                .resizable(false)
+                .frame(egui::Frame::NONE.fill(colors.surface))
+                .show(ctx, |ui| self.render_factory_handbook(ui, &metrics, now));
+            self.factory_handbook_background_tab()
+        } else {
+            self.factory.tab
+        };
+        let desk_rect = ctx.available_rect();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(colors.bg).inner_margin(
-                if self.factory.tab == FactoryTab::Floor && !self.factory.desk.board {
+                if tab == FactoryTab::Floor && !self.factory.desk.board {
                     egui::Margin::ZERO
                 } else {
                     egui::Margin::symmetric(24, 16)
                 },
             ))
             .show(ctx, |ui| {
-                if overlay {
+                if overlay || settings_open {
                     ui.disable();
                     ui.set_opacity(1.);
                 }
                 // Factory notices & errors render in the global floating bottom-right
                 // Sonner toast deck (`self.show_toasts`) with zero top layout shift.
-                if self.factory.tab == FactoryTab::Floor && !self.factory.desk.board {
+                if tab == FactoryTab::Floor && !self.factory.desk.board {
                     self.task_desk(ui);
                     return;
                 }
-                if !matches!(self.factory.tab, FactoryTab::Floor | FactoryTab::Queue) {
-                    self.render_factory_handbook(ui, &metrics, now);
-                    return;
-                }
                 egui::ScrollArea::vertical()
-                    .id_salt(("factory-scroll", self.factory.tab))
+                    .id_salt(("factory-scroll", tab))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        match self.factory.tab {
+                        match tab {
                             FactoryTab::Floor => self.render_factory_floor(ui, &metrics),
                             FactoryTab::Queue => self.render_factory_queue(ui),
                             _ => unreachable!("Handbook rendered above"),
@@ -800,7 +801,9 @@ impl Pui {
 
         // Jira Backlog Board (preserved below pipeline)
         self.render_factory_jira_board(ui);
-        self.render_factory_confirm(ui.ctx());
+        if ui.is_enabled() {
+            self.render_factory_confirm(ui.ctx());
+        }
     }
 
     fn render_factory_kanban_board(&mut self, ui: &mut egui::Ui) {
@@ -950,7 +953,7 @@ impl Pui {
         } else if let Some(cap) = configure_cap {
             self.factory.selected_capability = cap;
             self.factory.handbook.open_stage = true;
-            self.factory.tab = FactoryTab::Context;
+            self.open_factory_handbook(FactoryTab::Context);
         }
     }
 
@@ -2277,7 +2280,9 @@ impl Pui {
                 .size(12.0)
                 .color(colors.muted),
             );
-            self.render_factory_confirm(ui.ctx());
+            if ui.is_enabled() {
+                self.render_factory_confirm(ui.ctx());
+            }
             return;
         }
 
@@ -2408,7 +2413,9 @@ impl Pui {
         if let Some((id, title)) = delete_id {
             request_confirm(ui.ctx(), FactoryConfirm::RemoveIntent { id, title });
         }
-        self.render_factory_confirm(ui.ctx());
+        if ui.is_enabled() {
+            self.render_factory_confirm(ui.ctx());
+        }
     }
 
     fn factory_context_repo(&self) -> PathBuf {
@@ -3204,48 +3211,52 @@ impl Pui {
     fn render_factory_governance(&mut self, ui: &mut egui::Ui) {
         let colors = theme::palette(ui.ctx());
         let mut changed = false;
-        ui.strong("Review & capacity");
-        ui.label("Review policy for new tasks");
-        ui.horizontal_wrapped(|ui| {
-            for mode in AutonomyMode::ALL {
-                if action_pill(
+        handbook::handbook_card(ui, "Review & capacity", |ui| {
+            let review = |ui: &mut egui::Ui| {
+                handbook::handbook_choice(
                     ui,
-                    mode.label(),
-                    colors.accent,
-                    self.factory.store.policy.default_autonomy == mode,
-                    true,
+                    "Review policy for new tasks",
+                    self.factory.store.policy.default_autonomy,
+                    AutonomyMode::ALL,
+                    |mode| mode.label().to_owned(),
                 )
-                .on_hover_text(mode.summary())
-                .clicked()
-                {
-                    self.request_setting(ui.ctx(), handbook::Change::Review(mode));
-                }
+            };
+            let lanes = |ui: &mut egui::Ui| {
+                handbook::handbook_choice(
+                    ui,
+                    "Tasks at once",
+                    self.factory.store.policy.max_concurrent_lanes,
+                    1..=6,
+                    |n| n.to_string(),
+                )
+            };
+            let (review, lanes) = if ui.available_width() >= 475. {
+                ui.columns(2, |cols| (review(&mut cols[0]), lanes(&mut cols[1])))
+            } else {
+                let left = review(ui);
+                ui.add_space(6.);
+                (left, lanes(ui))
+            };
+            if let Some(mode) = review {
+                self.request_setting(ui.ctx(), handbook::Change::Review(mode));
             }
-        });
-        ui.label("Tasks at once");
-        ui.horizontal_wrapped(|ui| {
-            for n in 1..=6 {
-                if action_pill(
-                    ui,
-                    &n.to_string(),
-                    colors.accent,
-                    self.factory.store.policy.max_concurrent_lanes == n,
-                    true,
-                )
-                .on_hover_text("Runs waiting for approval keep their lane.")
-                .clicked()
-                {
-                    self.request_setting(ui.ctx(), handbook::Change::Lanes(n));
-                }
+            if let Some(n) = lanes {
+                self.request_setting(ui.ctx(), handbook::Change::Lanes(n));
             }
         });
         self.render_handbook_recovery(ui);
-        ui.collapsing("Safeguards & stage access",|ui|{
-        for flag in [handbook::Flag::Protected,handbook::Flag::Findings,handbook::Flag::Critical] {self.handbook_switch(ui,flag);}
-        let p=&self.factory.store.policy;
-        ui.label(format!("Default run budget: ${:.2} · Daily limit: ${:.2} · Approval needed above {} files or {} changed lines",p.default_run_budget_usd,p.daily_budget_usd,p.max_files_changed,p.max_diff_lines));
-        // Protected Path Globs
-        egui::Frame::new()
+        handbook::handbook_disclosure(ui, "Safeguards & stage access", None, false, |ui| {
+            for flag in [
+                handbook::Flag::Protected,
+                handbook::Flag::Findings,
+                handbook::Flag::Critical,
+            ] {
+                self.handbook_switch(ui, flag);
+            }
+            let p = &self.factory.store.policy;
+            ui.label(format!("Default run budget: ${:.2} · Daily limit: ${:.2} · Approval needed above {} files or {} changed lines",p.default_run_budget_usd,p.daily_budget_usd,p.max_files_changed,p.max_diff_lines));
+            // Protected Path Globs
+            egui::Frame::new()
             .fill(colors.surface)
             .stroke(Stroke::new(1.0_f32, colors.border))
             .corner_radius(11)
@@ -3333,10 +3344,10 @@ impl Pui {
                 });
             });
 
-        ui.add_space(12.0);
+            ui.add_space(12.0);
 
-        // Per-Capability Permission Matrix
-        egui::Frame::new()
+            // Per-Capability Permission Matrix
+            egui::Frame::new()
             .fill(colors.surface)
             .stroke(Stroke::new(1.0_f32, colors.border))
             .corner_radius(11)
@@ -3354,7 +3365,7 @@ impl Pui {
                 for cap in Capability::ALL {
                     let scope = PermissionScope::required(cap);
                     let allowed = self.factory.store.policy.allows_stage(cap);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!("{:<12}", cap.label()))
                                 .size(12.0)
@@ -3381,8 +3392,7 @@ impl Pui {
                 }
             });
 
-        ui.add_space(12.0);
-
+            ui.add_space(12.0);
         });
         if changed {
             self.factory.persist();

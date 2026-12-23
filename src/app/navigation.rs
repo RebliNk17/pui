@@ -582,44 +582,51 @@ impl Pui {
     }
 
     pub(super) fn compact_view_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Views", |ui| {
-            theme::menu_controls(ui);
-            let mut selected = None;
-            for (label, page) in [
-                ("Chat", Page::Chat),
-                ("Agents board", Page::Board),
-                ("Software Factory", Page::Factory),
-                ("Scheduled tasks", Page::Scheduled),
-                ("Files", Page::Files),
-                ("Browser", Page::Browser),
-                ("Changes", Page::Changes),
-                ("Settings", Page::Settings("General".into())),
-            ] {
-                if ui.button(label).clicked() {
-                    selected = Some(page);
-                    ui.close();
-                }
-            }
-            if let Some(page) = selected {
-                let mut location = self.navigation_location();
-                location.page = page;
-                location.terminal = None;
-                location.task = None;
-                location.file_target = None;
-                self.restore_location(&location);
-            }
-            if ui.button("Terminal").clicked() {
-                self.factory.open = false;
-                self.settings_open = false;
-                self.kanban.open = false;
-                self.automation.open = false;
-                self.terminals.toggle(&self.ctx, &self.prefs.cwd, self.demo);
+        ui.menu_button("Views", |ui| self.compact_view_menu_contents(ui));
+    }
+
+    pub(super) fn compact_view_menu_icon(&mut self, ui: &mut egui::Ui) {
+        let button = icons::button(ui, Icon::Sidebar, "Views");
+        egui::Popup::menu(&button).show(|ui| self.compact_view_menu_contents(ui));
+    }
+
+    fn compact_view_menu_contents(&mut self, ui: &mut egui::Ui) {
+        theme::menu_controls(ui);
+        let mut selected = None;
+        for (label, page) in [
+            ("Chat", Page::Chat),
+            ("Agents board", Page::Board),
+            ("Software Factory", Page::Factory),
+            ("Scheduled tasks", Page::Scheduled),
+            ("Files", Page::Files),
+            ("Browser", Page::Browser),
+            ("Changes", Page::Changes),
+            ("Settings", Page::Settings("General".into())),
+        ] {
+            if ui.button(label).clicked() {
+                selected = Some(page);
                 ui.close();
             }
-            self.prefs.transcript_view.menu(ui);
-            ui.separator();
-            self.chat_panel_choices(ui);
-        });
+        }
+        if let Some(page) = selected {
+            let mut location = self.navigation_location();
+            location.page = page;
+            location.terminal = None;
+            location.task = None;
+            location.file_target = None;
+            self.restore_location(&location);
+        }
+        if ui.button("Terminal").clicked() {
+            self.factory.open = false;
+            self.settings_open = false;
+            self.kanban.open = false;
+            self.automation.open = false;
+            self.terminals.toggle(&self.ctx, &self.prefs.cwd, self.demo);
+            ui.close();
+        }
+        self.prefs.transcript_view.menu(ui);
+        ui.separator();
+        self.chat_panel_choices(ui);
     }
 
     pub(super) fn settings_navigation_header(&mut self, ctx: &egui::Context) {

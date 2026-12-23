@@ -245,10 +245,10 @@ impl Pui {
             return;
         };
         let mut new = old;
-        ui.horizontal(|ui| {
+        settings::compact_setting_row(ui, f.label(), |ui| {
             settings::toggle_switch(ui, &mut new, f.label());
-            ui.label(f.label());
         });
+        settings::page_separator(ui);
         if new != old {
             self.request_setting(ui.ctx(), Change::Toggle(f, new));
         }

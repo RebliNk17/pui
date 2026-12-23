@@ -56,6 +56,22 @@ impl Pui {
                     } else {
                         216.0
                     };
+                    if self.factory.open {
+                        // Factory actions live in the workspace titlebar, not in a
+                        // second breadcrumb/header. Keep global destinations in Views.
+                        let width = (ui.available_width() - 150.).max(24.);
+                        self.navigation_header(ui, width);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.;
+                            ui.spacing_mut().interact_size.y = 26.;
+                            notifications_button = Some(self.notifications_button(ui));
+                            self.compact_view_menu_icon(ui);
+                            ui.add_enabled_ui(self.factory.storage_blocked().is_none(), |ui| {
+                                self.factory_toolbar(ui)
+                            });
+                        });
+                        return;
+                    }
                     let width = (ui.available_width() - right_reserve).max(40.0);
                     self.navigation_header(ui, width);
                     if narrow {

@@ -170,7 +170,7 @@ impl Pui {
             self.factory.desk.select_linked_task(id);
         }
     }
-    fn factory_conversation_open(&self) -> bool {
+    pub(in crate::app) fn factory_conversation_open(&self) -> bool {
         self.factory.inspector.is_some() || self.factory.conversation.workspace
     }
     pub(in crate::app::factory) fn factory_conversation_full_width(

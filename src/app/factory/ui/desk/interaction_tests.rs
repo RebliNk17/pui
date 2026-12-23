@@ -10,7 +10,10 @@ fn frame(ctx: &egui::Context, app: &mut Pui, w: f32, events: Vec<egui::Event>) -
             events,
             ..Default::default()
         },
-        |ctx| app.factory_panel(ctx),
+        |ctx| {
+            app.top_bar(ctx);
+            app.factory_panel(ctx);
+        },
     )
 }
 fn pos(out: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
@@ -321,7 +324,10 @@ fn approved_desk_keeps_long_request_behind_a_disclosure_and_preserves_geometry_i
     );
     assert!(pos(&before, "Run steps").unwrap().y < 400.);
     assert!(pos(&before, &objective).is_none());
-    click(&ctx, &mut app, w, "Orchestrator");
+    let icon = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("factory-toolbar", "Orchestrator"))))
+        .unwrap();
+    click_at(&ctx, &mut app, w, icon.center());
     assert!(app.factory.conversation.workspace);
     frame(&ctx, &mut app, w, vec![]);
     let chat = frame(&ctx, &mut app, w, vec![]);

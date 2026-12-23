@@ -696,7 +696,7 @@ impl Pui {
             ui.label(RichText::new("Recovery").size(12.5).strong().color(c.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icons::button(ui, Icon::Settings, "Recovery settings").clicked() {
-                    self.factory.tab = FactoryTab::Governance;
+                    self.open_factory_handbook(FactoryTab::Governance);
                 }
             });
         });
