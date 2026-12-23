@@ -687,17 +687,12 @@ fn run_cloud(
         crate::remote::cloud::percent_encode_component(&remote_path),
         crate::remote::cloud::percent_encode_component(permission_mode),
     );
-    let conn = crate::remote::ws::connect_cloud_client(
-        &cfg.host,
-        cfg.port,
-        &query,
-        &cfg.token,
-        cfg.tls,
-    )
-    .map_err(|e| {
-        let scheme = if cfg.tls { "HTTPS/WSS" } else { "Tailscale" };
-        format!("Could not connect to {} over {scheme}: {e}", cfg.name)
-    })?;
+    let conn =
+        crate::remote::ws::connect_cloud_client(&cfg.host, cfg.port, &query, &cfg.token, cfg.tls)
+            .map_err(|e| {
+            let scheme = if cfg.tls { "HTTPS/WSS" } else { "Tailscale" };
+            format!("Could not connect to {} over {scheme}: {e}", cfg.name)
+        })?;
 
     let (writer, incoming, ws_handle) = conn.split();
     let reader_events = events.clone();

@@ -160,7 +160,10 @@ fn slack_session_origin_roundtrips_and_formats_clean_tooltip() {
         client: Some("pui-slack-hub".into()),
         created_at: None,
     };
-    assert_eq!(channel_origin.badge_tooltip(), "Started from Slack (#C01ENG)");
+    assert_eq!(
+        channel_origin.badge_tooltip(),
+        "Started from Slack (#C01ENG)"
+    );
 
     let bare_origin = SessionOrigin {
         platform: OriginPlatform::Slack,
@@ -709,7 +712,10 @@ fn cloud_ws_client_supports_wss_tls_handshake_frames_ping_pong_and_rejects_untru
 
         // Receive client Text frame and echo it back.
         let msg = ws::read_message(&mut tls).unwrap();
-        assert_eq!(msg, ws::WsMessage::Text(r#"{"type":"prompt","text":"hi"}"#.into()));
+        assert_eq!(
+            msg,
+            ws::WsMessage::Text(r#"{"type":"prompt","text":"hi"}"#.into())
+        );
         ws::write_text(&mut tls, r#"{"type":"echo","ok":true}"#).unwrap();
 
         // Receive client Close frame on graceful shutdown.
@@ -718,8 +724,17 @@ fn cloud_ws_client_supports_wss_tls_handshake_frames_ping_pong_and_rejects_untru
     });
 
     // 1. Untrusted self-signed cert must be rejected when extra CA is not provided.
-    let untrusted = ws::connect_cloud_client("127.0.0.1", port, "/v1/rpc?path=test", "wss-secret-token", true);
-    assert!(untrusted.is_err(), "untrusted self-signed TLS cert must fail verification");
+    let untrusted = ws::connect_cloud_client(
+        "127.0.0.1",
+        port,
+        "/v1/rpc?path=test",
+        "wss-secret-token",
+        true,
+    );
+    assert!(
+        untrusted.is_err(),
+        "untrusted self-signed TLS cert must fail verification"
+    );
 
     // 2. Trusted CA succeeds end-to-end over WSS.
     let conn = ws::connect_cloud_client_with_ca(
@@ -734,13 +749,19 @@ fn cloud_ws_client_supports_wss_tls_handshake_frames_ping_pong_and_rejects_untru
     let (writer, incoming, handle) = conn.split();
 
     let hello = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(hello, ws::WsMessage::Text(r#"{"type":"hello","tls":true}"#.into()));
+    assert_eq!(
+        hello,
+        ws::WsMessage::Text(r#"{"type":"hello","tls":true}"#.into())
+    );
 
     writer
         .send_text(r#"{"type":"prompt","text":"hi"}"#.into())
         .unwrap();
     let echo = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(echo, ws::WsMessage::Text(r#"{"type":"echo","ok":true}"#.into()));
+    assert_eq!(
+        echo,
+        ws::WsMessage::Text(r#"{"type":"echo","ok":true}"#.into())
+    );
 
     handle.close_and_join();
     srv.join().unwrap();
