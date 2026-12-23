@@ -387,13 +387,13 @@ impl Pui {
                                 .clone()
                             },
                             |card| match card {
-                                Card::Workflow if workflow_id.is_some() => Some("Open"),
+                                Card::Workflow if workflow_id.is_some() => Some("Open workflow"),
                                 Card::BackgroundTasks
                                     if active_bg_count > 0 || finished_bg_count > 0 =>
                                 {
-                                    Some("View")
+                                    Some("Open Background tasks")
                                 }
-                                Card::Pulls => Some("View"),
+                                Card::Pulls => Some("Open pull request"),
                                 _ => None,
                             },
                             crate::context::usage_fraction(&self.state),
