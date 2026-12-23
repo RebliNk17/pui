@@ -825,6 +825,31 @@ mod tests {
         );
     }
     #[test]
+    fn contents_of_any_width_never_resize_a_resizable_side_panel() {
+        for right in [false, true] {
+            for content in [120.0, 302.0, 900.0] {
+                let ctx = egui::Context::default();
+                for _ in 0..20 {
+                    let _ = ctx.run(Default::default(), |ctx| {
+                        let panel = if right {
+                            egui::SidePanel::right("any-pane")
+                        } else {
+                            egui::SidePanel::left("any-pane")
+                        };
+                        let panel = panel
+                            .resizable(true)
+                            .default_width(300.0)
+                            .width_range(220.0..=600.0)
+                            .show(ctx, |ui| {
+                                ui.allocate_exact_size(Vec2::new(content, 20.0), Sense::hover());
+                            });
+                        assert_eq!(panel.response.rect.width(), 300.0, "{right} {content}");
+                    });
+                }
+            }
+        }
+    }
+    #[test]
     fn many_cards_never_widen_a_side_panel_while_it_repaints() {
         for collapsed in [false, true] {
             let ctx = egui::Context::default();

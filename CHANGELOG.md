@@ -25,7 +25,7 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 - **Bypass** no longer asks before Agent Harbor uploads, shares or deletions. Other modes still ask.
 - **Pinned chats** no longer lose their pin to another Pui window, a settings reset, or Send to Software Factory. Settings that cannot be read are kept as a copy.
 - **Subagents** stay under their parent chat even when Pui's saved agent list is lost.
-- **Session details** no longer grows wider on its own while the mouse moves, and its cards line up on the right.
+- **Side panes** such as Session details and the Software Factory task list no longer grow wider on their own while the mouse moves.
 - Collapsed cards in Session details show their summary on the title row; Pin uses a pin icon; the account row has equal space above and below.
 
 ## [1.1.1] - 2026-11-24
