@@ -7,6 +7,7 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Added
 
+- **Software Factory overhaul:** a dedicated New task page with Markdown editing, a single-list queue, icon actions, and decisions beside their notes. Share a signed-in page with a review worker, continue from evidence you accept, answer worker questions in place, and retry without losing work. See `docs/software-factory-overhaul.md`.
 - **Read-only worker browser inspection:** approve an exact page for a local worker, including an active Factory stage, to read. Sign in yourself if needed; the worker cannot interact with the page or read other tabs.
 
 ### Added
@@ -16,10 +17,13 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Changed
 
+- **Fewer notices:** Pui no longer pops up a message for something already visible on screen, such as an edited prompt, a deleted chat or a started Factory task. Errors still appear.
+- **Settings search** has a magnifier and centered text.
 - Session details cards open with an icon instead of a "View" or "Open" button.
 - **Search (⌘K)** has a new, aligned layout with filters (Tab switches between them) and matching words highlighted. It now also finds every setting, app commands, slash commands and skills, models, providers, scheduled tasks and Software Factory tasks. Choosing a slash command puts it in the message box without sending it.
 - **Finding a setting** now scrolls to it and highlights it for a few seconds. The search box inside Settings lists matching settings too.
 - **Dialog buttons** are calmer: a violet or red tint with an outline instead of a solid fill, and matching widths. **Skip** and **Submit** on question cards line up with the answer field.
+- **Usage popup:** the LiteLLM budget now shows when it will run out at your recent pace, a suggested daily spend, a daily chart and your top models, with the rest one click away. Hover the chart for requests per day and the budget bar for the all-time total. It updates when opened, so the refresh button is gone; **Retry** appears if an update fails.
 - **Settings** moved from the bottom of the sidebar into the menu, and Software Factory is marked as beta.
 - **Pi 1.11.0** is bundled. `@` now inserts plain file paths, and editing a custom provider keeps its headers and its classifier and image models.
 - **Plan strip:** opens on the current step, folds finished steps into one line, shows one segment per step, and opens smoothly.
@@ -30,7 +34,10 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Fixed
 
-- The usage popup lists every day of the month without a second scrollbar inside it.
+- Typing your own answer to a design question no longer reads as approval: agents are told to show the updated design and wait before changing files.
+- The usage popup no longer scrolls when the window has room for all of it.
+- Finished background helpers and Factory workers no longer appear as chats after a restart, and leftover ones are removed.
+- Every saved chat has the same menu, with Rename, Move to project, Archive and keyboard shortcuts.
 - Queued messages are visible again when the queue is open.
 - Search no longer refreshes or changes size every few seconds while it is open.
 - Search results no longer show above, or open through, the section header while scrolling.

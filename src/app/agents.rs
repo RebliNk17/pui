@@ -22,6 +22,8 @@ pub(super) struct FactoryLaunchContext {
     pub lane: Option<crate::workspace::factory_candidate::Lane>,
     pub candidate: Option<crate::workspace::factory_candidate::Candidate>,
     pub release_plan: Option<factory::FactoryReleasePlan>,
+    /// Commit handed to a release job. If its push failed, the lane is already there.
+    pub published: Option<String>,
     authority: FactoryAuthority,
 }
 
@@ -538,6 +540,30 @@ impl Pui {
         self.agents.background = background;
         Some(result)
     }
+    /// Runs `action` with this chat in place of the visible one, without selecting it.
+    pub(super) fn with_agent_chat<R>(
+        &mut self,
+        id: &str,
+        action: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        if id == self.agents.active {
+            return Some(action(self));
+        }
+        let chat = self.agents.parked.remove(id)?;
+        let original = std::mem::replace(&mut self.agents.active, id.to_owned());
+        let background = std::mem::replace(&mut self.agents.background, true);
+        let focus = self.focus_composer;
+        let visible = self.take_chat();
+        self.put_chat(chat);
+        let result = action(self);
+        let chat = self.take_chat();
+        self.agents.parked.insert(id.to_owned(), chat);
+        self.put_chat(visible);
+        self.agents.active = original;
+        self.agents.background = background;
+        self.focus_composer = focus;
+        Some(result)
+    }
     pub(super) fn apply_settings(&mut self) {
         self.task_apply_settings();
         if self.client.is_some() {
@@ -558,6 +584,15 @@ impl Pui {
         }
     }
     pub(super) fn restore_agents(&mut self) {
+        // Background history is keyed by agent ID; a new agent must not reuse one.
+        let helpers: Vec<_> = self
+            .prefs
+            .saved_background_tasks
+            .agents
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        self.reserve_composer_agent_ids(&helpers);
         // Restoration is bounded independently of retention. Reserve every saved
         // numeric identity so a new worker cannot replace an unloaded record.
         self.agents.next = self.agents.next.max(
@@ -1212,6 +1247,13 @@ impl Pui {
             self.agents.recent_roots.push_back(id.to_owned());
         }
     }
+    /// Runs and queued tasks are bound to this chat's live connection. Releasing it
+    /// would make their next approval fail.
+    pub(super) fn owns_factory_work(&self, id: &str) -> bool {
+        self.agents.factory_runs.values().any(|c| c.source == id)
+            || self.factory.admissions.values().any(|c| c.source == id)
+    }
+
     fn is_evictable_idle_root(&self, id: &str) -> bool {
         if id == self.agents.active {
             return false;
@@ -1220,7 +1262,8 @@ impl Pui {
         else {
             return false;
         };
-        if self.is_side_chat_companion(id)
+        if self.owns_factory_work(id)
+            || self.is_side_chat_companion(id)
             || self.split_view.is_pinned(id)
             || node.parent.is_some()
             || !node.children.is_empty()
@@ -1832,24 +1875,37 @@ impl Pui {
             )
         };
         let session = state.session_file.as_deref().map(Path::new);
-        if self.demo
-            || self.agents.exiting
-            || node.stopped
-            || node.cloud_host.is_some()
-            || !matches!(node.access.as_str(), "workspace" | "worktree")
-            || self.agent_settings(id).permission == settings::PermissionMode::Plan
-            || self.agents.permission_changes.contains_key(id)
-            || session.is_some_and(|s| {
-                self.cloud_session_meta.contains_key(s)
-                    || self.sync.error.is_some()
-                    || self.sync.peer(s)
-                    || self.sync.enabled() && !self.sync.owns(s)
-            })
+        let blocked = if self.demo {
+            Some("This is a sample workspace; no work can start here.")
+        } else if self.agents.exiting {
+            Some("Pui is closing.")
+        } else if node.cloud_host.is_some()
+            || session.is_some_and(|s| self.cloud_session_meta.contains_key(s))
         {
-            return Err(
-                "Factory execution requires an owned, writable local chat outside Plan mode."
-                    .into(),
-            );
+            Some("This chat runs remotely. The Factory needs a local chat.")
+        } else if !matches!(node.access.as_str(), "workspace" | "worktree") {
+            Some("This chat is a read-only worker. Choose a normal chat.")
+        } else if self.agents.permission_changes.contains_key(id) {
+            Some("This chat’s permission mode is still changing. Try again in a moment.")
+        } else if self.agent_settings(id).permission == settings::PermissionMode::Plan {
+            Some("This chat is in Plan mode. Switch it to Manual, or choose another chat.")
+        } else if session.is_some_and(|s| self.sync.peer(s)) {
+            Some(
+                "This chat is open in another Pui window or device. Use it there, or choose another chat.",
+            )
+        } else if self.sync.error.is_some()
+            || session.is_some_and(|s| self.sync.enabled() && !self.sync.owns(s))
+        {
+            Some(
+                "Pui can’t confirm that this window owns the chat. Reopen the chat, or choose another.",
+            )
+        } else if node.stopped {
+            Some("This chat is stopped. Open it to reconnect, or choose another chat.")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked {
+            return Err(reason.into());
         }
         if !connected
             || changing
@@ -1896,7 +1952,39 @@ impl Pui {
             lane: None,
             candidate: None,
             release_plan: None,
+            published: None,
         })
+    }
+
+    /// Normal chats that could own Factory work, with the reason when one cannot.
+    pub(super) fn factory_launch_chats(&self) -> Vec<(String, String, Result<String, String>)> {
+        let mut chats: Vec<_> = self
+            .agents
+            .nodes
+            .values()
+            .filter(|node| {
+                node.parent.is_none()
+                    && !node.background
+                    && node.factory_owner.is_none()
+                    && (node.id == self.agents.active || self.agents.parked.contains_key(&node.id))
+            })
+            .map(|node| {
+                let live = self
+                    .factory_launch_context(&node.id)
+                    .map(|context| context.authority.model);
+                (node.id.clone(), node.name.clone(), live)
+            })
+            .collect();
+        chats.sort_by_key(|(id, _, live)| (*id != self.agents.active, live.is_err()));
+        chats
+    }
+
+    /// The chat the user picked for Factory work, otherwise the open one.
+    pub(super) fn factory_launch_source(&mut self) -> String {
+        match &self.factory.launch_chat {
+            Some(id) if self.agents.nodes.contains_key(id) => id.clone(),
+            _ => self.ensure_agent(),
+        }
     }
 
     pub(super) fn factory_originates_from(&self, id: &str, session: &Path) -> bool {
@@ -1925,7 +2013,10 @@ impl Pui {
             );
         }
         if state.provider.trim() != authority.provider || state.model.trim() != authority.model_id {
-            return Err("The originating provider/model changed. No model was substituted.".into());
+            return Err(format!(
+                "The originating chat now uses another model. Switch it back to {} to continue this run.",
+                authority.model
+            ));
         }
         let current = self.agent_settings(id).permission;
         Ok(if current.rank() < authority.permission.rank() {
@@ -1940,6 +2031,21 @@ impl Pui {
         context: &FactoryLaunchContext,
     ) -> Result<settings::PermissionMode, String> {
         self.factory_source_permission(&context.source, &context.authority)
+    }
+
+    /// The chat is still the run's owner, so a mode or model mismatch can be undone.
+    pub(super) fn factory_owner_connected(&self, context: &FactoryLaunchContext) -> bool {
+        let client = if context.source == self.agents.active {
+            self.client.as_ref()
+        } else {
+            self.agents
+                .parked
+                .get(&context.source)
+                .and_then(|chat| chat.client.as_ref())
+        };
+        client
+            .and_then(rpc::Client::local_session)
+            .is_some_and(|token| token.matches(&context.authority.session))
     }
 
     pub(super) fn narrow_factory_permission(
@@ -2044,7 +2150,7 @@ impl Pui {
     ) -> Result<String, String> {
         let context = match &owner {
             FactoryWorkerOwner::Refiner => {
-                let source = self.ensure_agent();
+                let source = self.factory_launch_source();
                 self.factory_launch_context(&source)?
             }
             FactoryWorkerOwner::Stage { run_id, .. } => self

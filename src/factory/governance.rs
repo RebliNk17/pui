@@ -170,7 +170,7 @@ impl GovernancePolicy {
         if run_spend_usd >= intent.budget_usd {
             return GateDecision::RequireHuman {
                 reason: format!(
-                    "Run spend (${run_spend_usd:.2}) reached intent budget cap (${:.2}). Approve budget increase or stop.",
+                    "Run spend (${run_spend_usd:.2}) reached intent budget cap (${:.2}). Approve to go past the cap for this step, or cancel the run.",
                     intent.budget_usd
                 ),
             };
@@ -178,7 +178,7 @@ impl GovernancePolicy {
         if daily_spend_usd >= self.daily_budget_usd {
             return GateDecision::RequireHuman {
                 reason: format!(
-                    "Daily factory spend (${daily_spend_usd:.2}) reached policy cap (${:.2}).",
+                    "Daily factory spend (${daily_spend_usd:.2}) reached the daily limit (${:.2}). Approve to continue this step anyway.",
                     self.daily_budget_usd
                 ),
             };

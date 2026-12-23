@@ -262,7 +262,10 @@ pub(super) fn brief(
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&f.name);
                 ui.label(format!("{} · {}", f.role.label(), size(f.size)));
-                if f.worker_text().is_some() && ui.button("Read").clicked() {
+                if f.worker_text().is_some()
+                    && action_pill(ui, "Read", theme::palette(ui.ctx()).muted, false, true)
+                        .clicked()
+                {
                     match files::for_follow_up(store, intent) {
                         Ok(originals) => {
                             let text = originals[i].preview().unwrap_or("");
@@ -276,11 +279,16 @@ pub(super) fn brief(
                         Err(e) => msg = Some(e),
                     }
                 }
-                if ui
-                    .add_enabled(io_blocked.is_none(), egui::Button::new("Export original…"))
-                    .on_disabled_hover_text(io_blocked.unwrap_or_default())
-                    .on_hover_text("Save the exact original bytes to a new file you choose.")
-                    .clicked()
+                if action_pill(
+                    ui,
+                    "Export original…",
+                    theme::palette(ui.ctx()).muted,
+                    false,
+                    io_blocked.is_none(),
+                )
+                .on_disabled_hover_text(io_blocked.unwrap_or_default())
+                .on_hover_text("Save the exact original bytes to a new file you choose.")
+                .clicked()
                 {
                     match files::for_follow_up(store, intent) {
                         Err(e) => msg = Some(e),
@@ -303,7 +311,15 @@ pub(super) fn brief(
             if let Some((note, text)) = ui.data(|d| d.get_temp::<(String, String)>(id)) {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(note);
-                    if ui.button("Close preview").clicked() {
+                    if action_pill(
+                        ui,
+                        "Close preview",
+                        theme::palette(ui.ctx()).muted,
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
                         ui.data_mut(|d| d.remove::<(String, String)>(id));
                     }
                 });

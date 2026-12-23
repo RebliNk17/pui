@@ -135,6 +135,10 @@ impl Pui {
         }
         for (id, chat) in &self.agents.parked {
             if let Some(node) = self.agents.nodes.get(id) {
+                // Helpers live in Background tasks or the Factory, never as chats.
+                if node.background && chat.composer_is_empty() {
+                    continue;
+                }
                 let mut checkpoint = Checkpoint::capture(
                     chat.pending.clone().or_else(|| {
                         (!chat.new_chat)
@@ -195,6 +199,24 @@ impl Pui {
         self.restart_pending.retain(keep);
     }
 
+    /// Older versions saved background helpers and Factory workers as empty chats.
+    /// Only entries with no transcript and nothing unsent are removed.
+    fn drop_leftover_helpers(&mut self) {
+        let helpers = &self.prefs.saved_background_tasks.agents;
+        let keep = |c: &Checkpoint| {
+            let empty = c.parked && c.path.is_none() && !c.has_composer();
+            let helper = c.name.starts_with("Factory · ")
+                // Work ran here, but no transcript was ever saved.
+                || !c.notice.is_empty()
+                || helpers
+                    .iter()
+                    .any(|h| c.agent_id.as_ref() == Some(&h.id) && c.name == h.name);
+            !(empty && helper)
+        };
+        self.prefs.restart_checkpoints.retain(keep);
+        self.restart_pending.retain(keep);
+    }
+
     /// Startup only, after restore_agents and only without explicit cwd/session.
     /// Saved side chats recover as ordinary chats; no presentation links, clients,
     /// context associations, queue entries, permissions or work are reconstructed.
@@ -205,6 +227,7 @@ impl Pui {
             .filter_map(|c| c.agent_id.clone())
             .collect();
         self.reserve_composer_agent_ids(&ids);
+        self.drop_leftover_helpers();
         let pending = std::mem::take(&mut self.restart_pending);
         for checkpoint in pending {
             // Keep the selected blank for the existing startup-only blank path.

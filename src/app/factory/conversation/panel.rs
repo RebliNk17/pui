@@ -546,6 +546,59 @@ impl Pui {
         Ok(())
     }
 
+    /// Open an unstarted task in the form. Submitting replaces it.
+    pub(in crate::app::factory) fn edit_factory_task(&mut self, id: &str) -> Result<(), String> {
+        let task = self
+            .factory
+            .store
+            .intents
+            .iter()
+            .find(|i| {
+                i.id == id && i.active_run_id.is_none() && super::super::board_editable(i.status)
+            })
+            .cloned()
+            .ok_or("Only a task that has not started can be edited.")?;
+        if task.auto_handoff
+            || !task.prerequisites.is_empty()
+            || self
+                .factory
+                .store
+                .intents
+                .iter()
+                .any(|i| i.prerequisites.iter().any(|l| l.source == id))
+        {
+            return Err("Remove this task’s links before editing it.".into());
+        }
+        let mut draft = self.reviewed_draft(&task.repo, Some(&task), &task.objective)?;
+        draft.follow_up_source = None;
+        draft.title.clone_from(&task.title);
+        draft.raw_intake.clear();
+        draft.open_pr = task.open_pr_on_release;
+        draft.autonomy = task.autonomy;
+        draft.budget_usd = format!("{:.2}", task.budget_usd);
+        draft.max_repairs = task.max_repairs;
+        draft.operate_command = task.operate_command.clone().unwrap_or_default();
+        if let crate::factory::intent::TriggerSource::Ticket(key) = &task.trigger {
+            draft.trigger_ticket.clone_from(key);
+        }
+        draft.from_session = task.from_session;
+        // It must not start from the queue while it is being changed.
+        self.factory.admissions.remove(&task.id);
+        if let Some(saved) = self
+            .factory
+            .store
+            .intents
+            .iter_mut()
+            .find(|i| i.id == task.id)
+        {
+            saved.status = IntentStatus::Draft;
+        }
+        self.factory.persist();
+        draft.editing = Some(task.id);
+        self.show_reviewed_draft(draft);
+        Ok(())
+    }
+
     fn reviewed_draft(
         &self,
         repo: &std::path::Path,
@@ -556,10 +609,11 @@ impl Pui {
             return Err(err.to_owned());
         }
         if self.factory.draft.open
+            || self.factory.draft.has_content()
             || self.factory.draft.refining_agent.is_some()
             || self.factory.draft.attachment_intake.busy()
         {
-            return Err("Finish or close the existing draft first. Nothing was replaced.".into());
+            return Err("Finish or discard the existing draft first. Nothing was replaced.".into());
         }
         if source.is_some_and(|i| !i.attachments.is_empty())
             && let Some(err) = self.factory_file_io_blocked()

@@ -77,7 +77,8 @@ export function installBrowser(pi: any, options: { readonly?: boolean; taskRole?
     const value = await ctx.ui.input(
       "Pui agent control",
       JSON.stringify({ version: 1, id, action, ...params }),
-      { signal, timeout: readonly && action === "browser_navigate" ? 120000 : 20000 },
+      // A worker's request waits for the user to open, sign in to and share the page.
+      { signal, timeout: readonly ? 960000 : 20000 },
     );
     signal?.throwIfAborted();
     if (value === undefined) throw new Error("Browser automation request was cancelled.");

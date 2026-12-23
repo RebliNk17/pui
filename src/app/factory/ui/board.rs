@@ -118,9 +118,6 @@ pub(super) fn intent_removable(intent: &Intent) -> bool {
 /// `None` means the runner reported the outcome itself (error or held draft).
 pub(super) fn launch_outcome(status: Option<IntentStatus>) -> Option<&'static str> {
     match status? {
-        IntentStatus::Running | IntentStatus::NeedsHuman => {
-            Some("Intent launched in Software Factory.")
-        }
         IntentStatus::Queued => Some("Intent queued. It starts when a lane is free."),
         _ => None,
     }
@@ -192,6 +189,7 @@ pub(super) enum FactoryConfirm {
         proposal: super::handbook::Proposal,
     },
     ResetDemo,
+    DiscardDraft,
     ResolveWorker {
         run_id: String,
         task_id: String,
@@ -203,7 +201,7 @@ impl FactoryConfirm {
         match self {
             Self::Setting { tab, .. } => *tab,
             Self::ResetDemo => FactoryTab::DemoTools,
-            Self::RemoveIntent { .. } => FactoryTab::Queue,
+            Self::RemoveIntent { .. } | Self::DiscardDraft => FactoryTab::Queue,
             Self::CancelRun { .. } | Self::ResolveWorker { .. } => FactoryTab::Floor,
             Self::ScanRepository(_) | Self::LoadRepository(_) | Self::DeleteBlueprint { .. } => {
                 FactoryTab::Context
@@ -254,15 +252,16 @@ impl Pui {
         ctx.data_mut(|d| d.insert_temp(confirm_id(), (confirm.clone(), frame)));
         let (title, description, cancel, action, note) = match &confirm {
             FactoryConfirm::Setting {proposal,..} => ("Change this Factory setting?",proposal.summary(),"Cancel",if matches!(proposal.change,super::handbook::Change::Restore(_)) {"Restore default"}else{"Apply setting"},None),
+            FactoryConfirm::DiscardDraft => ("Discard this draft?","The text and attached copies in this form are deleted. Saved tasks are not affected.".into(),"Keep draft","Discard draft",None),
             FactoryConfirm::ResetDemo => ("Reset the sample Factory?","Discard this sample session’s edits and reload the demonstration records. Live settings are not affected.".into(),"Keep sample","Reset demo",None),
             FactoryConfirm::ResolveWorker{run_id,..}=>("Release the reserved lane?",format!("Only continue if you independently verified that the previous worker for {run_id} has exited and inspected its worktree. This closes the uncertainty record without replaying work or authorizing a release. Other admitted tasks may use the freed lane."),"Keep lane reserved","I verified exit",None),
             FactoryConfirm::RemoveIntent { title, .. } => (
-                "Remove intent?",
+                "Remove task?",
                 format!(
-                    "\u{201c}{title}\u{201d} will be removed from the intent queue. Its audit history is kept."
+                    "\u{201c}{title}\u{201d} will be removed. Its audit history is kept."
                 ),
                 "Cancel",
-                "Remove intent",
+                "Remove task",
                 None,
             ),
             FactoryConfirm::DeleteBlueprint { id, name } => {
@@ -273,7 +272,7 @@ impl Pui {
                     "Cancel",
                     "Delete blueprint",
                     (users > 0).then(|| format!(
-                        "{users} intent(s) or trigger(s) use this blueprint. They cannot start until you choose another blueprint."
+                        "{users} intent(s) or trigger(s) use this blueprint. Edit those tasks or triggers to choose another one before they start."
                     )),
                 )
             }
@@ -335,6 +334,11 @@ impl Pui {
             FactoryConfirm::Setting { tab, proposal } => {
                 if self.factory.open && self.factory.tab == tab {
                     self.apply_setting(proposal);
+                }
+            }
+            FactoryConfirm::DiscardDraft => {
+                if self.factory.draft.refining_agent.is_none() {
+                    self.factory.draft = IntentDraft::default();
                 }
             }
             FactoryConfirm::ResetDemo => {
@@ -414,7 +418,6 @@ impl Pui {
                     Some(id.clone()),
                     None,
                 );
-                self.factory.notice = Some(format!("Removed \u{201c}{title}\u{201d}."));
                 self.factory.persist();
                 if has_files
                     && self.factory.storage_blocked().is_none()

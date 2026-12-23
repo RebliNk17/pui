@@ -733,6 +733,8 @@ export function installPermissions(pi: any, initial: any = {}) {
     consecutiveBlocks = 0;
     if (e.prompt) remember(e.prompt);
     if (mode === "auto") return { systemPrompt: `${e.systemPrompt}\n\n${AUTO_GUIDANCE}` };
+    // Workers have no plan to approve, and the host asks the user before any page is opened or read.
+    if (mode === "plan" && initial.readonly && !taskRole) return { systemPrompt: `${e.systemPrompt}\n\nPui read-only worker: inspect and report. No writes, scripts, delegation or mutations. To read a web page the task supplies, call pui_browser_navigate and then pui_browser_read; Pui asks the user to open and share that page, and the read waits while they sign in. This is allowed here. Do not report browser access as unavailable unless one of those calls returned an error, and quote that error.` };
     if (mode === "plan") return { systemPrompt: `${e.systemPrompt}\n\nPui Plan mode: inspect and produce a written plan only. No writes, execution of scripts, network tools, delegation or mutations. When the user asks to implement, submit the concrete steps and exact checks using pui_workflow plan. Pui can explicitly ask to approve that plan and switch this conversation to Manual; until that host approval, remain read-only. Do not change permission mode yourself.` };
   });
   pi.on("message_end", (e: any) => {

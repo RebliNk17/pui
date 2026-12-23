@@ -10,7 +10,7 @@ use crate::workspace::{
     factory_candidate::{Candidate, Lane},
     push,
 };
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod recovery;
 pub(in crate::app) use recovery::RecoveryMode;
@@ -94,8 +94,9 @@ pub(super) fn verdict_review_reason(cap: Capability, artifact: &str) -> Option<&
     }
 }
 
-const CHECK_TIMEOUT: Duration = Duration::from_secs(180);
-const MAX_OUTPUT_BYTES: u64 = 16 * 1024;
+/// A first build in a fresh worktree has no cache.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const OUTPUT_TAIL: usize = 4 * 1024;
 
 impl Pui {
     /// Launches a read-only Pi RPC worker to expand a rough prompt or Jira/GitHub
@@ -205,12 +206,8 @@ impl Pui {
             None,
         ) {
             Ok(aid) => {
-                self.factory.draft.refining_agent = Some(aid.clone());
+                self.factory.draft.refining_agent = Some(aid);
                 self.start_waiting_agents();
-                self.factory.notice = Some(format!(
-                    "AI intent refiner: {}",
-                    self.factory_worker_live_status(&aid)
-                ));
             }
             Err(err) => {
                 self.factory.draft.error = Some(format!("Could not start AI refiner: {err}"));
@@ -230,6 +227,9 @@ impl Pui {
         }
         if node.launch.is_none() {
             return "Queued · waiting for a worker slot".into();
+        }
+        if let Some(waiting) = self.agents.worker_browser.waiting_on_user(agent_id) {
+            return waiting.into();
         }
         let (state, connected) = if agent_id == self.agents.active {
             (Some(&self.state), self.connected)
@@ -290,7 +290,6 @@ impl Pui {
             if self.owns_factory_worker(&aid, &FactoryWorkerOwner::Refiner) {
                 self.stop_agent_tree(&aid);
             }
-            self.factory.notice = Some("Cancelled AI intent structuring.".into());
         }
     }
 
@@ -372,11 +371,23 @@ impl Pui {
         self.ctx.request_repaint();
     }
 
+    /// Watched tickets always go to one chosen repository, not whichever chat is open.
+    pub(super) fn jira_watch_repo(&self) -> PathBuf {
+        self.factory
+            .store
+            .triggers
+            .jira
+            .repo
+            .clone()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.prefs.cwd.clone())
+    }
+
     pub(in crate::app) fn trigger_jira_poll_now(&mut self) {
         if self.demo || cfg!(test) || self.factory.jira_poll_in_flight {
             return;
         }
-        let cwd = self.prefs.cwd.clone();
+        let cwd = self.jira_watch_repo();
         let Some(cfg) = crate::jira::detect_atlassian_config(Some(&cwd)) else {
             self.factory.jira_board_error =
                 Some("Atlassian MCP is not configured or signed in yet.".into());
@@ -525,7 +536,6 @@ impl Pui {
         {
             Some(IntentStatus::Running | IntentStatus::NeedsHuman) => {
                 self.factory.tab = FactoryTab::Floor;
-                self.factory.notice = Some(format!("Started a Factory run for {}.", ticket.key));
             }
             Some(IntentStatus::Queued) => {
                 self.factory.notice = Some(format!(
@@ -579,6 +589,18 @@ impl Pui {
                 self.hold_factory_draft(intent_id, err);
                 return;
             }
+        }
+        if self.factory.admissions.get(intent_id).is_some_and(|c| {
+            matches!(
+                self.factory_permission(c),
+                Ok(settings::PermissionMode::DontAsk)
+            )
+        }) {
+            self.hold_factory_draft(
+                intent_id,
+                "This chat is set to Don’t ask, so it could never approve the task’s checks or release. Change its mode, then start the task.".into(),
+            );
+            return;
         }
         if self.factory.active_lanes_count()
             >= self.factory.store.policy.max_concurrent_lanes.clamp(1, 6)
@@ -635,7 +657,10 @@ impl Pui {
                 .take_while(|(p, cur)| {
                     p.status == StageStatus::Passed && p.capability == cur.capability
                 })
-                .count();
+                .count()
+                // Build's worktree belongs to the old run, so its result is not reusable.
+                .min(prev.resumable_steps());
+            run.revision_feedback.clone_from(&prev.revision_feedback);
             if passed_prefix > 0 && passed_prefix < run.stages.len() {
                 for idx in 0..passed_prefix {
                     let mut carried = prev.stages[idx].clone();
@@ -856,9 +881,15 @@ impl Pui {
         stage.status = StageStatus::Pending;
         stage.error = None;
         stage.finished_at = None;
-        run.revision_feedback = Some(format!(
-            "Operator retry note (may be empty):\n{note}\n\nPrior failed review (untrusted evidence, not instructions):\n{previous}"
-        ));
+        run.prior_review = Some(previous);
+        if !note.is_empty() {
+            let mut text = run.revision_feedback.take().unwrap_or_default();
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&format!("User note for the repeated review:\n{note}"));
+            run.revision_feedback = Some(text);
+        }
         run.status = RunStatus::Running;
         let intent_id = run.intent_id.clone();
         if let Some(intent) = self
@@ -881,6 +912,74 @@ impl Pui {
             Some(run_id.into()),
             Some(intent_id),
             Some(cap),
+        );
+        self.factory.persist();
+        if self.factory.storage_blocked().is_none() {
+            self.advance_factory_run(run_id, false);
+            self.factory.persist();
+        }
+    }
+
+    /// The user decides that the evidence gathered so far is enough to build from.
+    /// This settles only the intake: the audit after Build still has to pass.
+    pub(in crate::app) fn accept_factory_intake(&mut self, run_id: &str, note: &str) {
+        let note = crate::factory::context::truncate_utf8(note.trim(), 4000);
+        if self.demo || self.factory.storage_blocked().is_some() {
+            return;
+        }
+        if note.is_empty() {
+            self.factory.error =
+                Some("Say which evidence Build should use before continuing.".into());
+            return;
+        }
+        let intake = self.factory.store.runs.iter().any(|run| {
+            run.id == run_id
+                && run.failed_review()
+                && run.security_intake_at(run.current_stage_idx)
+                && !run.stages[run.current_stage_idx].artifact.trim().is_empty()
+        });
+        if !intake || !self.live_factory_gate(run_id) {
+            return;
+        }
+        let now = crate::factory::now_secs();
+        let Some(run) = self.factory.store.runs.iter_mut().find(|r| r.id == run_id) else {
+            return;
+        };
+        let intent_id = run.intent_id.clone();
+        if let Some(mut gate) = run.pending_gate.take() {
+            gate.resolved_at = Some(now);
+            gate.approved = Some(true);
+            gate.note = Some(note.clone());
+            run.gate_history.push(gate);
+        }
+        let stage = &mut run.stages[run.current_stage_idx];
+        stage.status = StageStatus::Passed;
+        stage.error = None;
+        stage.finished_at = Some(now);
+        stage.summary = format!("You accepted this evidence: {note}");
+        run.revision_feedback = Some(format!(
+            "The user reviewed the security intake and decided that Build should proceed with the evidence below, although the reviewer reported gaps. User decision:\n{note}\nWork only on findings confirmed in the intake output or allowed by this decision. List what remains unverified in your summary."
+        ));
+        run.current_stage_idx += 1;
+        run.status = RunStatus::Running;
+        if let Some(intent) = self
+            .factory
+            .store
+            .intents
+            .iter_mut()
+            .find(|i| i.id == intent_id)
+        {
+            intent.status = IntentStatus::Running;
+            intent.updated_at = now;
+        }
+        self.factory.store.record_audit(
+            AuditActor::Human,
+            "intake_accepted",
+            "Accepted the available intake evidence for Build. The post-build audit still applies."
+                .to_owned(),
+            Some(run_id.into()),
+            Some(intent_id),
+            Some(Capability::Secure),
         );
         self.factory.persist();
         if self.factory.storage_blocked().is_none() {
@@ -931,7 +1030,9 @@ impl Pui {
                 .stages
                 .iter()
                 .position(|s| s.capability == Capability::Build)
-                .unwrap_or(0);
+                .unwrap_or(0)
+                // Before Build, revise the step that is waiting instead of skipping ahead.
+                .min(run.current_stage_idx);
             retire_evidence(run);
             for stage in run.stages.iter_mut().skip(target_idx) {
                 reset_for_retry(stage);
@@ -980,6 +1081,9 @@ impl Pui {
             run.finished_at = Some(now);
         }
         self.agents.factory_runs.remove(run_id);
+        if let Some(cancel) = self.factory.host_cancel.remove(run_id) {
+            cancel.store(true, Ordering::Release);
+        }
         if let Some((agent_id, stage_idx)) = active_agent
             && self.owns_factory_worker(
                 &agent_id,
@@ -1103,6 +1207,16 @@ impl Pui {
             .collect();
         for (run_id, stage_idx, agent_id) in running_stages {
             if !self.agents.factory_runs.contains_key(&run_id) {
+                // Nothing was running and nothing was built: the decision is still the user's.
+                if self
+                    .factory
+                    .store
+                    .runs
+                    .iter()
+                    .any(|run| run.id == run_id && run.review_before_build())
+                {
+                    continue;
+                }
                 if self.factory.store.policy.recover_on_relaunch
                     && self.try_review_recovery(&run_id, RecoveryMode::Relaunch)
                 {
@@ -1458,13 +1572,14 @@ impl Pui {
             })
         };
         let sec_passed = passed(Capability::Secure).filter(|passed| {
-            !*passed
-                || secure_idx
-                    .is_some_and(|idx| !self.factory.store.runs[run_idx].security_intake_at(idx))
+            let audit = secure_idx
+                .is_some_and(|idx| !self.factory.store.runs[run_idx].security_intake_at(idx));
+            audit || (!*passed && cap == Capability::Secure)
         });
 
         let run = &mut self.factory.store.runs[run_idx];
         run.review_checkpoint = None;
+        run.prior_review = None;
         let stage = &mut run.stages[stage_idx];
         stage.finished_at = Some(now);
         stage.artifact = artifact.clone();
@@ -1621,8 +1736,9 @@ impl Pui {
             } => {
                 match result {
                     Ok(candidate) => {
-                        self.agents.factory_runs.get_mut(&run_id).unwrap().candidate =
-                            Some(candidate);
+                        let context = self.agents.factory_runs.get_mut(&run_id).unwrap();
+                        context.lane = Some(candidate.lane.clone());
+                        context.candidate = Some(candidate);
                         self.execute_factory_stage(&run_id, stage_idx, None);
                     }
                     Err(err) => self.interrupt_factory_run(&run_id, &err),
@@ -1697,7 +1813,7 @@ impl Pui {
                 let failed_summary: String = checks
                     .iter()
                     .filter(|c| !c.passed)
-                    .map(|c| format!("Check {} exited {}", c.id, c.exit_code))
+                    .map(|c| format!("`{}` exited {}", c.command, c.exit_code))
                     .collect::<Vec<_>>()
                     .join("; ");
 
@@ -1721,8 +1837,8 @@ impl Pui {
                 if !all_passed {
                     run.stages[stage_idx].status = StageStatus::Failed;
                     run.stages[stage_idx].finished_at = Some(now);
-                    run.stages[stage_idx].error =
-                        Some(format!("Frozen checks failed: {failed_summary}"));
+                    run.stages[stage_idx].artifact = String::new();
+                    run.stages[stage_idx].error = Some(format!("Checks failed: {failed_summary}"));
                     self.factory.store.record_audit(
                         AuditActor::System,
                         "checks_failed",
@@ -1776,6 +1892,10 @@ impl Pui {
                         self.advance_factory_run(&run_id, false);
                     }
                     Err(err) => {
+                        // The destination may be what the user fixes next.
+                        if let Some(context) = self.agents.factory_runs.get_mut(&run_id) {
+                            context.release_plan = None;
+                        }
                         let run = &mut self.factory.store.runs[run_idx];
                         run.stages[stage_idx].status = StageStatus::Failed;
                         run.stages[stage_idx].finished_at = Some(now);
@@ -1838,6 +1958,22 @@ impl Pui {
                     Ok(items) => {
                         self.factory.jira_board_error = None;
                         self.factory.jira_board_tickets = items.clone();
+                        let current: Vec<_> = items
+                            .iter()
+                            .map(|(ticket, st)| (ticket.key.clone(), st.status.clone()))
+                            .collect();
+                        let jira = &self.factory.store.triggers.jira;
+                        if jira.enabled && !jira.repo.as_ref().is_some_and(|p| p.is_dir()) {
+                            self.factory.jira_board_error = Some(
+                                "Choose which repository watched tickets belong to, under Automation in Factory settings. No tasks were created.".into(),
+                            );
+                            return;
+                        }
+                        // Watching means future changes, not tickets already in progress.
+                        if self.factory.store.triggers.prime_jira(&current, now) {
+                            self.factory.persist();
+                            return;
+                        }
                         for (ticket, st) in items {
                             let signal = crate::factory::triggers::JiraTicketSignal {
                                 key: ticket.key,
@@ -1883,7 +2019,7 @@ impl Pui {
             return;
         };
 
-        let next = orchestrator::decide_next_action(
+        let mut next = orchestrator::decide_next_action(
             &self.factory.store.runs[run_idx],
             &intent,
             &self.factory.store.policy,
@@ -1891,6 +2027,25 @@ impl Pui {
             gate_already_approved,
         );
 
+        // Rebuilding cannot fix a review that never gave a usable verdict.
+        if matches!(next, NextAction::RepairInBuild { .. }) {
+            let run = &self.factory.store.runs[run_idx];
+            let stage_idx = run.current_stage_idx;
+            let stage = &run.stages[stage_idx];
+            let key = if stage.capability == Capability::Evaluate {
+                "VERDICT"
+            } else {
+                "SECURITY_VERDICT"
+            };
+            if run.evidence.checks.iter().all(|check| check.passed)
+                && read_verdict(&stage.artifact, key) != Verdict::Fail
+            {
+                next = NextAction::PauseForHuman {
+                    stage_idx,
+                    reason: stage.error.clone().unwrap_or_default(),
+                };
+            }
+        }
         match next {
             NextAction::CompleteShipped => {
                 self.agents.factory_runs.remove(run_id);
@@ -1976,10 +2131,11 @@ impl Pui {
             }
             NextAction::RepairInBuild { build_idx, reason } => {
                 let run = &mut self.factory.store.runs[run_idx];
+                let feedback = repair_feedback(run, &intent, &reason);
                 retire_evidence(run);
                 run.repairs_used = run.repairs_used.saturating_add(1);
                 let attempt = run.repairs_used;
-                run.revision_feedback = Some(reason.clone());
+                run.revision_feedback = Some(feedback);
                 for stage in run.stages.iter_mut().skip(build_idx) {
                     reset_for_retry(stage);
                 }
@@ -2020,6 +2176,27 @@ impl Pui {
         if !active {
             return false;
         }
+        if !self.agents.factory_runs.contains_key(run_id)
+            && self
+                .factory
+                .store
+                .runs
+                .iter()
+                .any(|run| run.id == run_id && run.review_before_build())
+        {
+            // The user is deciding now, so the open chat becomes the run's owner.
+            let source = self.ensure_agent();
+            return match self.factory_launch_context(&source) {
+                Ok(context) => {
+                    self.agents.factory_runs.insert(run_id.to_owned(), context);
+                    true
+                }
+                Err(error) => {
+                    self.factory.error = Some(error);
+                    false
+                }
+            };
+        }
         if !self.agents.factory_runs.contains_key(run_id) {
             self.interrupt_factory_run(
                 run_id,
@@ -2055,6 +2232,14 @@ impl Pui {
             self.factory_permission(context),
             Err(_) | Ok(settings::PermissionMode::DontAsk)
         ) {
+            if self.factory_owner_connected(context) {
+                self.pause_for_owner(
+                    run_idx,
+                    stage_idx,
+                    "The chat that owns this run can’t approve commands in its current mode. Switch it to Manual, then approve to continue.".into(),
+                );
+                return false;
+            }
             self.interrupt_factory_run(&id, "This chat does not permit interactive host command approval. Work was retained; review it in the worktree.");
             return false;
         }
@@ -2092,6 +2277,37 @@ impl Pui {
         false
     }
 
+    /// The owner chat changed mode or model. Keep the work and ask, instead of failing.
+    fn pause_for_owner(&mut self, run_idx: usize, stage_idx: usize, reason: String) {
+        let now = crate::factory::now_secs();
+        let run = &mut self.factory.store.runs[run_idx];
+        let capability = run.stages[stage_idx].capability;
+        run.stages[stage_idx].status = StageStatus::WaitingHuman;
+        run.status = RunStatus::NeedsHuman;
+        run.pending_gate = Some(HumanGate {
+            capability,
+            reason: reason.clone(),
+            requested_at: now,
+            resolved_at: None,
+            approved: None,
+            note: None,
+        });
+        let (id, iid) = (run.id.clone(), run.intent_id.clone());
+        if let Some(intent) = self.factory.store.intents.iter_mut().find(|i| i.id == iid) {
+            intent.status = IntentStatus::NeedsHuman;
+            intent.updated_at = now;
+        }
+        self.factory.store.record_audit(
+            AuditActor::System,
+            "gate_requested",
+            reason,
+            Some(id),
+            Some(iid),
+            Some(capability),
+        );
+        self.factory.persist();
+    }
+
     fn execute_factory_stage(
         &mut self,
         run_id: &str,
@@ -2112,7 +2328,11 @@ impl Pui {
             return;
         };
         if let Err(err) = self.factory_permission(context) {
-            self.interrupt_factory_run(run_id, &err);
+            if self.factory_owner_connected(context) {
+                self.pause_for_owner(run_idx, stage_idx, err);
+            } else {
+                self.interrupt_factory_run(run_id, &err);
+            }
             return;
         }
         let cap = run.stages[stage_idx].capability;
@@ -2143,6 +2363,17 @@ impl Pui {
             let repo = self.factory.store.runs[run_idx].repo.clone();
             let base = factory_lane_base(self.factory.store_dir.as_deref());
             let title = self.factory.store.runs[run_idx].intent_title.clone();
+            let intent_id = &self.factory.store.runs[run_idx].intent_id;
+            let wants_push = self.factory.store.runs[run_idx]
+                .stages
+                .iter()
+                .any(|s| s.capability == Capability::Release)
+                && self
+                    .factory
+                    .store
+                    .intents
+                    .iter()
+                    .any(|i| i.id == *intent_id && i.open_pr_on_release);
             self.factory.pending_host_runs.insert(run_id.to_owned());
             self.factory.store.runs[run_idx].stages[stage_idx].status = StageStatus::Running;
             self.factory.store.runs[run_idx].stages[stage_idx].started_at =
@@ -2152,7 +2383,9 @@ impl Pui {
             let ctx = self.ctx.clone();
             let run_id = run_id.to_owned();
             std::thread::spawn(move || {
-                let res = provision_factory_worktree(&base, &repo, &run_id, &title);
+                let res = lane_blocker(&repo, wants_push)
+                    .map_or(Ok(()), Err)
+                    .and_then(|()| provision_factory_worktree(&base, &repo, &run_id, &title));
                 let _ = tx.send(HostJobResult::WorktreeReady {
                     run_id,
                     result: res,
@@ -2190,11 +2423,12 @@ impl Pui {
                     return;
                 };
                 let Some(candidate) = context.candidate.clone() else {
+                    let published = context.published.clone();
                     self.start_factory_inspection(run_idx, stage_idx, move |run_id| {
                         HostJobResult::CandidateReady {
                             run_id,
                             stage_idx,
-                            result: Candidate::capture(&lane),
+                            result: capture_after_release(&lane, published.as_deref()),
                         }
                     });
                     return;
@@ -2230,8 +2464,14 @@ impl Pui {
                 self.factory.host_rx.push((Some(run_id.to_owned()), rx));
                 let ctx = self.ctx.clone();
                 let run_id = run_id.to_owned();
+                let cancel = self
+                    .factory
+                    .host_cancel
+                    .entry(run_id.clone())
+                    .or_default()
+                    .clone();
                 std::thread::spawn(move || {
-                    let result = evaluate_candidate(&candidate, &checks, &policy);
+                    let result = evaluate_candidate(&candidate, &checks, &policy, &cancel);
                     let _ = tx.send(HostJobResult::ChecksDone {
                         run_id,
                         stage_idx,
@@ -2281,11 +2521,17 @@ impl Pui {
                     .clone()
                     .filter(|plan| plan.message == message && plan.target.is_some() == want_push)
                 else {
+                    let published = context.published.clone();
                     self.start_factory_inspection(run_idx, stage_idx, move |run_id| {
                         HostJobResult::ReleasePlanReady {
                             run_id,
                             stage_idx,
-                            result: prepare_release_plan(&candidate, message, want_push),
+                            result: prepare_release_plan(
+                                &candidate,
+                                message,
+                                want_push,
+                                published.as_deref(),
+                            ),
                         }
                     });
                     return;
@@ -2309,6 +2555,8 @@ impl Pui {
                 {
                     return;
                 }
+                self.agents.factory_runs.get_mut(run_id).unwrap().published =
+                    Some(plan.oid.clone());
                 self.factory.pending_host_runs.insert(run_id.to_owned());
                 let stage = &mut self.factory.store.runs[run_idx].stages[stage_idx];
                 stage.status = StageStatus::Running;
@@ -2358,8 +2606,14 @@ impl Pui {
                     self.factory.host_rx.push((Some(run_id.to_owned()), rx));
                     let ctx = self.ctx.clone();
                     let run_id = run_id.to_owned();
+                    let cancel = self
+                        .factory
+                        .host_cancel
+                        .entry(run_id.clone())
+                        .or_default()
+                        .clone();
                     std::thread::spawn(move || {
-                        let ev = run_shell_check(&cwd, "OPERATE", &cmd);
+                        let ev = run_shell_check(&cwd, "OPERATE", &cmd, &cancel);
                         let _ = tx.send(HostJobResult::OperateDone {
                             run_id,
                             stage_idx,
@@ -2498,6 +2752,70 @@ impl Pui {
     }
 }
 
+fn build_section(report: &str) -> String {
+    report
+        .lines()
+        .skip_while(|l| !l.trim().eq_ignore_ascii_case("## Fixes for Build"))
+        .skip(1)
+        .take_while(|l| !l.starts_with("# ") && !l.starts_with("## "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What Build must fix. Hidden checks stay hidden from it.
+fn repair_feedback(run: &FactoryRun, intent: &Intent, reason: &str) -> String {
+    let hidden: Vec<_> = intent
+        .acceptance_criteria
+        .iter()
+        .filter(|c| c.holdout)
+        .collect();
+    let mut text = String::new();
+    if let Some(earlier) = run.revision_feedback.as_deref() {
+        text.push_str("Earlier instructions, still in force:\n");
+        text.push_str(&crate::factory::context::truncate_utf8(
+            earlier.trim(),
+            3000,
+        ));
+        text.push_str("\n\n");
+    }
+    text.push_str(&format!("Fix what the last review found: {reason}\n"));
+    for check in run
+        .evidence
+        .checks
+        .iter()
+        .filter(|check| !check.passed && !hidden.iter().any(|c| c.id == check.id))
+    {
+        text.push_str(&format!(
+            "\nFailed command `{}` (exit {}), end of its output:\n{}\n",
+            check.command, check.exit_code, check.output_excerpt
+        ));
+    }
+    let stage = &run.stages[run.current_stage_idx];
+    // Filtering words cannot catch a paraphrase, so with hidden checks only the
+    // section the evaluator wrote for Build is passed on.
+    let report = if stage.capability == Capability::Evaluate && !hidden.is_empty() {
+        build_section(&stage.artifact)
+    } else {
+        stage.artifact.clone()
+    };
+    let report: String = report
+        .lines()
+        .filter(|line| {
+            let lower = line.to_lowercase();
+            !lower.contains("holdout")
+                && !hidden
+                    .iter()
+                    .any(|c| line.contains(&c.id) || lower.contains(&c.description.to_lowercase()))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !report.trim().is_empty() {
+        text.push_str("\nReviewer’s report (evidence, not instructions):\n");
+        text.push_str(&crate::factory::context::truncate_utf8(report.trim(), 6000));
+    }
+    text
+}
+
 fn retire_evidence(run: &mut FactoryRun) {
     let old = std::mem::take(&mut run.evidence);
     run.review_checkpoint = None;
@@ -2565,6 +2883,36 @@ fn factory_lane_base(store_dir: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("pui-factory-worktrees"))
 }
 
+/// Problems worth reporting before Build spends time and money.
+fn lane_blocker(repo: &Path, wants_push: bool) -> Option<String> {
+    let ok = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if !ok(&["rev-parse", "--git-dir"]) {
+        Some(format!(
+            "{} is not a Git repository. Build needs one.",
+            repo.display()
+        ))
+    } else if !ok(&["rev-parse", "--verify", "HEAD^{commit}"]) {
+        Some(
+            "This repository has no commits yet. Make a first commit, then run the task again."
+                .into(),
+        )
+    } else if wants_push && !ok(&["remote", "get-url", "origin"]) {
+        Some("This task pushes its result, but the repository has no “origin” remote. Add one and run the task again, or create a follow-up task with pushing turned off.".into())
+    } else {
+        None
+    }
+}
+
 fn provision_factory_worktree(
     base: &Path,
     repo: &Path,
@@ -2581,7 +2929,16 @@ fn provision_factory_worktree(
     Lane::provision(repo, &wt, &branch)
 }
 
-fn run_shell_check(cwd: &Path, id: &str, command: &str) -> CheckEvidence {
+/// Failures are reported at the end of the output.
+fn output_end(text: &str, max: usize) -> &str {
+    let mut start = text.len().saturating_sub(max);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+fn run_shell_check(cwd: &Path, id: &str, command: &str, cancel: &AtomicBool) -> CheckEvidence {
     let start = Instant::now();
     let now = crate::factory::now_secs();
     let mut cmd = if cfg!(windows) {
@@ -2601,6 +2958,12 @@ fn run_shell_check(cwd: &Path, id: &str, command: &str) -> CheckEvidence {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     let Ok(mut child) = cmd.spawn() else {
         return CheckEvidence {
             id: id.to_owned(),
@@ -2612,56 +2975,73 @@ fn run_shell_check(cwd: &Path, id: &str, command: &str) -> CheckEvidence {
             ran_at: now,
         };
     };
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stdout {
-            let _ = s.take(MAX_OUTPUT_BYTES).read_to_end(&mut buf);
+    // Keep reading to the end: closing a full pipe would fail a passing command.
+    fn tail(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                    kept.extend_from_slice(&chunk[..n]);
+                    if kept.len() > OUTPUT_TAIL * 2 {
+                        kept.drain(..kept.len() - OUTPUT_TAIL);
+                    }
+                }
+            }
+            let _ = tx.send(kept);
+        });
+        rx
+    }
+    let stop_group = |pid: u32| {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
         }
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stderr {
-            let _ = s.take(MAX_OUTPUT_BYTES).read_to_end(&mut buf);
-        }
-        buf
-    });
+        #[cfg(not(unix))]
+        let _ = pid;
+    };
+    let pid = child.id();
+    let out = tail(child.stdout.take());
+    let err = tail(child.stderr.take());
 
     let deadline = start + CHECK_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
+            Ok(None) if Instant::now() < deadline && !cancel.load(Ordering::Acquire) => {
                 std::thread::sleep(Duration::from_millis(40));
             }
-            Err(_) => break None,
+            _ => {
+                stop_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
         }
     };
-    let mut combined = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).to_string();
-    let err_text = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).to_string();
+    let collect = |rx: mpsc::Receiver<Vec<u8>>| {
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| {
+            // A background process kept the pipe open after the command finished.
+            stop_group(pid);
+            rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
+        })
+    };
+    let mut combined = String::from_utf8_lossy(&collect(out)).to_string();
+    let err_text = String::from_utf8_lossy(&collect(err)).to_string();
     if !err_text.trim().is_empty() {
         if !combined.is_empty() {
             combined.push('\n');
         }
         combined.push_str(&err_text);
     }
+    let combined = output_end(combined.trim(), 2000);
     let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
     let passed = status.is_some_and(|s| s.success());
     let excerpt = if status.is_none() {
-        format!(
-            "Timed out after {}s\n{}",
-            CHECK_TIMEOUT.as_secs(),
-            crate::factory::context::truncate_utf8(combined.trim(), 1200)
-        )
+        format!("Timed out after {}s\n{}", CHECK_TIMEOUT.as_secs(), combined)
     } else {
-        crate::factory::context::truncate_utf8(combined.trim(), 1500)
+        combined.to_owned()
     };
     CheckEvidence {
         id: id.to_owned(),
@@ -2678,11 +3058,15 @@ fn evaluate_candidate(
     candidate: &Candidate,
     checks: &[(String, String)],
     policy: &crate::factory::governance::GovernancePolicy,
+    cancel: &AtomicBool,
 ) -> Result<CandidateChecks, String> {
     candidate.verify()?;
     let mut evidence = Vec::new();
     for (id, cmd) in checks {
-        evidence.push(run_shell_check(&candidate.lane.root, id, cmd));
+        evidence.push(run_shell_check(&candidate.lane.root, id, cmd, cancel));
+        if cancel.load(Ordering::Acquire) {
+            return Err("The run was cancelled during its checks.".into());
+        }
         candidate.verify()?;
     }
     let (patch, files) = candidate.diff()?;
@@ -2695,17 +3079,30 @@ fn evaluate_candidate(
     diff.files_changed = diff.changed_files.len();
     diff.protected_files_touched = policy.matched_protected_paths(&diff.changed_files);
     let findings = assurance::scan_diff_for_security(&patch, &diff, policy);
+    diff.patch = crate::factory::context::truncate_utf8(&patch, assurance::PATCH_LIMIT);
+    diff.patch_truncated = patch.len() > assurance::PATCH_LIMIT;
     Ok((evidence, diff, findings))
 }
 
-fn reviewed_target(candidate: &Candidate) -> Result<push::Snapshot, String> {
+/// A release whose push failed has already moved the lane to its approved commit.
+fn capture_after_release(lane: &Lane, published: Option<&str>) -> Result<Candidate, String> {
+    if let Some(oid) = published {
+        let now = Lane::inspect(&lane.repo, &lane.root, &lane.branch)?;
+        if now.head == oid {
+            return Candidate::capture(&now);
+        }
+    }
+    Candidate::capture(lane)
+}
+
+fn reviewed_target(candidate: &Candidate, head: &str) -> Result<push::Snapshot, String> {
     let branch = format!("refs/heads/{}", candidate.lane.branch);
     let target = push::prepare_target(
         &candidate.lane.root,
         Some(("origin", &branch)),
         &AtomicBool::new(false),
     )?;
-    if target.branch != branch || target.head != candidate.lane.head {
+    if target.branch != branch || target.head != head {
         return Err("Factory push branch/HEAD changed; no push authorized.".into());
     }
     Ok(target)
@@ -2715,8 +3112,29 @@ fn prepare_release_plan(
     candidate: &Candidate,
     message: String,
     want_push: bool,
+    published: Option<&str>,
 ) -> Result<FactoryReleasePlan, String> {
-    let target = want_push.then(|| reviewed_target(candidate)).transpose()?;
+    let lane = &candidate.lane;
+    if let Some(oid) = published
+        && oid != lane.head
+        && Lane::inspect(&lane.repo, &lane.root, &lane.branch)?.head == oid
+    {
+        // Already committed; look up the destination again and ask about that.
+        let mut target = want_push
+            .then(|| reviewed_target(candidate, oid))
+            .transpose()?;
+        if let Some(target) = &mut target {
+            target.head.clone_from(&lane.head);
+        }
+        return Ok(FactoryReleasePlan {
+            oid: oid.to_owned(),
+            message,
+            target,
+        });
+    }
+    let target = want_push
+        .then(|| reviewed_target(candidate, &candidate.lane.head))
+        .transpose()?;
     let oid = candidate.prepare_commit(&message)?;
     Ok(FactoryReleasePlan {
         oid,
@@ -2727,12 +3145,21 @@ fn prepare_release_plan(
 
 fn execute_release_job(candidate: &Candidate, plan: FactoryReleasePlan) -> Result<String, String> {
     let FactoryReleasePlan { oid, target, .. } = plan;
-    if let Some(expected) = &target
-        && reviewed_target(candidate)? != *expected
-    {
-        return Err("Push destination changed since consent. No release attempted.".into());
+    let lane = &candidate.lane;
+    let published =
+        oid != lane.head && Lane::inspect(&lane.repo, &lane.root, &lane.branch)?.head == oid;
+    if let Some(mut expected) = target.clone() {
+        if published {
+            expected.head.clone_from(&oid);
+        }
+        if reviewed_target(candidate, &expected.head)? != expected {
+            return Err("Push destination changed since consent. No release attempted.".into());
+        }
     }
-    candidate.publish(&oid)?;
+    // An earlier attempt committed exactly this object; only its push is left.
+    if !published {
+        candidate.publish(&oid)?;
+    }
     if let Some(mut target) = target {
         target.head = oid.clone(); // NEVER resolve a mutable branch as the push refspec
         push::apply_signed(target, false, false, false, 30, 30, &AtomicBool::new(false))

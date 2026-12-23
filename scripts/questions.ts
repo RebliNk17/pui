@@ -2,6 +2,8 @@ import { Type } from "typebox";
 
 export const QUESTIONS_TITLE = "Pui questions";
 const text = (maxLength: number) => Type.String({ minLength: 1, maxLength });
+// A typed answer is the user's own words, so it may change the proposal or ask for something first.
+const TYPED_NOTE = "Answers with custom=true were typed by the user instead of picking an offered option. Read them literally: they may change an option, ask a question, or ask to see something first. If a typed answer changes or combines proposed designs, or asks to see or try one, show the updated design and wait for the user's approval before editing any files, even if other answers were picked. If it asks a question, answer it first. If it plainly tells you to go ahead, or only supplies a requested detail, continue.";
 const parameters = Type.Object({
   questions: Type.Array(Type.Object({
     id: text(80),
@@ -22,7 +24,7 @@ export function installQuestions(pi: any) {
     executionMode: "sequential",
     description: "Ask the user one or more clarification questions in Pui's native question flow. Each question offers single-choice or multi-select options (multiSelect=true), optional descriptions, Something else, and Skip. Waits for all answers, then the agent automatically continues. Not a permission grant. Do not use for tool approvals.",
     promptSnippet: "Ask one or more questions with choices, explanations, or a custom answer",
-    promptGuidelines: ["Use pui_ask_questions instead of a prose list when you need the user's decisions before proceeding. Batch related questions in one call, put a recommended choice first and explain tradeoffs in descriptions. Do not ask unnecessary questions. Skipped questions and cancellation are not approval."],
+    promptGuidelines: ["Use pui_ask_questions instead of a prose list when you need the user's decisions before proceeding. Batch related questions in one call, put a recommended choice first and explain tradeoffs in descriptions. Do not ask unnecessary questions. Skipped questions and cancellation are not approval.", "When the user asks to see a design or change first, or answers a design question with a modification of an option, show the updated version and wait for explicit approval before editing files. Picking an option you offered as the final choice is approval of that option only."],
     parameters,
     async execute(_id: string, args: any, signal: AbortSignal | undefined, _update: any, ctx: any) {
       if (!ctx.hasUI || ctx.mode !== "rpc") throw new Error("Pui questions require the native Pui app.");
@@ -57,10 +59,12 @@ export function installQuestions(pi: any) {
           return { id: q.id, question: q.question, answer: answer.answer, custom, skipped: false };
         });
         const details = { questions, answers, cancelled: false };
-        let summary = JSON.stringify({ answers, note: "Continue using these answers. Skipped questions are unanswered, not permission to perform restricted actions." });
+        const typed = answers.some((a: any, i: number) => a.custom === true && questions[i].options.length > 0);
+        const next = typed ? TYPED_NOTE : "Continue using these answers.";
+        let summary = JSON.stringify({ answers, note: `${next} Skipped questions are unanswered, not permission to perform restricted actions.` });
         if (Buffer.byteLength(summary, "utf8") > 48000) {
           // Keep structured details intact; bound only model-facing text.
-          summary = JSON.stringify({ answers: answers.map((a: any) => ({ ...a, question: undefined, ...(a.answer ? { answer: Array.from(a.answer).slice(0, 500).join("") } : {}) })), note: "Long custom answers were truncated to 500 characters. Full answers are in tool details. Skipped questions are not approval." });
+          summary = JSON.stringify({ answers: answers.map((a: any) => ({ ...a, question: undefined, ...(a.answer ? { answer: Array.from(a.answer).slice(0, 500).join("") } : {}) })), note: `${next} Long custom answers were truncated to 500 characters. Full answers are in tool details. Skipped questions are not approval.` });
         }
         return { content: [{ type: "text", text: summary }], details };
       } finally {

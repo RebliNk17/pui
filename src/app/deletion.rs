@@ -387,8 +387,6 @@ impl Pui {
                 Ok(()) => {
                     if scope.is_none() {
                         self.finish_delete(&target);
-                    } else {
-                        self.state.notice = Some("Chat and descendant chats deleted. Workflow history, project files and worktrees were kept.".into());
                     }
                     if matches!(target, Target::Chat(_))
                         && notifications::Notifications::supported()
@@ -764,7 +762,6 @@ impl Pui {
                 for path in paths {
                     self.forget_session(&path);
                 }
-                self.state.notice = Some("Task and saved run transcripts deleted. Project files and worktrees were kept.".into());
             }
             Target::Chat(path) => {
                 if let Some(scope) = self.deletion.chats.remove(&sync::identity(path)) {
@@ -781,8 +778,6 @@ impl Pui {
                         .collect();
                     self.finish_deleted_chats(std::slice::from_ref(path), &ids);
                 }
-                self.state.notice =
-                    Some("Chat deleted. Project files and worktrees were kept.".into());
             }
         }
         self.refresh_sessions();

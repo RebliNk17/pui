@@ -160,7 +160,7 @@ fn reviewed_follow_up_opens_from_original_without_queuing_or_overwriting_a_draft
     assert_eq!(p.factory.draft.title, "Existing edits");
     assert_eq!(p.factory.tab, FactoryTab::Floor);
     p.factory.error = None;
-    p.factory.draft.open = false;
+    p.factory.draft = Default::default();
     click(&ctx, &mut p, w, "Create a follow-up task");
     assert_eq!(p.factory.tab, FactoryTab::Queue);
     let d = &p.factory.draft;
@@ -250,10 +250,11 @@ fn failed_intake_explains_ownership_and_offers_retry_without_an_override() {
             },
         );
         assert!(pos(&out, "Secure did not pass · step 1").is_some());
-        assert!(pos(&out, "Evidence page requires sign-in").is_some());
-        assert!(pos(&out, "Saved worker output").is_some());
+        assert!(pos(&out, "Evidence page requires sign-in Nothing has been built yet, and the audit after Build still has to pass.").is_some());
+        assert!(pos(&out, "Worker’s report").is_some());
+        assert!(pos(&out, "Use this evidence").is_some());
         assert!(pos(&out, "Retry Secure").is_some());
-        assert!(pos(&out, "Record audited override & advance").is_none());
+        assert!(pos(&out, "Override and continue").is_none());
         assert!(pos(&out, "Send revision to Build").is_none());
     }
 }

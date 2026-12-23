@@ -339,7 +339,9 @@ impl Pui {
         let hn_cur = self.power_tools.hook_notice.clone();
         if hn_cur != self.toasts.seen_hook_notice {
             self.toasts.seen_hook_notice = hn_cur.clone();
-            if let Some(msg) = hn_cur {
+            // The Hooks page already shows its own notice.
+            let shown = self.settings_open && self.settings_view.location() == "Hooks";
+            if let Some(msg) = hn_cur.filter(|_| !shown) {
                 let (title, detail) = split_title_detail(&msg);
                 self.toasts.push(
                     ToastKind::Info,
@@ -355,10 +357,12 @@ impl Pui {
                     .retain(|t| t.source != ToastSource::HookNotice);
             }
         }
+        // Likewise for Marketplace.
+        let shown = self.settings_open && self.settings_view.location() == "Marketplace";
         let mn_cur = self.power_tools.marketplace_notice.clone();
         if mn_cur != self.toasts.seen_marketplace_notice {
             self.toasts.seen_marketplace_notice = mn_cur.clone();
-            if let Some(msg) = mn_cur {
+            if let Some(msg) = mn_cur.filter(|_| !shown) {
                 let (title, detail) = split_title_detail(&msg);
                 self.toasts.push(
                     ToastKind::Success,
@@ -377,7 +381,7 @@ impl Pui {
         let me_cur = self.power_tools.marketplace_error.clone();
         if me_cur != self.toasts.seen_marketplace_error {
             self.toasts.seen_marketplace_error = me_cur.clone();
-            if let Some(msg) = me_cur {
+            if let Some(msg) = me_cur.filter(|_| !shown) {
                 let (title, detail) = split_title_detail(&msg);
                 self.toasts.push(
                     ToastKind::Error,
@@ -783,28 +787,44 @@ impl Pui {
                         }
                     }
 
+                    let full = match &item.detail {
+                        Some(detail) => format!("{}\n{detail}", item.title),
+                        None => item.title.clone(),
+                    };
                     // Title + optional muted detail, clipped cleanly inside the card.
                     let text_left = icon_center.x + 15.0;
                     let text_clip = egui::Rect::from_min_max(
                         egui::pos2(text_left, card_rect.top() + 6.0),
                         egui::pos2(text_right, card_rect.bottom() - 6.0),
                     );
-                    let title_galley = ui.painter().layout_no_wrap(
+                    ui.interact(
+                        text_clip,
+                        egui::Id::new(("toast-text", item.id)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(full);
+                    let mut title_job = egui::text::LayoutJob::simple(
                         item.title.clone(),
                         FontId::new(12.5, egui::FontFamily::Name("body-bold".into())),
                         colors.text.gamma_multiply(alpha),
+                        text_clip.width().max(1.0),
                     );
+                    title_job.wrap.max_rows = if item.detail.is_some() { 1 } else { 2 };
+                    let title_galley = ui.fonts(|f| f.layout_job(title_job));
                     ui.painter().with_clip_rect(text_clip).galley(
                         egui::pos2(text_left, content_top),
                         title_galley.clone(),
                         colors.text.gamma_multiply(alpha),
                     );
                     if let Some(detail) = &item.detail {
-                        let detail_galley = ui.painter().layout_no_wrap(
+                        let mut detail_job = egui::text::LayoutJob::simple(
                             detail.clone(),
                             FontId::proportional(11.5),
                             colors.muted.gamma_multiply(alpha),
+                            text_clip.width().max(1.0),
                         );
+                        detail_job.wrap.max_rows = 1;
+                        let detail_galley = ui.fonts(|f| f.layout_job(detail_job));
                         ui.painter().with_clip_rect(text_clip).galley(
                             egui::pos2(text_left, content_top + title_galley.size().y + 3.0),
                             detail_galley,

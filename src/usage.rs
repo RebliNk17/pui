@@ -1,6 +1,6 @@
 //! Account budget and per-provider subscription limits, distinct from session cost and context
 //! usage. No credential handling in Rust: the Node helper returns aggregates only.
-use crate::icons::{self, Icon};
+mod budget;
 use eframe::egui::{self, Align, FontId, Layout, RichText, Sense, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -390,13 +390,15 @@ impl Usage {
     }
 
     pub fn refresh(&mut self, ctx: &egui::Context, force: bool) {
-        if self.rx.is_some()
-            || (!force
-                && !self.reset_elapsed()
-                && self
-                    .last
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(300)))
-        {
+        let max_age = if force { Duration::ZERO } else { REFRESH_AGE };
+        self.refresh_older_than(ctx, max_age);
+    }
+    /// Whether the last attempt, successful or not, is at least `max_age` old.
+    fn stale(&self, max_age: Duration) -> bool {
+        self.last.is_none_or(|t| t.elapsed() >= max_age) || self.reset_elapsed()
+    }
+    fn refresh_older_than(&mut self, ctx: &egui::Context, max_age: Duration) {
+        if self.rx.is_some() || !self.stale(max_age) {
             return;
         }
         self.last = Some(Instant::now());
@@ -471,8 +473,10 @@ impl Usage {
             FOOTER_RING_STROKE,
             ratio,
         );
-        if response.clicked() && !demo {
-            self.refresh(ui.ctx(), false);
+        let opening = response.clicked()
+            && !egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+        if opening && !demo {
+            self.refresh_older_than(ui.ctx(), REFRESH_AGE_ON_OPEN);
         }
         self.popover(&response, demo);
     }
@@ -481,172 +485,78 @@ impl Usage {
             .align(egui::RectAlign::TOP_START)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .width(300.0_f32.min((response.ctx.screen_rect().width() - 32.0).max(160.0)))
+            .frame(
+                egui::Frame::popup(&response.ctx.style())
+                    .inner_margin(egui::Margin::symmetric(0, 6)),
+            )
             .show(|ui| {
+                let max_height = (ui.ctx().screen_rect().height() - 32.0).max(80.0);
+                // Popups default to at most 400pt, which would scroll with room to spare.
+                ui.set_max_height(max_height);
                 egui::ScrollArea::vertical()
                     .id_salt("usage_panel")
-                    .max_height((ui.ctx().screen_rect().height() - 32.0).max(80.0))
+                    .max_height(max_height)
                     .show(ui, |ui| {
-                        let gutter = (ui.spacing().scroll.bar_width
-                            + ui.spacing().scroll.bar_inner_margin
-                            + 2.0)
-                            .ceil() as i8;
+                        // Equal side margins; the floating scrollbar, when needed, fits in the
+                        // right one.
                         egui::Frame::new()
-                            .inner_margin(egui::Margin {
-                                right: gutter,
-                                ..Default::default()
-                            })
+                            .inner_margin(egui::Margin::symmetric(PANEL_MARGIN, 8))
                             .show(ui, |ui| self.panel(ui, demo));
                     });
             });
     }
     fn panel(&mut self, ui: &mut egui::Ui, demo: bool) {
+        let now = if demo { DEMO_NOW } else { now_ms() };
+        if self.panel_at(ui, now) && !demo {
+            self.refresh(ui.ctx(), true);
+        }
+    }
+    /// Returns whether Retry was clicked.
+    fn panel_at(&self, ui: &mut egui::Ui, now: f64) -> bool {
         let colors = crate::theme::palette(ui.ctx());
+        let busy = self.rx.is_some();
+        let mut retry = false;
         ui.spacing_mut().item_spacing.y = 6.0;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Usage").size(14.0).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.rx.is_some() {
-                    let size = ui.spacing().interact_size.y;
-                    ui.allocate_ui_with_layout(
-                        Vec2::splat(size),
-                        Layout::centered_and_justified(egui::Direction::LeftToRight),
-                        |ui| {
-                            ui.add(egui::Spinner::new().size(14.0).color(colors.muted));
-                        },
-                    )
-                    .response
-                    .on_hover_text("Refreshing account usage…");
-                } else if icons::button(ui, Icon::Refresh, "Refresh account usage").clicked()
-                    && !demo
-                {
-                    self.refresh(ui.ctx(), true);
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 16.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Usage")
+                        .font(FontId::new(
+                            13.0,
+                            egui::FontFamily::Name("body-bold".into()),
+                        ))
+                        .color(colors.text),
+                );
+                if busy {
+                    ui.add(egui::Spinner::new().size(12.0).color(colors.muted))
+                        .on_hover_text("Refreshing account usage…");
                 }
             });
         });
         // Reset countdowns are relative to now; keep them current while the panel is open.
         ui.ctx().request_repaint_after(Duration::from_secs(30));
-        let now = if demo { DEMO_NOW } else { now_ms() };
         for (index, provider) in self.providers.iter().enumerate() {
             if index > 0 {
                 ui.separator();
             }
-            ui.push_id(&provider.id, |ui| provider_section(ui, provider, now));
+            retry |= ui
+                .push_id(&provider.id, |ui| provider_section(ui, provider, now, busy))
+                .inner;
         }
         if let Some(error) = &self.litellm_error {
             if !self.providers.is_empty() {
                 ui.separator();
             }
             ui.label(RichText::new("LiteLLM").size(12.0).strong());
-            ui.label(RichText::new(error).size(10.0).color(colors.muted));
+            retry |= error_row(ui, error, busy);
         }
         if let Some(data) = &self.data {
             if !self.providers.is_empty() {
                 ui.separator();
+                ui.label(RichText::new("LiteLLM").size(12.0).strong());
             }
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
-                ring(ui, rect.center(), 22.0, 2.5, data.ratio());
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} / {}",
-                            money(data.spend),
-                            data.max.map(money).unwrap_or_else(|| "No limit".into())
-                        ))
-                        .size(19.0)
-                        .strong(),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "{} left{}",
-                            data.max
-                                .map(|n| money((n - data.spend).max(0.0)))
-                                .unwrap_or_else(|| "—".into()),
-                            data.reset
-                                .as_ref()
-                                .map(|s| format!(" · resets {}", s.get(..10).unwrap_or(s)))
-                                .unwrap_or_default()
-                        ))
-                        .size(10.0)
-                        .color(colors.muted),
-                    );
-                });
-            });
-            ui.columns(3, |cols| {
-                for (ui, (label, value)) in cols.iter_mut().zip([
-                    ("Month MTD", money(data.month_spend)),
-                    ("Requests MTD", data.requests.to_string()),
-                    ("All-time", money(data.total)),
-                ]) {
-                    egui::Frame::new()
-                        .fill(colors.hover)
-                        .corner_radius(8)
-                        .inner_margin(8)
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.label(RichText::new(label).size(10.0).color(colors.muted));
-                            ui.label(RichText::new(value).size(14.0).strong());
-                        });
-                }
-            });
-            ui.separator();
-            ui.label(crate::theme::caption(ui, "BY MODEL, MONTH TO DATE"));
-            for model in &data.models {
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.spacing_mut().interact_size.y = 16.0;
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(crate::theme::small(ui, money(model.spend)));
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&model.name).size(12.0))
-                                        .truncate(),
-                                );
-                            });
-                        });
-                    });
-                    let (rect, _) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 3.0), Sense::hover());
-                    ui.painter().rect_filled(rect, 2, colors.hover);
-                    let mut fill = rect;
-                    fill.set_width(
-                        rect.width()
-                            * (model.spend / data.month_spend.max(0.01)).clamp(0.0, 1.0) as f32,
-                    );
-                    ui.painter().rect_filled(fill, 2, colors.accent);
-                });
-            }
-            ui.separator();
-            ui.label(crate::theme::caption(ui, "BY DAY, MONTH TO DATE · UTC"));
-            if data.days.is_empty() {
-                ui.label(crate::theme::small(ui, "No daily activity reported yet."));
-            } else {
-                // The popup scrolls as a whole, so the days need no scroll area of their own.
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.spacing_mut().interact_size.y = 16.0;
-                    for day in &data.days {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&day.date).size(11.0));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(crate::theme::small(ui, money(day.spend)));
-                                ui.label(crate::theme::small(ui, format!("{} req", day.requests)));
-                            });
-                        });
-                    }
-                });
-            }
-            ui.label(
-                RichText::new(format!(
-                    "{} · {} MTD · {} budget",
-                    data.provider,
-                    data.month.get(..7).unwrap_or(&data.month),
-                    data.duration
-                ))
-                .size(10.0)
-                .color(colors.dim),
-            );
+            budget::show(ui, data, now);
         } else if self.providers.is_empty() && self.litellm_error.is_none() {
             ui.label(crate::theme::small(
                 ui,
@@ -670,16 +580,30 @@ impl Usage {
             );
         }
         if let Some(error) = &self.error {
-            ui.label(RichText::new(error).size(10.0).color(colors.muted));
+            retry |= error_row(ui, error, busy);
         }
+        retry
     }
 }
-fn money(n: f64) -> String {
-    if n >= 1000.0 {
-        format!("${n:.0}")
-    } else {
-        format!("${n:.2}")
-    }
+/// Minimum age before automatic refreshes (chat connected, agent finished) query again.
+const REFRESH_AGE: Duration = Duration::from_secs(300);
+/// Opening the popover asks for fresher numbers; there is no manual refresh button.
+const REFRESH_AGE_ON_OPEN: Duration = Duration::from_secs(60);
+/// Side margin of the popover. Must hold the scrollbar (width + inner margin).
+const PANEL_MARGIN: i8 = 14;
+/// An error with a Retry link, hidden while a refresh is already running.
+fn error_row(ui: &mut egui::Ui, error: &str, busy: bool) -> bool {
+    let colors = crate::theme::palette(ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().interact_size.y = 14.0;
+        ui.label(RichText::new(error).size(10.0).color(colors.muted));
+        !busy
+            && ui
+                .link(RichText::new("Retry").size(10.0).color(colors.accent))
+                .clicked()
+    })
+    .inner
 }
 const MINUTE: f64 = 60_000.0;
 const HOUR: f64 = 60.0 * MINUTE;
@@ -704,7 +628,7 @@ fn now_ms() -> f64 {
 fn until(resets: f64, now: f64) -> String {
     let left = resets - now;
     if left <= 0.0 {
-        return "now · refresh".into();
+        return "now".into();
     }
     let minutes = (left / MINUTE).ceil() as u64;
     let (d, h, m) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
@@ -767,7 +691,8 @@ fn meter(ui: &mut egui::Ui, window: &UsageWindow, now: f64) {
         }
     });
 }
-fn provider_section(ui: &mut egui::Ui, provider: &ProviderUsage, now: f64) {
+/// Returns whether Retry was clicked.
+fn provider_section(ui: &mut egui::Ui, provider: &ProviderUsage, now: f64, busy: bool) -> bool {
     let colors = crate::theme::palette(ui.ctx());
     ui.horizontal(|ui| {
         ui.label(RichText::new(&provider.name).size(12.0).strong());
@@ -787,9 +712,10 @@ fn provider_section(ui: &mut egui::Ui, provider: &ProviderUsage, now: f64) {
     for note in &provider.notes {
         ui.label(RichText::new(note).size(10.0).color(colors.muted));
     }
-    if let Some(error) = &provider.error {
-        ui.label(RichText::new(error).size(10.0).color(colors.muted));
-    }
+    provider
+        .error
+        .as_ref()
+        .is_some_and(|error| error_row(ui, error, busy))
 }
 const FOOTER_RING_RADIUS: f32 = 11.0;
 const FOOTER_RING_STROKE: f32 = 2.0;
@@ -940,7 +866,7 @@ mod tests {
         assert_eq!(until(now + 14.0 * MINUTE, now), "in 14m");
         assert_eq!(until(now + 2.0 * HOUR + 14.0 * MINUTE, now), "in 2h 14m");
         assert_eq!(until(now + 4.0 * DAY + 6.0 * HOUR, now), "in 4d 6h");
-        assert_eq!(until(now - 1.0, now), "now · refresh");
+        assert_eq!(until(now - 1.0, now), "now");
         let usage = Usage {
             providers: vec![ProviderUsage {
                 windows: vec![demo_window("5-hour session", 50.0, now_ms() - 1.0)],
@@ -1019,14 +945,16 @@ mod tests {
                         }
                     }
                     let rect = |label: &str| labels.iter().find(|(s, _)| s == label).unwrap().1;
-                    assert!(rect("gpt-6.1-sol").top() - rect("claude-opus-5-5").top() < 36.0);
-                    assert!(rect("2026-11-02").top() - rect("2026-11-03").top() < 24.0);
-                    assert!(
-                        labels
-                            .iter()
-                            .any(|(s, _)| s == "BY DAY, MONTH TO DATE · UTC")
-                    );
-                    assert!(labels.iter().any(|(s, _)| s == "395 req"));
+                    assert!(rect("gpt-6.1-sol").top() - rect("claude-opus-5-5").top() < 24.0);
+                    for label in [
+                        "LiteLLM",
+                        "Daily spend",
+                        "Models",
+                        "1,195 requests",
+                        "Nov 1",
+                    ] {
+                        assert!(labels.iter().any(|(s, _)| s == label), "missing {label}");
+                    }
                     assert!(labels.iter().any(|(s, _)| s == "68% · resets in 2h 14m"));
                     assert!(labels.iter().any(|(s, _)| s == "Weekly · Opus"));
                     assert!(labels.iter().any(|(s, _)| s == "Gemini 3 Pro"));
@@ -1043,45 +971,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-    #[test]
-    fn a_full_month_of_days_is_listed_without_a_second_scroll_area() {
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        let mut usage = Usage::demo();
-        let days = &mut usage.data.as_mut().unwrap().days;
-        let template = serde_json::to_value(&days[0]).unwrap();
-        *days = (1..=31)
-            .rev()
-            .map(|n| {
-                let mut day = template.clone();
-                day["date"] = format!("2026-12-{n:02}").into();
-                serde_json::from_value(day).unwrap()
-            })
-            .collect();
-        let mut labels = Vec::new();
-        for _ in 0..3 {
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        Vec2::new(320.0, 2000.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| usage.panel(ui, true));
-                },
-            );
-            labels.clear();
-            for shape in output.shapes {
-                painted_labels(&shape.shape, &mut labels);
-            }
-        }
-        for n in 1..=31 {
-            let date = format!("2026-12-{n:02}");
-            assert!(labels.iter().any(|(s, _)| *s == date), "{date} is cut off");
         }
     }
     #[test]

@@ -1,7 +1,7 @@
 //! The task rail acts on intent IDs, including intents that do not have a run.
 use super::*;
 
-pub(super) fn tone(s: TaskState, c: &theme::Palette) -> Color32 {
+pub(in crate::app::factory::ui) fn tone(s: TaskState, c: &theme::Palette) -> Color32 {
     match s {
         TaskState::Blocked | TaskState::NeedsHuman => c.amber,
         TaskState::Failed | TaskState::Interrupted => c.red,
@@ -11,10 +11,10 @@ pub(super) fn tone(s: TaskState, c: &theme::Palette) -> Color32 {
     }
 }
 
-pub(super) fn allow_motion(ui: &egui::Ui) -> bool {
+pub(in crate::app::factory::ui) fn allow_motion(ui: &egui::Ui) -> bool {
     ui.style().animation_time > 0. && theme::allow_motion(ui.ctx())
 }
-pub(super) fn status_icon(
+pub(in crate::app::factory::ui) fn status_icon(
     ui: &egui::Ui,
     rect: egui::Rect,
     state: TaskState,
@@ -370,8 +370,13 @@ impl Pui {
                     .show(ui, |ui| {
                         if rows.is_empty() {
                             ui.add_space(12.);
+                            if self.factory.store.intents.is_empty() {
+                                ui.label("No tasks yet.");
+                                ui.label(theme::small(ui, "Choose New task to describe some work, or send a chat here from the sidebar."));
+                                return;
+                            }
                             ui.label("No matching tasks.");
-                            if ui.button("Clear filters").clicked() {
+                            if action_pill(ui, "Clear filters", theme::palette(ui.ctx()).muted, false, true).clicked() {
                                 self.factory.desk.search.clear();
                                 self.factory.desk.filter = None;
                                 ui.memory_mut(|m| m.request_focus(search_id));
@@ -456,16 +461,18 @@ fn task_row(ui: &mut egui::Ui, row: &Row, selected: bool, motion: bool) -> egui:
     );
     let title_width = width - 46. - meta.size().x;
     let stacked = title_width < 115.;
-    let title = egui::WidgetText::from(RichText::new(&row.title).size(13.).strong().color(c.text))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Wrap),
-            if stacked { width - 44. } else { title_width },
-            egui::TextStyle::Body,
-        );
+    let job = egui::WidgetText::from(RichText::new(&row.title).size(13.).strong().color(c.text))
+        .into_layout_job(ui.style(), egui::FontSelection::Default, Align::Min);
+    let mut job = std::sync::Arc::unwrap_or_clone(job);
+    // Two lines at most; the full title is on hover.
+    job.wrap.max_width = if stacked { width - 44. } else { title_width };
+    job.wrap.max_rows = 2;
+    job.wrap.break_anywhere = false;
+    let title = ui.fonts(|f| f.layout_job(job));
+    let elided = title.elided;
     let height = title.size().y + if stacked { meta.size().y + 2. } else { 0. };
     let (rect, res) =
-        ui.allocate_exact_size(Vec2::new(width, (height + 12.).max(38.)), Sense::click());
+        ui.allocate_exact_size(Vec2::new(width, (height + 14.).max(40.)), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let fill = if selected {
@@ -473,7 +480,7 @@ fn task_row(ui: &mut egui::Ui, row: &Row, selected: bool, motion: bool) -> egui:
         } else if res.hovered() {
             c.hover
         } else {
-            c.sidebar
+            Color32::TRANSPARENT
         };
         p.rect_filled(rect, 7., fill);
         if res.has_focus() || selected {
@@ -532,6 +539,11 @@ fn task_row(ui: &mut egui::Ui, row: &Row, selected: bool, motion: bool) -> egui:
             format!("{}, {}, {}", row.title, row.status.label(), row.location),
         )
     });
+    let res = if elided {
+        res.on_hover_text(&row.title)
+    } else {
+        res
+    };
     if res.enabled() && res.has_focus() && !res.hovered() {
         res.show_tooltip_text(row.status.label());
     }

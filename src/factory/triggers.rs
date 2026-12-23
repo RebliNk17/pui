@@ -71,6 +71,12 @@ impl ScheduledTriggerRule {
 pub struct JiraTriggerConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Where watched tickets are worked on. Chosen when watching is turned on.
+    #[serde(default)]
+    pub repo: Option<PathBuf>,
+    /// The first sync after turning watching on only records current statuses.
+    #[serde(default)]
+    pub primed: bool,
     /// Optional Jira project key filter (e.g. `ALTM`, or empty/`*` for any project).
     #[serde(default = "default_jira_project")]
     pub project_key: String,
@@ -117,6 +123,8 @@ impl Default for JiraTriggerConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            repo: None,
+            primed: false,
             project_key: default_jira_project(),
             trigger_statuses: default_jira_statuses(),
             only_assigned_to_me: true,
@@ -221,6 +229,20 @@ impl TriggerConfig {
         pr + jira + sched
     }
 
+    /// Returns true when this sync only recorded where tickets already are.
+    pub fn prime_jira(&mut self, tickets: &[(String, String)], now: u64) -> bool {
+        if !self.jira.enabled || self.jira.primed {
+            return false;
+        }
+        for (key, status) in tickets {
+            if self.jira.matches_ticket(key, status) {
+                self.record_fingerprint(jira_fingerprint(key, status), now);
+            }
+        }
+        self.jira.primed = true;
+        true
+    }
+
     fn record_fingerprint(&mut self, fp: String, now: u64) -> bool {
         if self.seen_fingerprints.contains_key(&fp) {
             return false;
@@ -281,6 +303,14 @@ pub struct TriggerOutcome {
     pub auto_launch: bool,
 }
 
+fn jira_fingerprint(key: &str, status: &str) -> String {
+    format!(
+        "jira:{}:{}",
+        key.to_ascii_uppercase(),
+        status.trim().to_ascii_lowercase()
+    )
+}
+
 /// Evaluates an incoming Jira ticket status signal against `store.triggers.jira` and,
 /// when a ticket enters a configured planning/development status (e.g. `In Progress`),
 /// enqueues a deduplicated Software Factory Intent to run its SDLC lifecycle.
@@ -310,11 +340,7 @@ pub fn handle_jira_signal(
         return None;
     }
 
-    let dedup_key = format!(
-        "jira:{}:{}",
-        signal.key.to_ascii_uppercase(),
-        signal.status.trim().to_ascii_lowercase()
-    );
+    let dedup_key = jira_fingerprint(&signal.key, &signal.status);
     if !store.triggers.record_fingerprint(dedup_key, now) {
         return None;
     }

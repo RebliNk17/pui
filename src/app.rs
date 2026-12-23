@@ -701,10 +701,17 @@ impl Pui {
                 app.open_automation();
             } else if let Some(tab) = options.demo_factory.as_deref() {
                 app.open_factory();
+                // The narrow variants only change the window size.
+                let tab = match tab {
+                    "narrow-new-task" => "new-task-review",
+                    "narrow-queue" => "queue",
+                    "narrow-failed-review" => "failed-review",
+                    tab => tab,
+                };
                 // Keep the native sample exhibit independent of session titles in the global sidebar.
                 app.prefs.hide_sidebar = true;
                 app.factory.tab = match tab {
-                    "queue" => factory::FactoryTab::Queue,
+                    "queue" | "new-task" | "new-task-review" => factory::FactoryTab::Queue,
                     "context" => factory::FactoryTab::Context,
                     "governance" => factory::FactoryTab::Governance,
                     "audit" => factory::FactoryTab::Observability,
@@ -3407,6 +3414,8 @@ impl eframe::App for Pui {
                 .inspector
                 .as_ref()
                 .is_some_and(|i| self.factory.open && i.confirm_cancel)
+            // Factory closes its own panes, menus and search first.
+            && !(self.factory.open && self.factory_handles_escape(ctx))
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if leaving_board && !(self.factory.open && self.factory.inspector.take().is_some()) {
             self.kanban.open = false;
@@ -3483,20 +3492,8 @@ impl eframe::App for Pui {
                     .bind_browser_owner(&self.prefs.cwd, &capture_owner);
             }
             let side_chat_workspace = !worker_browser_visible && self.side_chat_workspace(ctx);
-            if worker_browser_visible && self.factory.open {
-                egui::TopBottomPanel::top("factory-worker-browser-banner").show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if prompt_ui::text_link(ui, "Back to Factory", Icon::ArrowLeft, true)
-                            .clicked()
-                        {
-                            self.files.close();
-                        }
-                        ui.label(theme::small(
-                            ui,
-                            "Worker inspection · Sign in here if the site asks",
-                        ));
-                    });
-                });
+            if worker_browser_visible {
+                self.worker_browser_banner(ctx);
             }
             let central = if side_chat_workspace {
                 false

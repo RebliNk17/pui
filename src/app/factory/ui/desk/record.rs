@@ -47,6 +47,28 @@ impl Pui {
     ) {
         let c = theme::palette(ui.ctx());
         let tone = rail::tone(state, c);
+        // A worker that needs an answer comes first: the run cannot move without it.
+        if let Some(r) = run
+            && r.status == RunStatus::Running
+            && let Some(aid) = r
+                .stages
+                .get(r.current_stage_idx)
+                .and_then(|s| s.agent_id.clone())
+            && self.factory_worker_asking(&aid)
+            && self
+                .factory
+                .inspector
+                .as_ref()
+                .is_none_or(|i| i.agent_id != aid)
+        {
+            ui.label(
+                RichText::new("The worker needs your answer")
+                    .size(16.)
+                    .strong(),
+            );
+            self.factory_worker_question(ui, &aid);
+            ui.add_space(8.);
+        }
         if let Some(r) = run
             && r.status == RunStatus::NeedsHuman
             && !r.unresolved_worker
@@ -77,7 +99,7 @@ impl Pui {
                 ),
                 TaskState::Blocked => (
                     format!("{cap} needs recovery"),
-                    "No worker is running. Review the saved output, fix the missing input or access, then retry. Earlier passed steps are retained when the retry starts at this step.",
+                    "No worker is running. Read the saved report, fix what was missing, then retry. Steps before Build are kept.",
                 ),
                 TaskState::Running => (
                     format!("{cap} is running"),
@@ -97,7 +119,7 @@ impl Pui {
                 ),
                 TaskState::Draft => (
                     "Draft task".into(),
-                    "Review the original request before starting work.",
+                    "Edit it, or start work when it looks right.",
                 ),
                 TaskState::Queued if action == IntentAction::WaitingForLane => {
                     ("Waiting for a lane".into(), "Starts when a lane is free.")
@@ -146,7 +168,7 @@ impl Pui {
                             if let Some(stage) = run.and_then(|r| r.stages.get(r.current_stage_idx))
                                 && !stage.artifact.trim().is_empty()
                             {
-                                ui.collapsing("Saved worker output", |ui| {
+                                disclosure(ui, "Saved worker output", "saved-worker-output", false, |ui| {
                                     let output = crate::factory::context::truncate_utf8(&stage.artifact, 12000);
                                     ui.add(egui::Label::new(output).wrap().selectable(true));
                                 });
@@ -222,11 +244,7 @@ impl Pui {
                                 let retry = action == IntentAction::Retry;
                                 let resume_step = if retry {
                                     run.and_then(|r| {
-                                        let passed = r
-                                            .stages
-                                            .iter()
-                                            .take_while(|s| s.status == StageStatus::Passed)
-                                            .count();
+                                        let passed = r.resumable_steps();
                                         (passed > 0 && passed < r.stages.len())
                                             .then(|| (passed + 1, r.stages[passed].capability.label()))
                                     })
@@ -234,14 +252,14 @@ impl Pui {
                                     None
                                 };
                                 let btn_label = if let Some((step_no, stage_lbl)) = resume_step {
-                                    format!("Retry {stage_lbl} (step {step_no})")
+                                    if stage_lbl == "Build" { format!("Run Build again (step {step_no})") } else { format!("Retry {stage_lbl} (step {step_no})") }
                                 } else if retry {
                                     "Run again".to_owned()
                                 } else {
                                     "Start task".to_owned()
                                 };
                                 let tip = if let Some((_, stage_lbl)) = resume_step {
-                                    format!("Retry from failed step ({stage_lbl}); keeps earlier passed steps and outputs.")
+                                    format!("Starts again at {stage_lbl} and keeps the steps before it. The earlier worktree stays on disk.")
                                 } else if retry {
                                     "Start a new run from the beginning.".to_owned()
                                 } else {
@@ -261,9 +279,17 @@ impl Pui {
                                     self.launch_factory_intent_from_ui(&task.id);
                                 }
                             }
+                            if run.is_none()
+                                && matches!(task.status, IntentStatus::Draft | IntentStatus::Queued)
+                                && action_pill(ui, "Edit task", c.muted, false, !self.demo)
+                                    .clicked()
+                                && let Err(err) = self.edit_factory_task(&task.id)
+                            {
+                                self.factory.error = Some(err);
+                            }
                             if let Some(r) = run
                                 && r.status == RunStatus::Running
-                                && ui.button("Cancel run…").clicked()
+                                && action_pill(ui, "Cancel run…", c.red, false, true).clicked()
                             {
                                 request_confirm(
                                     ui.ctx(),
@@ -419,7 +445,7 @@ impl Pui {
                     ""
                 };
                 let width = ui.available_width();
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 36.), Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 40.), Sense::hover());
                 let response = ui.interact(rect, id.with("toggle"), Sense::click());
                 if response.clicked() {
                     fold.toggle(ui);
@@ -431,7 +457,23 @@ impl Pui {
                     } else {
                         tint(c.surface, hue, 0.05)
                     };
-                    painter.rect_filled(rect, 0., fill);
+                    // Follow the card's rounded corners on its first and last row.
+                    let top = if idx == 0 { 7 } else { 0 };
+                    let bottom = if idx + 1 == r.stages.len() && !fold.is_open() {
+                        7
+                    } else {
+                        0
+                    };
+                    painter.rect_filled(
+                        rect,
+                        egui::CornerRadius {
+                            nw: top,
+                            ne: top,
+                            sw: bottom,
+                            se: bottom,
+                        },
+                        fill,
+                    );
                     if response.has_focus() {
                         painter.rect_stroke(
                             rect,
@@ -521,7 +563,7 @@ impl Pui {
                     ui.push_id(id.with("body"), |ui| self.desk_step_body(ui, r, idx, s, c));
                 });
                 if idx + 1 < r.stages.len() {
-                    ui.separator();
+                    ui.add(egui::Separator::default().spacing(1.));
                 }
             }
         });
@@ -591,95 +633,6 @@ impl Pui {
                 crate::app::factory::inspector::contained_markdown(ui, &s.summary);
             } else if s.status == StageStatus::Pending && s.attempt == 0 {
                 ui.label(theme::small(ui, "Not started. No worker output yet."));
-            }
-
-            // Interactive human-in-the-loop review & input directly inside any WaitingHuman step.
-            if s.status == StageStatus::WaitingHuman
-                && r.status == RunStatus::NeedsHuman
-                && (!r.failed_review() || self.factory_host_consent_pending(&r.id))
-            {
-                ui.add_space(4.);
-                let pending_dialog_summary = inspectable.as_deref().and_then(|aid| {
-                    let st = if aid == self.agents.active {
-                        Some(&self.state)
-                    } else {
-                        self.agents.parked.get(aid).map(|chat| &chat.state)
-                    };
-                    st.and_then(|s| s.dialogs.front()).map(|d| {
-                        let title = protocol::string(d, "title");
-                        if title.is_empty() {
-                            "Worker is waiting for approval or input.".to_owned()
-                        } else {
-                            title.lines().next().unwrap_or(title).to_owned()
-                        }
-                    })
-                });
-                if let Some(prompt_title) = pending_dialog_summary {
-                    ui.label(
-                        RichText::new(format!("Worker request: {prompt_title}"))
-                            .size(12.)
-                            .strong()
-                            .color(c.amber),
-                    );
-                } else if let Some(gate) = &r.pending_gate {
-                    ui.label(RichText::new(&gate.reason).size(12.).color(c.amber));
-                }
-                let ready = r.evidence.scorecard.release_ready();
-                let host_consent = self.factory_host_consent_pending(&r.id);
-                let note = self
-                    .factory
-                    .gate_note_inputs
-                    .entry(r.id.clone())
-                    .or_default();
-                ui.add(
-                    egui::TextEdit::singleline(note)
-                        .id_salt(("desk-step-gate-note", &r.id, idx))
-                        .hint_text("Add guidance, answer, or revision note…")
-                        .desired_width(f32::INFINITY)
-                        .font(FontId::proportional(12.0)),
-                );
-                let current_note = note.clone();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6., 6.);
-                    if ready || host_consent {
-                        let approve_lbl = if host_consent {
-                            "Approve host action"
-                        } else {
-                            "Approve & continue"
-                        };
-                        if action_pill(ui, approve_lbl, c.green, true, !self.demo).clicked() {
-                            self.approve_factory_gate(&r.id, false, current_note.clone());
-                            self.factory.gate_note_inputs.remove(&r.id);
-                        }
-                    } else if action_pill(
-                        ui,
-                        "Override & advance",
-                        c.amber,
-                        true,
-                        !self.demo && !current_note.trim().is_empty(),
-                    )
-                    .on_disabled_hover_text(
-                        "Enter a brief rationale above to override and advance.",
-                    )
-                    .clicked()
-                    {
-                        self.approve_factory_gate(&r.id, true, current_note.clone());
-                        self.factory.gate_note_inputs.remove(&r.id);
-                    }
-                    if action_pill(
-                        ui,
-                        "Request revision",
-                        c.accent,
-                        false,
-                        !self.demo && !current_note.trim().is_empty(),
-                    )
-                    .on_disabled_hover_text("Enter revision instructions above first.")
-                    .clicked()
-                    {
-                        self.request_factory_revision(&r.id, current_note.clone());
-                        self.factory.gate_note_inputs.remove(&r.id);
-                    }
-                });
             }
 
             self.stage_conversations(ui, r, idx);

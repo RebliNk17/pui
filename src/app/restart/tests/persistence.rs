@@ -350,3 +350,68 @@ fn agents_gate_rejects_live_clients_and_running_nodes() {
     app.agents.nodes.get_mut(&id).unwrap().stopped = true;
     assert!(app.agents_sleeping_for_update());
 }
+
+#[test]
+fn finished_helpers_are_never_saved_or_restored_as_chats() {
+    let mut source = app();
+    for (id, name) in [
+        ("agent-30", "Finished helper"),
+        ("agent-31", "Real empty chat"),
+        ("agent-32", "Helper with a draft"),
+    ] {
+        source.restore_composer_agent(Some(id), name, "/fixture".as_ref(), None, true);
+    }
+    for id in ["agent-30", "agent-32"] {
+        source.agents.nodes.get_mut(id).unwrap().background = true;
+    }
+    source.agents.parked.get_mut("agent-32").unwrap().draft = "Keep me".into();
+    let saved = capture(&mut source);
+    let has =
+        |list: &[Checkpoint], id: &str| list.iter().any(|c| c.agent_id.as_deref() == Some(id));
+    assert!(!has(&saved, "agent-30"));
+    assert!(has(&saved, "agent-31") && has(&saved, "agent-32"));
+
+    // Entries left behind by older versions.
+    let entry = |id: &str, name: &str, draft: &str, notice: &str| Checkpoint {
+        agent_id: Some(id.into()),
+        name: name.into(),
+        draft: draft.into(),
+        notice: notice.into(),
+        cwd: "/fixture".into(),
+        blank: true,
+        parked: true,
+        ..Default::default()
+    };
+    let mut restored = app();
+    restored.prefs.saved_background_tasks.agents = vec![background_tasks::SavedBgAgent {
+        id: "agent-40".into(),
+        name: "Review the branch".into(),
+        ..Default::default()
+    }];
+    restored.prefs.restart_checkpoints = vec![
+        entry("agent-40", "Review the branch", "", ""),
+        entry("agent-41", "Factory · Secure · Fixer", "", ""),
+        entry("agent-42", "Lifecycle audit", "", "Interrupted"),
+        entry("agent-43", "Factory · Secure · Fixer", "Unsent", ""),
+        entry("agent-44", "New conversation", "", ""),
+        Checkpoint {
+            path: Some("/fixture/saved.jsonl".into()),
+            ..entry("agent-45", "Saved chat", "", "Interrupted")
+        },
+    ];
+    restored.restart_pending = restored.prefs.restart_checkpoints.clone();
+    restored.restore_agents();
+    restored.restore_parked_composers();
+    let ids: Vec<_> = restored.agents.parked.keys().map(String::as_str).collect();
+    assert_eq!(ids, ["agent-43", "agent-44", "agent-45"]);
+    assert_eq!(restored.agents.parked["agent-43"].draft, "Unsent");
+    let saved = capture(&mut restored);
+    for id in ["agent-40", "agent-41", "agent-42"] {
+        assert!(!has(&saved, id), "{id} came back");
+    }
+    assert_eq!(
+        restored.prefs.saved_background_tasks.agents.len(),
+        1,
+        "Background tasks history is kept"
+    );
+}

@@ -24,7 +24,8 @@ impl Pui {
         let Some(path) = node.path.as_ref() else {
             return false;
         };
-        if !node.settled
+        if self.owns_factory_work(id)
+            || !node.settled
             || node.stopped
             || node.failure.is_some()
             || node.setup_pending()

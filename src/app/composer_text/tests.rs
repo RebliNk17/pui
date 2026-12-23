@@ -20,7 +20,7 @@ fn visual_document_edits_markdown_in_place_and_keeps_formatted_source() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    changed = edit_document(ui, id, source, "Type here").changed();
+                    changed = edit_document(ui, id, source, "Type here", 4).changed();
                 });
             },
         );

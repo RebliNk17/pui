@@ -88,6 +88,7 @@ fn rewind_waits_for_ack_restores_prompt_and_images_and_preserves_unsent_draft() 
     assert!(app.history_pending.is_some());
     assert!(app.history_event(&result(&id, json!({"success":true,"files":0}))));
     assert_eq!(app.draft, "Original prompt");
+    assert!(app.state.notice.is_none(), "the composer already shows it");
     assert_eq!(app.draft_images.images().len(), 1);
     assert_eq!(app.history_drafts[0].text, "Unsent draft");
     assert!(app.deliveries.is_empty());
@@ -606,6 +607,8 @@ fn undo_rewind_restores_session_jsonl_files_and_draft_via_inline_banner() {
     app.loading_chat = false;
     assert!(app.undo_rewind.is_some());
     assert_eq!(app.draft, "Original prompt");
+    let notice = app.state.notice.as_deref().unwrap();
+    assert!(notice.starts_with("Captured files restored"), "{notice}");
     assert_eq!(app.history_drafts.len(), 1);
 
     // Render composer and click "Undo rewind" in the inline banner.

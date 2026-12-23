@@ -430,7 +430,7 @@ impl FactoryStore {
                     "tests/webhook_backoff.rs".into(),
                 ],
                 protected_files_touched: vec![],
-            },
+             ..Default::default() },
             evaluator_summary: Some("VERDICT: PASS — All 2 acceptance criteria verified against git diff and test output.".into()),
             security_summary: Some("SECURITY_VERDICT: PASS — No secrets, injection vectors, or policy violations found.".into()),
             scorecard: AssuranceScorecard {
@@ -567,6 +567,7 @@ mod tests {
             lines_removed: 12,
             changed_files: vec!["src/api.rs".into()],
             protected_files_touched: vec![],
+            ..Default::default()
         };
 
         // GateOnRelease: auto-proceeds through Build, pauses at Release.
@@ -615,6 +616,7 @@ mod tests {
             lines_removed: 2,
             changed_files: vec![".github/workflows/deploy.yml".into()],
             protected_files_touched: vec![".github/workflows/deploy.yml".into()],
+            ..Default::default()
         };
         assert!(matches!(
             policy.evaluate_gate(&intent, Capability::Release, &passing_score, &prod_diff, 1.0, 2.0),
@@ -637,6 +639,7 @@ mod tests {
             lines_removed: 0,
             changed_files: vec!["src/config.rs".into(), "k8s/prod/deploy.yaml".into()],
             protected_files_touched: vec![],
+            ..Default::default()
         };
         let patch = "+++ b/src/config.rs\n+const TOKEN: &str = \"ghp_1234567890abcdef\";\n";
         let findings = assurance::scan_diff_for_security(patch, &diff, &policy);

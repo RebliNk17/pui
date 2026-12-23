@@ -59,6 +59,8 @@ pub enum Icon {
     Box,
     Slash,
     At,
+    Eye,
+    List,
 }
 
 pub fn draw(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
@@ -107,6 +109,29 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
         );
     };
     match icon {
+        Icon::Eye => {
+            // Two mirrored arcs around a pupil.
+            let lid = |sign: f32| {
+                (0..=24)
+                    .map(|i| {
+                        let t = i as f32 / 24.0;
+                        pt(
+                            -7.0 + 14.0 * t,
+                            sign * 4.6 * (std::f32::consts::PI * t).sin(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            p.add(egui::Shape::line(lid(-1.0), s));
+            p.add(egui::Shape::line(lid(1.0), s));
+            p.circle_stroke(c, 2.0 * scale, s);
+        }
+        Icon::List => {
+            for y in [-4.5, 0.0, 4.5] {
+                p.circle_filled(pt(-5.5, y), 1.1 * scale, color);
+                line((-2.0, y), (6.5, y));
+            }
+        }
         Icon::Check => {
             line((-5.0, 0.0), (-1.0, 4.0));
             line((-1.0, 4.0), (6.0, -4.0));

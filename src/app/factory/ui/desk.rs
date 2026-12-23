@@ -6,7 +6,7 @@ use std::collections::HashMap;
 #[cfg(test)]
 mod interaction_tests;
 mod links;
-mod rail;
+pub(super) mod rail;
 mod record;
 
 const PHASES: [&str; 6] = [
@@ -225,7 +225,7 @@ impl Pui {
             .cloned()
         else {
             egui::Frame::NONE.inner_margin(inset).show(ui, |ui| {
-                if narrow && ui.button("‹ Task list").clicked() {
+                if narrow && action_pill(ui, "‹ Task list", c.muted, false, true).clicked() {
                     self.factory.desk.detail_open = false;
                     self.factory.desk.focus_row = true;
                 }
@@ -255,7 +255,7 @@ impl Pui {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = Vec2::new(8., 4.);
                 if narrow {
-                    let back = ui.button("‹ Task list");
+                    let back = action_pill(ui, "‹ Task list", c.muted, false, true);
                     if std::mem::take(&mut self.factory.desk.focus_back) { back.request_focus(); }
                     if back.clicked() {
                         self.factory.desk.detail_open = false;
@@ -329,8 +329,7 @@ impl Pui {
                                 Some(brief) => crate::markdown::show(ui, brief),
                             }
                         });
-                        if ui
-                            .button("Create a follow-up task")
+                        if action_pill(ui, "Create a follow-up task", c.accent, false, true)
                             .on_hover_text("Review a new draft; the original task stays unchanged.")
                             .clicked()
                             && let Err(err) = self.review_task_follow_up(&intent.id)

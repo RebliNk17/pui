@@ -60,41 +60,213 @@ fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
     let _ = theme::badge(ui, label, color);
 }
 
-fn action_pill(
+/// The icon for a Factory action. `None` keeps text: choices an icon cannot express.
+fn action_icon(label: &str) -> Option<Icon> {
+    let name = label.trim_start_matches("✦ ").trim_end_matches('…');
+    Some(match name {
+        "Close" | "Cancel" | "Close preview" | "Clear filters" => Icon::Close,
+        "Cancel run" | "Cancel structuring" => Icon::Stop,
+        "Discard" | "Remove" | "Unlink" => Icon::Trash,
+        "Draft with AI" => Icon::Spark,
+        "Undo AI changes" | "Restore default" | "Reset demo" => Icon::Rewind,
+        "Edit" | "Edit task" | "Continue draft" => Icon::Edit,
+        "Markdown" => Icon::File,
+        "Split" => Icon::Sidebar,
+        "Preview" | "Read" | "Preview change" | "View evidence" | "View checkpoint"
+        | "Show evidence" => Icon::Eye,
+        "Inspect worker" => Icon::Details,
+        "Open task" | "Show run" => Icon::ArrowRight,
+        "‹ Task list" | "Back to chat" => Icon::ArrowLeft,
+        "New task"
+        | "New blueprint"
+        | "Add decision"
+        | "Add service"
+        | "Add path"
+        | "Add rule"
+        | "Attach files"
+        | "Create a follow-up task" => Icon::Plus,
+        "Add to queue" => Icon::Clock,
+        "Launch" | "Start work" | "Start task" => Icon::Play,
+        "Request revision" | "Send revision to Build" => Icon::Message,
+        "Review worker exit" => Icon::Shield,
+        "List" => Icon::List,
+        "Kanban" => Icon::Board,
+        "Sync Jira" | "Syncing" | "Check Jira now" | "Syncing Jira" | "Retry" | "Run again"
+        | "Rescan repository" | "Scan repository" => Icon::Refresh,
+        "Watch Jira" | "Stop watching" => Icon::Bell,
+        "Load from repo" | "Export report" | "Export original" => Icon::ArrowDown,
+        "Save to repo" | "Save and write to repo" => Icon::ArrowUp,
+        "Save blueprint" | "Save again" | "Apply change" => Icon::Check,
+        "Use the open repository" => Icon::Folder,
+        _ if name.starts_with("Retry ") || name.starts_with("Run Build again") => Icon::Refresh,
+        _ if name.starts_with("Resume ") => Icon::Play,
+        _ => return None,
+    })
+}
+
+/// Borderless Factory control: an icon with its name on hover, or quiet text for a
+/// choice. Only the consequential decisions in `labelled` pair the two.
+pub(super) fn action_pill(
     ui: &mut egui::Ui,
     label: &str,
     hue: Color32,
     primary: bool,
     enabled: bool,
 ) -> egui::Response {
+    sized_pill(ui, label, hue, primary, enabled, CONTROL)
+}
+
+/// Every Factory control in a row shares this height, so their centers line up.
+const CONTROL: f32 = 28.0;
+
+/// Padding of a card whose first row holds controls. That row is taller than its
+/// text, so the top inset is smaller to look equal to the bottom one. The right
+/// inset lines a trailing icon's glyph, not its hit area, up with the text margin.
+fn header_card() -> egui::Margin {
+    egui::Margin {
+        left: 14,
+        right: 8,
+        top: 6,
+        bottom: 12,
+    }
+}
+
+/// Disclosure whose arrow starts at the content edge, like the text around it.
+pub(super) fn disclosure(
+    ui: &mut egui::Ui,
+    title: impl Into<egui::WidgetText>,
+    id: impl std::hash::Hash,
+    open: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let padding = ui.spacing().button_padding;
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding.x = 0.0;
+        ui.spacing_mut().indent = 14.0;
+        ui.spacing_mut().interact_size.y = CONTROL;
+        egui::CollapsingHeader::new(title)
+            .id_salt(id)
+            .default_open(open)
+            .show(ui, |ui| {
+                ui.spacing_mut().button_padding = padding;
+                body(ui);
+            });
+    });
+}
+
+fn sized_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    hue: Color32,
+    primary: bool,
+    enabled: bool,
+    side: f32,
+) -> egui::Response {
     let colors = theme::palette(ui.ctx());
-    let fill = if !enabled {
-        colors.surface
-    } else if primary {
-        hue.gamma_multiply(0.20)
+    let decision = if label.starts_with("Approve") || label == "Use this evidence" {
+        Some(Icon::Check)
+    } else if label == "Start now" {
+        Some(Icon::Play)
+    } else if label == "Structure with AI" {
+        Some(Icon::Spark)
+    } else if label.starts_with("Retry ") {
+        Some(Icon::Refresh)
+    } else if label.contains("verride") {
+        Some(Icon::Shield)
     } else {
-        colors.surface
+        None
     };
-    let stroke = if !enabled {
-        colors.border
-    } else if primary {
-        hue.gamma_multiply(0.45)
+    let icon = decision.or_else(|| action_icon(label));
+    let show_text = decision.is_some() || icon.is_none();
+    let size = if show_text {
+        let text = ui
+            .fonts(|f| f.layout_no_wrap(label.to_owned(), FontId::proportional(12.0), colors.text));
+        let gutter = if icon.is_some() { 22.0 } else { 0.0 };
+        Vec2::new(
+            (text.size().x + gutter + 18.0).min(ui.max_rect().width().max(side)),
+            side,
+        )
     } else {
-        colors.border
+        Vec2::splat(side)
     };
-    let fg = if !enabled { colors.dim } else { colors.text };
-    let resp = ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(label).size(11.5).color(fg))
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, stroke))
-            .corner_radius(7)
-            .min_size(Vec2::new(0.0, 26.0)),
-    );
-    if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let response = ui.add_enabled(enabled, |ui: &mut egui::Ui| {
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let enabled = ui.is_enabled();
+        let hot = enabled && (response.hovered() || response.has_focus());
+        let color = if !enabled {
+            colors.dim.gamma_multiply(0.6)
+        } else if hot {
+            colors.text
+        } else if primary {
+            hue
+        } else {
+            colors.muted
+        };
+        let tinted = enabled && primary;
+        if tinted || hot {
+            ui.painter().rect_filled(
+                rect,
+                7,
+                if tinted {
+                    hue.gamma_multiply(if hot { 0.24 } else { 0.13 })
+                } else {
+                    colors.hover
+                },
+            );
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                7,
+                Stroke::new(1.0_f32, colors.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if let Some(icon) = icon {
+            let center = if show_text {
+                egui::pos2(rect.left() + 17.0, rect.center().y)
+            } else {
+                rect.center()
+            };
+            icons::draw_fitted(ui, center, 14.0, icon, color);
+        }
+        if show_text {
+            let left = rect.left() + if icon.is_some() { 31.0 } else { 9.0 };
+            let text = egui::WidgetText::from(RichText::new(label).size(12.0)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                (rect.right() - left - 4.0).max(1.0),
+                egui::TextStyle::Body,
+            );
+            let pos = egui::pos2(left, rect.center().y - text.size().y * 0.5);
+            let color = if enabled { colors.text } else { color };
+            ui.painter()
+                .galley_with_override_text_color(pos, text, color);
+        }
+        // Icons have no text to find; tests locate them by name.
+        #[cfg(test)]
+        if !show_text {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(1.0),
+                Color32::TRANSPARENT,
+            );
+        }
+        response
+    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if !show_text {
+        let name = label.trim_start_matches("✦ ");
+        response
+            .on_hover_text(name)
+            .on_disabled_hover_text(name)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
-        resp
+        response
     }
 }
 
@@ -321,6 +493,45 @@ fn apply_markdown_format(
 /// Rich WYSIWYG-style Markdown Editor with a formatting toolbar (converts clicks to
 /// clean Markdown) and instant Preview / Split / Markdown view modes rendered via
 /// Pui's native themed Markdown engine.
+fn markdown_tool(ui: &mut egui::Ui, label: &str, tip: &str, width: f32) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let hot = ui.is_enabled() && (response.hovered() || response.has_focus());
+    if hot {
+        ui.painter().rect_filled(rect, 6, colors.hover);
+    }
+    let color = if hot { colors.text } else { colors.muted };
+    let icon = match label {
+        "❝" => Some(Icon::Quote),
+        "•" => Some(Icon::List),
+        "`x`" => Some(Icon::Code),
+        _ => None,
+    };
+    if let Some(icon) = icon {
+        icons::draw_fitted(ui, rect.center(), 13.0, icon, color);
+    } else {
+        let mut text = RichText::new(label).size(12.0).color(color);
+        if label == "B" {
+            text = text.strong();
+        } else if label == "I" {
+            text = text.italics();
+        }
+        let galley = egui::WidgetText::from(text).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, color);
+    }
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
+    response
+        .on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn wysiwyg_markdown_editor(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
@@ -328,6 +539,18 @@ fn wysiwyg_markdown_editor(
     hint: &str,
     value: &mut String,
     mode: &mut ContextEditorMode,
+) -> bool {
+    markdown_editor(ui, id_salt, title, hint, value, mode, 4)
+}
+
+fn markdown_editor(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    title: &str,
+    hint: &str,
+    value: &mut String,
+    mode: &mut ContextEditorMode,
+    rows: usize,
 ) -> bool {
     let colors = theme::palette(ui.ctx());
     let mut changed = false;
@@ -351,75 +574,52 @@ fn wysiwyg_markdown_editor(
         .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
+            ui.spacing_mut().interact_size.y = CONTROL;
 
-            // Top bar: Title + Mode selector (Preview / Split / Markdown)
+            // One quiet row: title, view modes, then formatting for the editing modes.
             egui::Frame::new()
-                .fill(Color32::TRANSPARENT)
-                .inner_margin(egui::Margin::symmetric(12, 8))
+                .inner_margin(egui::Margin::symmetric(12, 5))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    // Tighter in a narrow window, so no single tool wraps onto its own row.
+                    let tool_width = if ui.available_width() < 500.0 {
+                        20.0
+                    } else {
+                        26.0
+                    };
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
                         ui.label(RichText::new(title).size(12.5).strong().color(colors.text));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for m in ContextEditorMode::ALL {
-                                let active = *mode == m;
-                                if action_pill(ui, m.label(), colors.accent, active, true).clicked()
-                                {
-                                    *mode = m;
-                                }
+                        ui.add_space(8.0);
+                        for m in ContextEditorMode::ALL {
+                            if action_pill(ui, m.label(), colors.accent, *mode == m, true).clicked()
+                            {
+                                *mode = m;
                             }
-                        });
+                        }
+                        if *mode == ContextEditorMode::Preview {
+                            return;
+                        }
+                        ui.add_space(6.0);
+                        for (label, tip, pre, suf, ph) in [
+                            ("H2", "Heading", "\n## ", "\n", "Section heading"),
+                            ("H3", "Subheading", "\n### ", "\n", "Subsection"),
+                            ("B", "Bold", "**", "**", "bold text"),
+                            ("I", "Italic", "*", "*", "italic text"),
+                            ("`x`", "Inline code", "`", "`", "symbol"),
+                            ("{ }", "Code block", "\n```\n", "\n```\n", "command"),
+                            ("•", "Bulleted list", "\n- ", "", "List item"),
+                            ("1.", "Numbered list", "\n1. ", "", "Step one"),
+                            ("❝", "Quote", "\n> ", "", "Important note"),
+                        ] {
+                            if markdown_tool(ui, label, tip, tool_width).clicked() {
+                                apply_markdown_format(ui.ctx(), edit_id, value, pre, suf, ph);
+                                changed = true;
+                            }
+                        }
                     });
                 });
-
-            // Preview is read-only; all editing modes share one Markdown document.
-            if *mode != ContextEditorMode::Preview {
-                let (sep, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().rect_filled(sep, 0, colors.border);
-                egui::Frame::new()
-                    .fill(colors.bg.gamma_multiply(0.55))
-                    .inner_margin(egui::Margin::symmetric(10, 5))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                            for (label, tip, pre, suf, ph) in [
-                                ("¶", "Paragraph", "", "", ""),
-                                ("H2", "Heading 2", "\n## ", "\n", "Section heading"),
-                                ("H3", "Heading 3", "\n### ", "\n", "Subsection"),
-                                ("B", "Bold", "**", "**", "bold text"),
-                                ("I", "Italic", "*", "*", "italic text"),
-                                ("`Code`", "Inline code", "`", "`", "symbol"),
-                                ("• List", "Bullet item", "\n- ", "", "List item"),
-                                ("1. List", "Numbered item", "\n1. ", "", "Step one"),
-                                ("> Quote", "Callout / Quote", "\n> ", "", "Important note"),
-                                ("</> Block", "Code block", "\n```\n", "\n```\n", "command"),
-                            ] {
-                                let resp = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(label)
-                                                .size(11.0)
-                                                .strong()
-                                                .color(colors.muted),
-                                        )
-                                        .fill(colors.surface)
-                                        .stroke(Stroke::new(1.0_f32, colors.border))
-                                        .corner_radius(6)
-                                        .min_size(Vec2::new(0.0, 22.0)),
-                                    )
-                                    .on_hover_text(tip)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if resp.clicked() {
-                                    apply_markdown_format(ui.ctx(), edit_id, value, pre, suf, ph);
-                                    changed = true;
-                                }
-                            }
-                        });
-                    });
-            }
 
             let (sep2, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
@@ -437,6 +637,7 @@ fn wysiwyg_markdown_editor(
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = gap;
                     let avail = ui.available_width();
                     let effective = if *mode == ContextEditorMode::Split && avail < 640.0 {
                         ContextEditorMode::Visual
@@ -448,8 +649,8 @@ fn wysiwyg_markdown_editor(
                             crate::markdown::show(ui, value);
                         }
                         ContextEditorMode::Visual => {
-                            changed |=
-                                composer_text::edit_document(ui, edit_id, value, hint).changed();
+                            changed |= composer_text::edit_document(ui, edit_id, value, hint, rows)
+                                .changed();
                         }
                         ContextEditorMode::Markdown => {
                             changed |= ui
@@ -458,7 +659,7 @@ fn wysiwyg_markdown_editor(
                                         .id(edit_id)
                                         .hint_text(hint)
                                         .frame(false)
-                                        .desired_rows(7)
+                                        .desired_rows(rows.max(7))
                                         .desired_width(f32::INFINITY)
                                         .font(FontId::proportional(12.2)),
                                 )
@@ -510,13 +711,134 @@ fn wysiwyg_markdown_editor(
     changed
 }
 
+/// Overriding assurance only means something once there is a candidate to release.
+fn needs_override(run: &FactoryRun) -> bool {
+    run.current_capability() == Some(Capability::Release) && !run.evidence.scorecard.release_ready()
+}
+
+/// A note and the decisions that use it, in one frame. `actions` runs primary first:
+/// right-aligned beside the caption when there is room, otherwise on its own row.
+fn decision_box<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    note: &mut String,
+    hint: &str,
+    caption: &str,
+    actions: impl FnOnce(&mut egui::Ui, &str) -> R,
+) -> R {
+    let colors = theme::palette(ui.ctx());
+    let id = ui.make_persistent_id(id);
+    let focused = ui.memory(|m| m.has_focus(id));
+    egui::Frame::new()
+        .fill(colors.bg)
+        .stroke(Stroke::new(
+            1.0_f32,
+            if focused {
+                colors.accent.gamma_multiply(0.6)
+            } else {
+                colors.border
+            },
+        ))
+        .corner_radius(10)
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 8,
+            top: 10,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 6.0);
+            ui.add(
+                egui::TextEdit::multiline(note)
+                    .id(id)
+                    .hint_text(RichText::new(hint).color(colors.muted))
+                    .frame(false)
+                    .margin(egui::Margin::ZERO)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .font(FontId::proportional(13.0)),
+            );
+            let caption = theme::small(ui, caption);
+            if ui.available_width() < 520.0 {
+                ui.add(egui::Label::new(caption).wrap());
+                return ui.horizontal_wrapped(|ui| actions(ui, note)).inner;
+            }
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), CONTROL),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    let result = actions(ui, note);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(caption).truncate());
+                    });
+                    result
+                },
+            )
+            .inner
+        })
+        .inner
+}
+
+#[derive(Clone, Copy)]
+enum Decision {
+    Approve,
+    Override,
+    Revise,
+    Retry,
+    UseEvidence,
+    Evidence,
+    Cancel,
+}
+
+/// Forms read best at a fixed measure, not stretched across the window.
+fn centered_column(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    centered_page(ui, 760.0, body);
+}
+
+enum QueueAction {
+    None,
+    Open,
+    Launch,
+    Remove,
+}
+
+fn centered_page(ui: &mut egui::Ui, max: f32, body: impl FnOnce(&mut egui::Ui)) {
+    let rect = ui.available_rect_before_wrap();
+    let width = (rect.width() - 12.0).min(max);
+    let left = rect.center().x - width * 0.5;
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(
+            egui::pos2(left, rect.top()),
+            egui::pos2(left + width, rect.bottom()),
+        )),
+        |ui| {
+            ui.set_width(width);
+            body(ui);
+        },
+    );
+}
+
+fn field(ui: &mut egui::Ui, name: &str, hint: &str) {
+    let colors = theme::palette(ui.ctx());
+    ui.spacing_mut().item_spacing.y = 5.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.y = 18.0;
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new(name).size(12.5).strong().color(colors.text));
+        if !hint.is_empty() {
+            ui.label(theme::small(ui, hint));
+        }
+    });
+}
+
 fn factory_input(ui: &mut egui::Ui, value: &mut String, hint: &str, multiline: bool) {
     let colors = theme::palette(ui.ctx());
     egui::Frame::new()
         .fill(colors.bg)
         .stroke(Stroke::new(1.0_f32, colors.border))
         .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(9, 6))
+        .inner_margin(egui::Margin::symmetric(9, if multiline { 6 } else { 4 }))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if multiline {
@@ -541,6 +863,17 @@ fn factory_input(ui: &mut egui::Ui, value: &mut String, hint: &str, multiline: b
 }
 
 impl Pui {
+    pub(in crate::app) fn factory_handles_escape(&self, ctx: &egui::Context) -> bool {
+        self.factory.tab.is_handbook()
+            || self.factory_conversation_open()
+            || (self.factory.draft.open && self.factory.tab == FactoryTab::Queue)
+            || egui::Popup::is_any_open(ctx)
+            || ctx.memory(|m| {
+                m.top_modal_layer().is_some()
+                    || m.focus_lost_by_escape(egui::Id::new("factory-task-search"))
+            })
+    }
+
     pub(in crate::app) fn factory_panel(&mut self, ctx: &egui::Context) {
         let colors = theme::palette(ctx);
         if let Some(reason) = self.factory.storage_blocked().map(str::to_owned) {
@@ -553,6 +886,17 @@ impl Pui {
                 {
                     self.factory.storage_error = None;
                     self.factory.open_store(dir);
+                }
+                if self.factory.store_lock.is_some() && self.factory.store_dir.is_some() {
+                    ui.label("Your tasks and open draft are still in memory. Free some disk space or fix the folder’s permissions, then save again.");
+                    if action_pill(ui, "Save again", colors.blue, true, true).clicked() {
+                        let failed = self.factory.storage_error.take();
+                        if self.factory.store_loaded {
+                            self.factory.persist();
+                        } else {
+                            self.factory.storage_error = failed;
+                        }
+                    }
                 }
                 if action_pill(ui, "Back to chat", colors.muted, false, true).clicked() {
                     self.factory.open = false;
@@ -602,7 +946,13 @@ impl Pui {
                 if tab == FactoryTab::Floor && !self.factory.desk.board {
                     egui::Margin::ZERO
                 } else {
-                    egui::Margin::symmetric(24, 16)
+                    // The scroll bar runs in the right gutter, not over the cards.
+                    egui::Margin {
+                        left: 24,
+                        right: 12,
+                        top: 16,
+                        bottom: 0,
+                    }
                 },
             ))
             .show(ctx, |ui| {
@@ -616,11 +966,15 @@ impl Pui {
                     self.task_desk(ui);
                     return;
                 }
+                if tab == FactoryTab::Queue && self.factory.draft.open {
+                    self.render_new_task(ui);
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(("factory-scroll", tab))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                        ui.set_width(ui.available_width() - 12.0);
                         match tab {
                             FactoryTab::Floor => self.render_factory_floor(ui, &metrics),
                             FactoryTab::Queue => self.render_factory_queue(ui),
@@ -961,9 +1315,9 @@ impl Pui {
     /// a busy factory queues the intent, a refused admission keeps the runner's error.
     fn launch_factory_intent_from_ui(&mut self, id: &str) {
         self.factory.notice = None;
-        let error_before = self.factory.error.clone();
+        self.factory.error = None;
         self.start_factory_run_for_intent(id);
-        if self.factory.error != error_before {
+        if self.factory.error.is_some() {
             return;
         }
         let status = self
@@ -997,7 +1351,7 @@ impl Pui {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Click \"+ New intent\" or use \"Send to Software Factory\" on any chat in the sidebar.",
+                            "Choose New task, or use Send to Software Factory on any chat in the sidebar.",
                         )
                         .size(12.0)
                         .color(colors.muted),
@@ -1078,21 +1432,37 @@ impl Pui {
         } else {
             reason
         };
-        let ready = run.evidence.scorecard.release_ready();
+        let ready = !needs_override(run);
+        // The desk already names the task above this card, also behind Factory settings.
+        let page = if self.factory.tab.is_handbook() {
+            self.factory_handbook_background_tab()
+        } else {
+            self.factory.tab
+        };
+        let on_desk = page == FactoryTab::Floor && !self.factory.desk.board;
         let host_consent = self.factory_host_consent_pending(&run.id);
 
         egui::Frame::new()
             .fill(colors.surface)
             .stroke(Stroke::new(1.0_f32, colors.amber.gamma_multiply(0.45)))
             .corner_radius(11)
-            .inner_margin(egui::Margin::symmetric(14, 10))
+            .inner_margin(egui::Margin::symmetric(16, 14))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().interact_size.y = 22.;
+                ui.spacing_mut().interact_size.y = CONTROL;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("{} needs review", gate_cap.label())).size(15.).strong());
-                    if self.factory.desk.board || self.factory.tab != FactoryTab::Floor {
-                        ui.label(RichText::new(&run.intent_title).size(13.).strong().color(colors.text));
+                    ui.label(
+                        RichText::new(format!("{} needs review", gate_cap.label()))
+                            .size(15.)
+                            .strong(),
+                    );
+                    if !on_desk {
+                        ui.label(
+                            RichText::new(&run.intent_title)
+                                .size(13.)
+                                .strong()
+                                .color(colors.text),
+                        );
                     }
                     if let Some(branch) = &run.branch {
                         ui.label(
@@ -1109,8 +1479,22 @@ impl Pui {
                 );
                 ui.add_space(6.0);
 
-                if gate_cap == Capability::Release && let Some(guidance) = self.factory.store.context_for(&run.repo).and_then(|p|p.capability_recipes.get(&gate_cap)).map(|r|r.instructions.trim()).filter(|s|!s.is_empty()) {
-                    ui.collapsing("Release review guidance",|ui| crate::markdown::show(ui,guidance));
+                if gate_cap == Capability::Release
+                    && let Some(guidance) = self
+                        .factory
+                        .store
+                        .context_for(&run.repo)
+                        .and_then(|p| p.capability_recipes.get(&gate_cap))
+                        .map(|r| r.instructions.trim())
+                        .filter(|s| !s.is_empty())
+                {
+                    disclosure(
+                        ui,
+                        "Release review guidance",
+                        "Release review guidance",
+                        false,
+                        |ui| crate::markdown::show(ui, guidance),
+                    );
                 }
                 // Compact 5-dimension assurance strip
                 ui.horizontal_wrapped(|ui| {
@@ -1118,11 +1502,7 @@ impl Pui {
                     for dim in AssuranceDimension::ALL {
                         let res = run.evidence.scorecard.get(dim);
                         let col = gate_color(res.status, colors);
-                        status_pill(
-                            ui,
-                            &format!("{}: {}", dim.label(), res.status.label()),
-                            col,
-                        );
+                        status_pill(ui, &format!("{}: {}", dim.label(), res.status.label()), col);
                     }
                     if run.evidence.diff.files_changed > 0 {
                         ui.label(
@@ -1138,74 +1518,80 @@ impl Pui {
                     }
                 });
 
-                ui.add_space(4.0);
-                let note = self.factory.gate_note_inputs.entry(run.id.clone()).or_default();
-                egui::CollapsingHeader::new(if ready || host_consent { "Add a review note" } else { "Write revision feedback or override rationale" })
-                    .id_salt(("factory-gate-note", &run.id))
-                    .show(ui, |ui| factory_input(ui, note, "Review note…", false));
-                let current_note = note.clone();
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    if ready || host_consent {
-                        let label = if host_consent { "Approve listed host actions".to_owned() } else { format!("Approve & run {}", gate_cap.label()) };
-                        if action_pill(
+                ui.add_space(8.0);
+                let mut note = self
+                    .factory
+                    .gate_note_inputs
+                    .get(&run.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let showing = self.factory.selected_run.as_deref() == Some(run.id.as_str());
+                let (hint, caption) = if ready || host_consent {
+                    (
+                        "Add a note, or say what should change…",
+                        "A note is optional when you approve.",
+                    )
+                } else {
+                    (
+                        "Say why it is safe to go on, or what should change…",
+                        "Not every check passed, so a reason is required.",
+                    )
+                };
+                let approve = if host_consent {
+                    "Approve listed host actions".to_owned()
+                } else {
+                    format!("Approve & run {}", gate_cap.label())
+                };
+                let choice = decision_box(
+                    ui,
+                    ("factory-gate", &run.id),
+                    &mut note,
+                    hint,
+                    caption,
+                    |ui, note| {
+                        let written = !note.trim().is_empty();
+                        let mut choice = None;
+                        if ready || host_consent {
+                            if action_pill(ui, &approve, colors.green, true, true).clicked() {
+                                choice = Some(Decision::Approve);
+                            }
+                        } else if action_pill(
                             ui,
-                            &label,
-                            colors.green,
+                            "Override and continue",
+                            colors.amber,
                             true,
-                            true,
+                            written,
                         )
+                        .on_hover_text("Records your reason in the audit log.")
+                        .on_disabled_hover_text("Write your reason first.")
                         .clicked()
                         {
-                            self.approve_factory_gate(&run.id, false, current_note.clone());
-                            self.factory.gate_note_inputs.remove(&run.id);
+                            choice = Some(Decision::Override);
                         }
-                    } else if action_pill(
-                        ui,
-                        "Record audited override & advance",
-                        colors.amber,
-                        true,
-                        !current_note.trim().is_empty(),
-                    )
-                    .on_disabled_hover_text("Enter an audit rationale above to override a failing/pending assurance gate.")
-                    .clicked()
-                    {
-                        self.approve_factory_gate(&run.id, true, current_note.clone());
-                        self.factory.gate_note_inputs.remove(&run.id);
-                    }
-                    if action_pill(
-                        ui,
-                        "Request revision",
-                        colors.accent,
-                        false,
-                        !current_note.trim().is_empty(),
-                    )
-                    .on_hover_text("Send the note above back to Build as revision instructions.")
-                    .on_disabled_hover_text("Write what should change in the note above first.")
-                    .clicked()
-                    {
-                        self.request_factory_revision(&run.id, current_note.clone());
-                        self.factory.gate_note_inputs.remove(&run.id);
-                    }
-                    let showing = self.factory.selected_run.as_deref() == Some(run.id.as_str());
-                    if (self.factory.desk.board || self.factory.tab != FactoryTab::Floor) && action_pill(ui, "Show evidence", colors.muted, showing, !showing)
-                        .on_hover_text("Show this run's checks, stages and findings below.")
-                        .on_disabled_hover_text("This run's evidence is shown below.")
-                        .clicked()
-                    {
-                        self.factory.selected_run = Some(run.id.clone());
-                    }
-                    if action_pill(ui, "Cancel run…", colors.red, false, true).clicked() {
-                        request_confirm(
-                            ui.ctx(),
-                            FactoryConfirm::CancelRun {
-                                id: run.id.clone(),
-                                title: run.intent_title.clone(),
-                            },
-                        );
-                    }
-                });
+                        if action_pill(ui, "Request revision", colors.accent, false, written)
+                            .on_hover_text("Sends the note back as instructions.")
+                            .on_disabled_hover_text("Write what should change first.")
+                            .clicked()
+                        {
+                            choice = Some(Decision::Revise);
+                        }
+                        if !on_desk
+                            && action_pill(ui, "Show evidence", colors.muted, showing, !showing)
+                                .on_disabled_hover_text("This run's evidence is shown below.")
+                                .clicked()
+                        {
+                            choice = Some(Decision::Evidence);
+                        }
+                        if action_pill(ui, "Cancel run…", colors.red, false, true).clicked() {
+                            choice = Some(Decision::Cancel);
+                        }
+                        choice
+                    },
+                );
+                self.factory
+                    .gate_note_inputs
+                    .insert(run.id.clone(), note.clone());
+                self.apply_decision(ui.ctx(), run, choice, note);
             });
     }
 
@@ -1218,18 +1604,21 @@ impl Pui {
             .fill(colors.surface)
             .stroke(Stroke::new(1.0, colors.amber.gamma_multiply(0.45)))
             .corner_radius(10)
-            .inner_margin(12)
+            .inner_margin(egui::Margin::symmetric(16, 14))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(format!("{label} did not pass · step {}", run.current_stage_idx + 1)).strong());
-                ui.add(egui::Label::new(stage.error.as_deref().unwrap_or("The worker did not pass this review.")).wrap());
-                ui.add(egui::Label::new(if intake {
-                    "You: confirm the worker can read the requested evidence and that it’s in scope. Factory: rerun the intake, then hand the confirmed findings to Build. No patch is required at this step."
+                ui.spacing_mut().interact_size.y = CONTROL;
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(RichText::new(format!("{label} did not pass · step {}", run.current_stage_idx + 1)).size(16.0).strong());
+                let reason = stage.error.as_deref().unwrap_or("The worker did not pass this review.");
+                let next = if intake {
+                    "Nothing has been built yet, and the audit after Build still has to pass."
                 } else {
-                    "You: review the evidence and clarify what’s missing. Factory: run the review again once the input is ready, or build a revision if you send it back to Build."
-                }).wrap());
+                    "Retry if something was missing, or send the problems back to Build."
+                };
+                ui.add(egui::Label::new(RichText::new(format!("{reason} {next}")).size(13.0).color(colors.muted)).wrap());
                 if !run.evidence.findings.is_empty() {
-                    ui.collapsing(format!("Recorded findings ({})", run.evidence.findings.len()), |ui| {
+                    disclosure(ui, format!("Recorded findings ({})", run.evidence.findings.len()), "recorded-findings", false, |ui| {
                         egui::ScrollArea::vertical().id_salt((&run.id, "failed-review-findings")).max_height(180.0).show(ui, |ui| {
                             for finding in &run.evidence.findings {
                                 let location = finding.path.as_deref().unwrap_or("No file recorded");
@@ -1240,40 +1629,114 @@ impl Pui {
                     });
                 }
                 if !stage.artifact.trim().is_empty() {
-                    ui.collapsing("Saved worker output", |ui| {
-                        // Display as evidence, not interactive instructions or clickable links.
-                        egui::ScrollArea::vertical().id_salt((&run.id, "failed-review-output")).max_height(180.0).show(ui, |ui| {
+                    disclosure(ui, "Worker’s report", (&run.id, "worker-report"), true, |ui| {
+                        // Evidence, not instructions. Links only open externally when clicked.
+                        egui::ScrollArea::vertical().id_salt((&run.id, "failed-review-output")).max_height(320.0).show(ui, |ui| {
                             let output = crate::factory::context::truncate_utf8(&stage.artifact, 12000);
-                            ui.add(egui::Label::new(output).wrap().selectable(true));
+                            super::inspector::contained_markdown(ui, &output);
                         });
                     });
                 } else {
                     ui.label(theme::small(ui, "There is no saved worker report for this attempt."));
                 }
-                let note = self.factory.gate_note_inputs.entry(run.id.clone()).or_default();
-                factory_input(ui, note, "What changed or what should the worker check?", true);
-                let note = note.clone();
-                let live = self.agents.factory_runs.contains_key(&run.id);
-                if !live {
-                    ui.add(egui::Label::new("No worker can resume this run. Cancel the run, then start a new attempt from the task desk after fixing the input.").wrap());
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if action_pill(ui, &format!("Retry {label}"), colors.accent, true, live && !self.demo).on_disabled_hover_text("Retry needs a live run and is unavailable in previews.").clicked() {
-                        self.retry_factory_review(&run.id, &note);
-                        if self.factory.store.runs.iter().any(|current| current.id == run.id && !current.failed_review()) {
-                            self.factory.gate_note_inputs.remove(&run.id);
-                        }
-                    }
-                    if !intake && run.stages[..run.current_stage_idx].iter().any(|step| step.capability == Capability::Build)
-                        && action_pill(ui, "Send revision to Build", colors.accent, false, live && !self.demo && !note.trim().is_empty()).clicked()
+                ui.add_space(2.0);
+                let mut note = self.factory.gate_note_inputs.get(&run.id).cloned().unwrap_or_default();
+                let owned = self.agents.factory_runs.contains_key(&run.id);
+                let live = owned || run.review_before_build();
+                let caption = if owned {
+                    ""
+                } else if live {
+                    "Pui restarted since this step ran. This continues in the open chat."
+                } else {
+                    "This run can’t be resumed. Cancel it, then run the task again."
+                };
+                let hint = if intake {
+                    "Say what changed, or which findings Build should use…"
+                } else {
+                    "Say what changed, or what Build should fix…"
+                };
+                let built = run.stages[..run.current_stage_idx].iter().any(|step| step.capability == Capability::Build);
+                let has_report = !stage.artifact.trim().is_empty();
+                let retry = format!("Retry {label}");
+                let choice = decision_box(ui, ("factory-gate", &run.id), &mut note, hint, caption, |ui, note| {
+                    let written = !note.trim().is_empty();
+                    let mut choice = None;
+                    if action_pill(ui, &retry, colors.accent, true, live)
+                        .on_hover_text("Runs this check again with your note. It does not approve anything.")
+                        .on_disabled_hover_text("This run can’t be resumed.")
+                        .clicked()
                     {
-                        self.request_factory_revision(&run.id, note.clone());
+                        choice = Some(Decision::Retry);
                     }
-                    if action_pill(ui, "Cancel run…", colors.red, false, !self.demo).clicked() {
-                        request_confirm(ui.ctx(), FactoryConfirm::CancelRun { id: run.id.clone(), title: run.intent_title.clone() });
+                    if intake
+                        && has_report
+                        && action_pill(ui, "Use this evidence", colors.accent, false, live && written)
+                            .on_hover_text("Records your decision and starts Build with the report above.")
+                            .on_disabled_hover_text("First write which findings Build should use.")
+                            .clicked()
+                    {
+                        choice = Some(Decision::UseEvidence);
                     }
+                    if built
+                        && action_pill(ui, "Send revision to Build", colors.accent, false, live && written)
+                            .on_disabled_hover_text("First write what Build should fix.")
+                            .clicked()
+                    {
+                        choice = Some(Decision::Revise);
+                    }
+                    if action_pill(ui, "Cancel run…", colors.red, false, true).clicked() {
+                        choice = Some(Decision::Cancel);
+                    }
+                    choice
                 });
+                self.factory.gate_note_inputs.insert(run.id.clone(), note.clone());
+                self.apply_decision(ui.ctx(), run, choice, note);
             });
+    }
+
+    fn apply_decision(
+        &mut self,
+        ctx: &egui::Context,
+        run: &FactoryRun,
+        choice: Option<Decision>,
+        note: String,
+    ) {
+        let Some(choice) = choice else {
+            return;
+        };
+        match choice {
+            Decision::Evidence => {
+                self.factory.selected_run = Some(run.id.clone());
+                return;
+            }
+            Decision::Cancel => {
+                request_confirm(
+                    ctx,
+                    FactoryConfirm::CancelRun {
+                        id: run.id.clone(),
+                        title: run.intent_title.clone(),
+                    },
+                );
+                return;
+            }
+            Decision::Retry | Decision::UseEvidence if self.demo => {
+                self.factory.notice = Some("This is sample work, so nothing was started.".into());
+                return;
+            }
+            Decision::Retry => self.retry_factory_review(&run.id, &note),
+            Decision::UseEvidence => self.accept_factory_intake(&run.id, &note),
+            Decision::Revise => self.request_factory_revision(&run.id, note),
+            Decision::Approve => self.approve_factory_gate(&run.id, false, note),
+            Decision::Override => self.approve_factory_gate(&run.id, true, note),
+        }
+        // Keep the note when the action was refused.
+        if self.factory.store.runs.iter().any(|now| {
+            now.id == run.id
+                && (now.status != RunStatus::NeedsHuman
+                    || now.gate_history.len() > run.gate_history.len())
+        }) {
+            self.factory.gate_note_inputs.remove(&run.id);
+        }
     }
 
     fn render_run_list_card(&mut self, ui: &mut egui::Ui, run: &FactoryRun, selected: bool) {
@@ -1589,14 +2052,18 @@ impl Pui {
         let mut enqueue_ticket: Option<(crate::jira::Ticket, crate::jira::Status, bool)> = None;
         let mut structure_ticket: Option<(crate::jira::Ticket, crate::jira::Status)> = None;
         let mut toggle_watch = false;
+        let mut open_task: Option<String> = None;
+        let all_id = ui.id().with("jira-show-all");
+        let mut show_all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
 
         egui::Frame::new()
             .fill(colors.surface)
             .stroke(Stroke::new(1.0_f32, colors.border))
             .corner_radius(10)
-            .inner_margin(egui::Margin::symmetric(14, 11))
+            .inner_margin(header_card())
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.spacing_mut().interact_size.y = CONTROL;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
@@ -1624,7 +2091,7 @@ impl Pui {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         let sync_label = if self.factory.jira_poll_in_flight {
                             "Syncing…"
                         } else {
@@ -1665,7 +2132,9 @@ impl Pui {
 
                 if let Some(err) = &self.factory.jira_board_error {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).size(11.5).color(colors.red));
+                    ui.add(egui::Label::new(RichText::new(err).size(12.0).color(colors.red)).wrap());
+                }
+                if self.factory.jira_board_tickets.is_empty() && self.factory.jira_board_error.is_some() {
                 } else if self.factory.jira_board_tickets.is_empty() {
                     ui.add_space(4.0);
                     ui.label(
@@ -1681,7 +2150,7 @@ impl Pui {
                     ui.add_space(8.0);
                     let editing = self.factory.draft.open;
                     let total = self.factory.jira_board_tickets.len();
-                    for (ticket, st) in self.factory.jira_board_tickets.iter().take(8) {
+                    for (ticket, st) in self.factory.jira_board_tickets.iter().take(if show_all { usize::MAX } else { 8 }) {
                         let existing_intent = self.factory.store.intents.iter().find(|i| {
                             matches!(&i.trigger, crate::factory::intent::TriggerSource::Ticket(k) if k.eq_ignore_ascii_case(&ticket.key))
                         });
@@ -1740,12 +2209,22 @@ impl Pui {
                                         status_pill(
                                             ui,
                                             &format!("Factory · {}", intent.status.label()),
-                                            colors.green,
+                                            match intent.status {
+                                                IntentStatus::Shipped => colors.green,
+                                                IntentStatus::NeedsHuman => colors.amber,
+                                                IntentStatus::Failed => colors.red,
+                                                IntentStatus::Running => colors.accent,
+                                                _ => colors.muted,
+                                            },
                                         );
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        if existing_intent.is_none() {
+                                        if let Some(intent) = existing_intent {
+                                            if action_pill(ui, "Open task", colors.accent, false, true).clicked() {
+                                                open_task = Some(intent.id.clone());
+                                            }
+                                        } else {
                                             if action_pill(
                                                 ui,
                                                 "Start work",
@@ -1794,15 +2273,19 @@ impl Pui {
                         ui.add_space(4.0);
                     }
                     if total > 8 {
-                        ui.label(
-                            RichText::new(format!("Showing the 8 most recent of {total} tickets."))
-                                .size(10.5)
-                                .color(colors.dim),
-                        );
+                        let label = if show_all { "Show fewer".into() } else { format!("Show all {total} tickets") };
+                        if ui.link(label).clicked() {
+                            show_all = !show_all;
+                        }
                     }
                 }
             });
 
+        ui.data_mut(|d| d.insert_temp(all_id, show_all));
+        if let Some(id) = open_task {
+            self.factory.tab = FactoryTab::Floor;
+            self.factory.desk.select_linked_task(&id);
+        }
         if toggle_watch {
             self.request_setting(
                 ui.ctx(),
@@ -1818,7 +2301,11 @@ impl Pui {
         if let Some((ticket, st, launch_now)) = enqueue_ticket {
             self.enqueue_jira_ticket_in_factory(&ticket, &st, launch_now);
         }
-        if let Some((ticket, st)) = structure_ticket
+        if structure_ticket.is_some() && self.factory.draft.has_content() {
+            self.factory.error = Some(
+                "You have an unfinished task draft. Start it, queue it or discard it first.".into(),
+            );
+        } else if let Some((ticket, st)) = structure_ticket
             && !self.factory.draft.open
         {
             let default_autonomy = self.factory.store.policy.default_autonomy;
@@ -1843,338 +2330,446 @@ impl Pui {
         }
     }
 
-    fn render_factory_queue(&mut self, ui: &mut egui::Ui) {
+    /// Which chat supplies the model and permissions, why it can't, and how to fix that here.
+    fn render_factory_launch_chat(&mut self, ui: &mut egui::Ui) {
+        if self.demo {
+            return;
+        }
         let colors = theme::palette(ui.ctx());
+        let source = self.factory_launch_source();
+        let chats = self.factory_launch_chats();
+        let current = chats.iter().find(|(id, _, _)| *id == source);
+        let name = current.map_or("Open chat", |(_, name, _)| name.as_str());
+        let mut choose = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::small(ui, "Runs from"));
+            egui::ComboBox::from_id_salt("factory-launch-chat")
+                .selected_text(crate::factory::context::truncate_utf8(name, 60))
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for (id, name, live) in &chats {
+                        ui.push_id(id, |ui| {
+                            let detail = match live {
+                                Ok(model) => model.as_str(),
+                                Err(reason) => reason.as_str(),
+                            };
+                            let clicked = ui
+                                .add_enabled_ui(live.is_ok(), |ui| {
+                                    ui.selectable_label(*id == source, name).clicked()
+                                })
+                                .inner;
+                            ui.add(egui::Label::new(theme::small(ui, detail)).wrap());
+                            if clicked {
+                                choose = Some(id.clone());
+                            }
+                        });
+                    }
+                });
+            if let Some((_, _, Ok(model))) = current {
+                ui.label(theme::small(ui, model.as_str()));
+            }
+        });
+        if let Some((_, _, Err(reason))) = current {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(reason).size(12.0).color(colors.amber)).wrap(),
+                );
+                if source == self.agents.active
+                    && self.active_permission() == settings::PermissionMode::Plan
+                    && !self.readonly_worker()
+                    && action_pill(ui, "Switch this chat to Manual", colors.accent, false, true)
+                        .on_hover_text("Edits and commands still ask for permission.")
+                        .clicked()
+                {
+                    self.set_permission(settings::PermissionMode::Manual);
+                }
+            });
+        }
+        if choose.is_some() {
+            self.factory.launch_chat = choose;
+            self.factory.draft.error = None;
+        }
+    }
 
-        // Keep the editable brief first; the full Jira board remains available below it.
-        // Collapsible Intent Studio form
-        if self.factory.draft.open {
-            egui::Frame::new()
-                .fill(colors.surface)
-                .stroke(Stroke::new(1.0_f32, colors.accent.gamma_multiply(0.40)))
-                .corner_radius(11)
-                .inner_margin(egui::Margin::symmetric(16, 14))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+    /// A page of its own: describe the work first, then review what will be started.
+    fn render_new_task(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::palette(ui.ctx());
+        let refining_agent = self.factory.draft.refining_agent.clone();
+        let refining = refining_agent.is_some();
+        // Once there is a draft, clearing a field must not jump back to the first step.
+        self.factory.draft.details |= !self.factory.draft.title.trim().is_empty()
+            || !self.factory.draft.objective.trim().is_empty();
+        let details = self.factory.draft.details;
+        ui.spacing_mut().interact_size.y = CONTROL;
+
+        egui::TopBottomPanel::bottom("factory-new-task-actions")
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show_inside(ui, |ui| {
+                self.new_task_footer(ui, details, refining_agent.as_deref())
+            });
+
+        egui::ScrollArea::vertical()
+            .id_salt(("factory-new-task", details))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                centered_column(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Intent editor")
-                                .size(14.0)
-                                .strong()
-                                .color(colors.text),
+                            RichText::new(if self.factory.draft.editing.is_some() {
+                                "Edit task"
+                            } else {
+                                "New task"
+                            })
+                            .size(23.0)
+                            .strong()
+                            .color(colors.text),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if action_pill(ui, "Close", colors.muted, false, true).clicked() {
-                                self.factory.draft.open = false;
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-
-                    // Quick AI Intake box: paste a rough prompt, Jira key, or GitHub issue URL
-                    let refining_agent = self.factory.draft.refining_agent.clone();
-                    let refining = refining_agent.is_some();
-                    ui.collapsing("From Jira", |ui| {
-                        ui.label(theme::small(ui, "Sets the ticket source and fills only an empty title or objective. Your edits and design files stay in the draft."));
-                        if self.factory.jira_board_tickets.is_empty() {
-                            ui.label("No synced tickets. Use Sync Jira in the tickets panel.");
-                        } else {
-                            ui.add_enabled_ui(!refining, |ui| {
-                                egui::ComboBox::from_id_salt("factory-draft-from-jira")
-                                    .selected_text(if self.factory.draft.trigger_ticket.is_empty() { "Choose a synced ticket" } else { &self.factory.draft.trigger_ticket })
-                                    .show_ui(ui, |ui| {
-                                        for (ticket, details) in &self.factory.jira_board_tickets {
-                                            if ui.selectable_label(self.factory.draft.trigger_ticket == ticket.key, format!("{} · {}", ticket.key, details.summary)).clicked() {
-                                                self.factory.draft.fill_from_ticket(ticket, details);
-                                            }
-                                        }
-                                    });
-                            });
-                        }
-                    });
-                    let live_refiner_status = refining_agent
-                        .as_deref()
-                        .map(|aid| self.factory_worker_live_status(aid));
-                    let mut trigger_refine = false;
-                    let mut cancel_refine = false;
-                    let mut inspect_refiner: Option<String> = None;
-                    egui::Frame::new()
-                        .fill(colors.accent.gamma_multiply(0.08))
-                        .stroke(Stroke::new(1.0_f32, colors.accent.gamma_multiply(0.30)))
-                        .corner_radius(9)
-                        .inner_margin(egui::Margin::symmetric(12, 10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                icons::inline(ui, Icon::Spark, colors.accent);
-                                ui.label(
-                                    RichText::new("Quick Intake · Rough prompt or Jira / GitHub ticket")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(colors.text),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if refining {
-                                        if action_pill(ui, "Cancel", colors.red, false, true)
-                                            .clicked()
-                                        {
-                                            cancel_refine = true;
-                                        }
-                                        if let Some(aid) = &refining_agent
-                                            && self.owns_factory_worker(
-                                                aid,
-                                                &agents::FactoryWorkerOwner::Refiner,
-                                            )
-                                            && action_pill(ui, "Inspect worker", colors.blue, false, true)
-                                                .clicked()
-                                        {
-                                            inspect_refiner = Some(aid.clone());
-                                        }
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new(
-                                                live_refiner_status
-                                                    .as_deref()
-                                                    .unwrap_or("Structuring…"),
-                                            )
-                                            .size(11.5)
-                                            .color(colors.accent),
-                                        );
-                                    } else if action_pill(
-                                        ui,
-                                        "✦ Structure with AI",
-                                        colors.accent,
-                                        true,
-                                        true,
-                                    )
-                                    .on_hover_text(
-                                        "Inspects the repo & referenced ticket in read-only mode to populate title, objective, constraints, acceptance criteria, frozen checks, and holdout scenarios.",
-                                    )
-                                    .clicked()
-                                    {
-                                        trigger_refine = true;
-                                    }
-                                });
-                            });
-                            ui.add_space(6.0);
-                            factory_input(
-                                ui,
-                                &mut self.factory.draft.raw_intake,
-                                "Paste a rough idea, Jira key (e.g. ALTM-15402), GitHub issue URL, or full ticket text, then click \"✦ Structure with AI\"…",
-                                true,
-                            );
-                        });
-                    if trigger_refine {
-                        self.start_intent_structuring();
-                    } else if cancel_refine {
-                        self.cancel_intent_structuring();
-                    } else if let Some(aid) = inspect_refiner {
-                        self.open_factory_inspector(agents::FactoryWorkerOwner::Refiner, aid);
-                    }
-                    ui.add_space(10.0);
-
-                    ui.label(RichText::new("Title").size(11.5).color(colors.muted));
-                    factory_input(
-                        ui,
-                        &mut self.factory.draft.title,
-                        "e.g., Add rate limiting to webhook ingress",
-                        false,
-                    );
-                    ui.add_space(6.0);
-
-                    ui.label(RichText::new("Machine-readable Objective").size(11.5).color(colors.muted));
-                    factory_input(
-                        ui,
-                        &mut self.factory.draft.objective,
-                        "Describe the desired behavior, inputs/outputs, edge cases, and rationale…",
-                        true,
-                    );
-                    ui.add_space(6.0);
-
-                    ui.horizontal_top(|ui| {
-                        let half = ((ui.available_width() - 8.0) / 2.0).max(120.0);
-                        ui.vertical(|ui| {
-                            ui.set_width(half);
-                            ui.label(RichText::new("Constraints").size(11.5).color(colors.muted));
-                            factory_input(
-                                ui,
-                                &mut self.factory.draft.constraints,
-                                "Invariants, compatibility, performance limits…",
-                                false,
-                            );
-                        });
-                        ui.vertical(|ui| {
-                            ui.set_width(half);
-                            ui.label(RichText::new("Non-goals").size(11.5).color(colors.muted));
-                            factory_input(
-                                ui,
-                                &mut self.factory.draft.non_goals,
-                                "Explicit out-of-scope items…",
-                                false,
-                            );
-                        });
-                    });
-                    ui.add_space(8.0);
-
-                    // Blueprint selector
-                    ui.label(RichText::new("SDLC Blueprint").size(11.5).color(colors.muted));
-                    let bps = self.factory.store.blueprints.clone();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        for bp in &bps {
-                            let active = self.factory.draft.blueprint_id == bp.id;
-                            if action_pill(ui, &bp.name, colors.accent, active, true).clicked() {
-                                self.factory.draft.blueprint_id = bp.id.clone();
-                                self.factory.draft.risk_tier = bp.default_risk;
-                                self.factory.draft.autonomy = bp.default_autonomy;
-                            }
-                        }
-                    });
-                    if let Some(bp) = bps.iter().find(|b| b.id == self.factory.draft.blueprint_id) {
-                        let seq: Vec<&str> = bp.capabilities.iter().map(|c| c.label()).collect();
-                        ui.label(
-                            RichText::new(format!("Flow: {}", seq.join(" → ")))
-                                .size(11.0)
-                                .color(colors.muted),
-                        );
-                    }
-                    ui.add_space(8.0);
-
-                    // Risk + Autonomy + Budget row
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Risk:").size(11.5).color(colors.muted));
-                        for tier in RiskTier::ALL {
-                            let active = self.factory.draft.risk_tier == tier;
-                            let hue = risk_color(tier, colors);
-                            if action_pill(ui, tier.label(), hue, active, true).clicked() {
-                                self.factory.draft.risk_tier = tier;
-                            }
-                        }
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Autonomy:").size(11.5).color(colors.muted));
-                        for mode in AutonomyMode::ALL {
-                            let active = self.factory.draft.autonomy == mode;
-                            if action_pill(ui, mode.label(), colors.accent, active, true)
-                                .on_hover_text(mode.summary())
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if action_pill(ui, "Close", colors.muted, false, true)
+                                .on_hover_text("Keeps what you wrote until you close Pui.")
                                 .clicked()
                             {
-                                self.factory.draft.autonomy = mode;
+                                self.factory.draft.open = false;
+                                self.factory.tab = FactoryTab::Floor;
                             }
+                            if self.factory.draft.has_content()
+                                && !refining
+                                && action_pill(ui, "Discard…", colors.red, false, true).clicked()
+                            {
+                                request_confirm(ui.ctx(), FactoryConfirm::DiscardDraft);
+                            }
+                        });
+                    });
+                    let repo = self
+                        .factory
+                        .draft
+                        .target_repo
+                        .clone()
+                        .unwrap_or_else(|| self.prefs.cwd.clone());
+                    let name = repo.file_name().map_or_else(
+                        || repo.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    ui.label(theme::small(ui, format!("In {name}")))
+                        .on_hover_text(repo.display().to_string());
+                    ui.add_space(14.0);
+                    ui.add_enabled_ui(!refining, |ui| {
+                        if details {
+                            self.new_task_details(ui);
+                        } else {
+                            self.new_task_notes(ui);
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(24.0);
+                });
+            });
+        if ui.is_enabled() {
+            self.render_factory_confirm(ui.ctx());
+        }
+    }
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Budget cap ($):").size(11.5).color(colors.muted));
-                        ui.allocate_ui(Vec2::new(84.0, 28.0), |ui| {
-                            factory_input(ui, &mut self.factory.draft.budget_usd, "8.00", false);
-                        });
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Ticket / Trigger:").size(11.5).color(colors.muted));
-                        ui.allocate_ui(Vec2::new(180.0, 28.0), |ui| {
-                            factory_input(
-                                ui,
-                                &mut self.factory.draft.trigger_ticket,
-                                "e.g., ALTM-15402 or GitHub URL",
+    fn new_task_notes(&mut self, ui: &mut egui::Ui) {
+        markdown_editor(
+            ui,
+            "factory-draft-intake",
+            "What should be done?",
+            "Describe the change and why it matters. You can also paste a Jira key, a GitHub issue link or a whole ticket.",
+            &mut self.factory.draft.raw_intake,
+            &mut self.factory.draft.intake_mode,
+            12,
+        );
+        if self.factory.jira_board_tickets.is_empty() {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(theme::small(ui, "Or start from"));
+            egui::ComboBox::from_id_salt("factory-draft-from-jira")
+                .selected_text("a Jira ticket")
+                .width(200.0)
+                .show_ui(ui, |ui| {
+                    for (ticket, details) in &self.factory.jira_board_tickets {
+                        if ui
+                            .selectable_label(
                                 false,
-                            );
-                        });
-                        ui.add_space(10.0);
-                        ui.checkbox(&mut self.factory.draft.open_pr, "Push verified commit for manual PR review")
-                            .on_hover_text("Release asks before pushing the exact verified commit. Open the PR and enable Auto-fix separately after checking the remote SHA.");
-                    });
-                    ui.add_space(8.0);
-
-                    ui.label(
-                        RichText::new("Acceptance Criteria (one per line)")
-                            .size(11.5)
-                            .color(colors.muted),
-                    );
-                    factory_input(
-                        ui,
-                        &mut self.factory.draft.criteria_lines,
-                        "All rate-limit responses return HTTP 429 with Retry-After header",
-                        true,
-                    );
-                    ui.add_space(6.0);
-
-                    let io_blocked = self.factory_file_io_blocked();
-                    attachments::draft(ui, &mut self.factory.draft, io_blocked);
-                    ui.add_space(6.0);
-                    ui.label("Code structure & design rules for this task");
-                    factory_input(ui, &mut self.factory.draft.design_rules, "Task-specific architecture, code structure and conventions…", true);
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Frozen Executable Checks (shell commands run deterministically in Evaluate)")
-                            .size(11.5)
-                            .color(colors.muted),
-                    );
-                    factory_input(
-                        ui,
-                        &mut self.factory.draft.checks_lines,
-                        "cargo test --offline\ncargo clippy --all-targets -- -D warnings",
-                        true,
-                    );
-                    ui.add_space(6.0);
-
-                    ui.label(
-                        RichText::new("Holdout Scenarios (hidden from Build agent; checked only by Evaluate)")
-                            .size(11.5)
-                            .color(colors.muted),
-                    );
-                    factory_input(
-                        ui,
-                        &mut self.factory.draft.holdout_lines,
-                        "Verify concurrent burst of 50 requests does not leak memory or drop audit events",
-                        true,
-                    );
-
-                    if let Some(err) = &self.factory.draft.error {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(err).size(11.5).color(colors.red));
+                                format!("{} · {}", ticket.key, details.summary),
+                            )
+                            .clicked()
+                        {
+                            self.factory.draft.fill_from_ticket(ticket, details);
+                        }
                     }
+                });
+        });
+    }
 
-                    if (self.factory.draft.proposal_origin.is_some() || self.factory.draft.follow_up_source.is_some()) && let Some(repo)=&self.factory.draft.target_repo {
-                        ui.label(format!("Reviewed Factory proposal · target repository: {}", repo.display()));
+    fn new_task_details(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::palette(ui.ctx());
+        if let Some(before) = self.factory.draft.before_ai.take() {
+            let mut keep = true;
+            ui.horizontal(|ui| {
+                ui.label(theme::small(
+                    ui,
+                    "AI filled in this draft. Check it before you start.",
+                ));
+                if action_pill(ui, "Undo AI changes", colors.accent, false, true).clicked() {
+                    self.factory.draft.restore_text(&before);
+                    keep = false;
+                }
+            });
+            if keep {
+                self.factory.draft.before_ai = Some(before);
+            }
+            ui.add_space(6.0);
+        }
+        field(ui, "Title", "");
+        factory_input(
+            ui,
+            &mut self.factory.draft.title,
+            "Add rate limiting to webhook ingress",
+            false,
+        );
+        ui.add_space(12.0);
+        wysiwyg_markdown_editor(
+            ui,
+            "factory-draft-objective",
+            "Objective",
+            "What should change, and why it matters.",
+            &mut self.factory.draft.objective,
+            &mut self.factory.draft.objective_mode,
+        );
+        ui.add_space(12.0);
+        field(ui, "Done when", "one result per line");
+        factory_input(
+            ui,
+            &mut self.factory.draft.criteria_lines,
+            "Rate-limited responses return HTTP 429 with a Retry-After header",
+            true,
+        );
+        ui.add_space(12.0);
+        field(
+            ui,
+            "Check commands",
+            "one per line, run after Build once you approve them",
+        );
+        factory_input(
+            ui,
+            &mut self.factory.draft.checks_lines,
+            "cargo test --offline",
+            true,
+        );
+        ui.add_space(12.0);
+
+        let bps = self.factory.store.blueprints.clone();
+        let current = bps
+            .iter()
+            .position(|b| b.id == self.factory.draft.blueprint_id);
+        if let Some(next) = handbook::handbook_choice(
+            ui,
+            "Workflow",
+            current.unwrap_or(usize::MAX),
+            0..bps.len(),
+            |i| {
+                bps.get(i)
+                    .map_or("Choose a workflow".to_owned(), |b| b.name.clone())
+            },
+        ) {
+            let bp = &bps[next];
+            self.factory.draft.use_blueprint_checks(&bps, &bp.id);
+            self.factory.draft.blueprint_id = bp.id.clone();
+            self.factory.draft.risk_tier = bp.default_risk;
+            self.factory.draft.autonomy = bp.default_autonomy;
+        }
+        if let Some(bp) = current.and_then(|i| bps.get(i)) {
+            let steps: Vec<&str> = bp.capabilities.iter().map(|c| c.label()).collect();
+            ui.label(theme::small(ui, steps.join(" → ")));
+        }
+        ui.add_space(8.0);
+        disclosure(ui, "Options", "factory-draft-more", false, |ui| {
+            self.new_task_options(ui);
+        });
+        if !self.factory.draft.raw_intake.trim().is_empty() {
+            disclosure(ui, "Your notes", "factory-draft-notes", false, |ui| {
+                wysiwyg_markdown_editor(
+                    ui,
+                    "factory-draft-intake",
+                    "Notes",
+                    "",
+                    &mut self.factory.draft.raw_intake,
+                    &mut self.factory.draft.intake_mode,
+                );
+            });
+        }
+        if (self.factory.draft.proposal_origin.is_some()
+            || self.factory.draft.follow_up_source.is_some())
+            && let Some(repo) = &self.factory.draft.target_repo
+        {
+            ui.label(format!(
+                "Reviewed Factory proposal · target repository: {}",
+                repo.display()
+            ));
+        }
+        if let Some(src) = &self.factory.draft.source_session {
+            let pinned = self.chat_prefs(src).is_some_and(|meta| meta.pinned);
+            let repo_display = self
+                .factory
+                .draft
+                .target_repo
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| self.prefs.cwd.display().to_string());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                status_pill(ui, "From session", colors.blue);
+                ui.label(
+                    RichText::new(format!("Target repo: {repo_display}"))
+                        .size(11.0)
+                        .color(colors.muted),
+                );
+                ui.checkbox(
+                    &mut self.factory.draft.archive_source_session,
+                    if pinned {
+                        "Unpin and archive original session when submitted"
+                    } else {
+                        "Archive original session when submitted"
+                    },
+                );
+            });
+            let _ = src;
+        }
+    }
+
+    fn new_task_options(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        let draft = &mut self.factory.draft;
+        if let Some(tier) =
+            handbook::handbook_choice(ui, "Risk", draft.risk_tier, RiskTier::ALL, |t| {
+                t.label().to_owned()
+            })
+        {
+            draft.risk_tier = tier;
+        }
+        ui.add_space(10.0);
+        if let Some(mode) = handbook::handbook_choice(
+            ui,
+            "When to ask you",
+            draft.autonomy,
+            AutonomyMode::ALL,
+            |m| m.label().to_owned(),
+        ) {
+            draft.autonomy = mode;
+        }
+        ui.label(theme::small(ui, draft.autonomy.summary()));
+        ui.add_space(10.0);
+        field(ui, "Budget", "in dollars");
+        factory_input(ui, &mut draft.budget_usd, "8.00", false);
+        ui.add_space(10.0);
+        field(ui, "Ticket", "Jira key or GitHub link");
+        factory_input(ui, &mut draft.trigger_ticket, "ALTM-15402", false);
+        ui.add_space(10.0);
+        field(ui, "Constraints", "");
+        factory_input(
+            ui,
+            &mut draft.constraints,
+            "Compatibility, performance or other limits",
+            false,
+        );
+        ui.add_space(10.0);
+        field(ui, "Out of scope", "");
+        factory_input(
+            ui,
+            &mut draft.non_goals,
+            "What should stay untouched",
+            false,
+        );
+        ui.add_space(10.0);
+        field(ui, "Code and design rules", "for this task only");
+        factory_input(
+            ui,
+            &mut draft.design_rules,
+            "Structure and conventions to follow",
+            true,
+        );
+        ui.add_space(10.0);
+        field(ui, "Hidden checks", "only the Evaluate step sees these");
+        factory_input(
+            ui,
+            &mut draft.holdout_lines,
+            "A burst of 50 requests does not drop audit events",
+            true,
+        );
+        ui.add_space(10.0);
+        ui.checkbox(
+            &mut draft.open_pr,
+            "Push the verified commit so I can open a pull request",
+        )
+        .on_hover_text("Release asks before it pushes.");
+        ui.add_space(10.0);
+        let io_blocked = self.factory_file_io_blocked();
+        attachments::draft(ui, &mut self.factory.draft, io_blocked);
+    }
+
+    /// Always visible, so starting never means scrolling to the end of a form.
+    fn new_task_footer(&mut self, ui: &mut egui::Ui, details: bool, refiner: Option<&str>) {
+        let colors = theme::palette(ui.ctx());
+        let refining = refiner.is_some();
+        let (rule, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(rule, 0, colors.border);
+        ui.add_space(4.0);
+        centered_column(ui, |ui| {
+            if let Some(err) = &self.factory.draft.error {
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(colors.red)).wrap());
+            }
+            if let Some(aid) = refiner {
+                let status = self.factory_worker_live_status(aid);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add(egui::Label::new(format!("Drafting the task · {status}")).truncate());
+                    if self.owns_factory_worker(aid, &agents::FactoryWorkerOwner::Refiner)
+                        && action_pill(ui, "Inspect worker", colors.muted, false, true).clicked()
+                    {
+                        self.open_factory_inspector(
+                            agents::FactoryWorkerOwner::Refiner,
+                            aid.to_owned(),
+                        );
                     }
-                    if let Some(src) = &self.factory.draft.source_session {
-                        let pinned = self.chat_prefs(src).is_some_and(|meta| meta.pinned);
-                        let repo_display = self
-                            .factory
-                            .draft
-                            .target_repo
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| self.prefs.cwd.display().to_string());
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            status_pill(ui, "From session", colors.blue);
-                            ui.label(
-                                RichText::new(format!("Target repo: {repo_display}"))
-                                    .size(11.0)
-                                    .color(colors.muted),
-                            );
-                            ui.checkbox(
-                                &mut self.factory.draft.archive_source_session,
-                                if pinned {
-                                    "Unpin and archive original session when submitted"
-                                } else {
-                                    "Archive original session when submitted"
-                                },
-                            );
-                        });
-                        let _ = src;
+                    if action_pill(ui, "Cancel", colors.red, false, true).clicked() {
+                        self.cancel_intent_structuring();
                     }
-                    ui.add_space(10.0);
-                    let refining = self.factory.draft.refining_agent.is_some() || self.factory.draft.attachment_intake.busy();
-                    let busy_tip = "Wait for file intake or AI drafting to finish before submitting.";
-                    ui.horizontal(|ui| {
-                        if action_pill(ui, "Start now", colors.green, true, !refining)
-                            .on_hover_text("Create the intent and start it now. If every lane is busy it waits in the queue.")
-                            .on_disabled_hover_text(busy_tip)
+                });
+                return;
+            }
+            self.render_factory_launch_chat(ui);
+            let ready =
+                !self.factory.draft.attachment_intake.busy() && self.factory.draft.has_content();
+            let why_not = if ready {
+                ""
+            } else if refining || self.factory.draft.attachment_intake.busy() {
+                "Wait for the files to finish loading."
+            } else {
+                "Describe the work first."
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let notes = !self.factory.draft.raw_intake.trim().is_empty();
+                if (notes || !details)
+                    && action_pill(ui, "Structure with AI", colors.accent, !details, ready && notes)
+                        .on_hover_text("Reads the repository and any linked ticket, then drafts the title, goal and checks for you to review.")
+                        .on_disabled_hover_text(why_not)
+                        .clicked()
+                {
+                    self.start_intent_structuring();
+                }
+                        if action_pill(ui, "Start now", colors.green, details, ready)
+                            .on_hover_text("Creates the task and starts it. If every lane is busy, it waits in the queue.")
+                            .on_disabled_hover_text(why_not)
                             .clicked()
                         {
                             self.factory.notice = None;
+                            self.factory.draft.adopt_notes();
                             let error_before = self.factory.error.clone();
                             match self.submit_factory_intent(true) {
                                 Ok(id) => {
@@ -2195,11 +2790,12 @@ impl Pui {
                                 Err(e) => self.factory.draft.error = Some(e),
                             }
                         }
-                        if action_pill(ui, "Add to queue", colors.accent, false, !refining)
-                            .on_hover_text("Create the intent. It starts automatically when a lane is free.")
-                            .on_disabled_hover_text(busy_tip)
+                        if action_pill(ui, "Add to queue", colors.accent, false, ready)
+                            .on_hover_text("Creates the task. It starts when a lane is free.")
+                            .on_disabled_hover_text(why_not)
                             .clicked()
                         {
+                            self.factory.draft.adopt_notes();
                             match self.submit_factory_intent(false) {
                                 Ok(_) => {
                                     self.factory.notice =
@@ -2208,38 +2804,69 @@ impl Pui {
                                 Err(e) => self.factory.draft.error = Some(e),
                             }
                         }
-                    });
-                });
-            ui.add_space(12.0);
-        }
-
-        if self.factory.draft.open {
-            ui.collapsing("Jira tickets · sync, watch and start work", |ui| {
-                self.render_factory_jira_board(ui)
             });
-        } else {
-            self.render_factory_jira_board(ui);
-        }
+        });
         ui.add_space(10.0);
+    }
 
-        // Filter row
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            for f in QueueFilter::ALL {
-                let active = self.factory.filter == f;
-                // The Queued filter also lists drafts; say so.
-                let label = if f == QueueFilter::Queued {
-                    "Drafts & queued"
-                } else {
-                    f.label()
-                };
-                if action_pill(ui, label, colors.accent, active, true).clicked() {
-                    self.factory.filter = f;
+    /// Every task in one list. Jira has its own tab, so setup never sits above the work.
+    fn render_factory_queue(&mut self, ui: &mut egui::Ui) {
+        centered_page(ui, 920.0, |ui| self.queue_page(ui));
+        if ui.is_enabled() {
+            self.render_factory_confirm(ui.ctx());
+        }
+    }
+
+    fn queue_page(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::palette(ui.ctx());
+        ui.spacing_mut().interact_size.y = CONTROL;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Queue")
+                    .size(23.0)
+                    .strong()
+                    .color(colors.text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.new_factory_draft_action(ui);
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (jira, label) in [(false, "Tasks"), (true, "Jira tickets")] {
+                if action_pill(
+                    ui,
+                    label,
+                    colors.accent,
+                    self.factory.queue_jira == jira,
+                    true,
+                )
+                .clicked()
+                {
+                    self.factory.queue_jira = jira;
                 }
             }
-            ui.allocate_ui(Vec2::new(220.0, 28.0), |ui| {
-                factory_input(ui, &mut self.factory.search, "Filter intents…", false);
+        });
+        ui.add_space(10.0);
+        if self.factory.queue_jira {
+            self.render_factory_jira_board(ui);
+            return;
+        }
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 178.0).max(120.0);
+            ui.allocate_ui(Vec2::new(width, CONTROL), |ui| {
+                factory_input(ui, &mut self.factory.search, "Find a task…", false);
             });
+            egui::ComboBox::from_id_salt("factory-queue-filter")
+                .selected_text(self.factory.filter.label())
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    theme::menu_controls(ui);
+                    for f in QueueFilter::ALL {
+                        ui.selectable_value(&mut self.factory.filter, f, f.label());
+                    }
+                });
         });
         ui.add_space(10.0);
 
@@ -2271,151 +2898,212 @@ impl Pui {
             .collect();
 
         if intents.is_empty() {
-            ui.label(
-                RichText::new(if self.factory.store.intents.is_empty() {
-                    "No intents yet. Choose New intent to describe work for the Factory."
-                } else {
-                    "No intents match this filter."
-                })
-                .size(12.0)
-                .color(colors.muted),
-            );
-            if ui.is_enabled() {
-                self.render_factory_confirm(ui.ctx());
-            }
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(if self.factory.store.intents.is_empty() {
+                        "No tasks yet. Use + to describe some work."
+                    } else {
+                        "No tasks match."
+                    })
+                    .size(13.0)
+                    .color(colors.muted),
+                );
+            });
             return;
         }
 
-        let mut launch_id = None;
-        let mut delete_id = None;
-        let mut inspect_run = None;
-
-        for intent in intents {
-            let admitted = self.factory.admissions.contains_key(&intent.id);
-            let run_exists = intent
-                .active_run_id
-                .as_ref()
-                .is_some_and(|rid| self.factory.store.runs.iter().any(|r| &r.id == rid));
-            let st_col = match intent.status {
-                IntentStatus::Running => colors.accent,
-                IntentStatus::NeedsHuman => colors.amber,
-                IntentStatus::Shipped => colors.green,
-                IntentStatus::Failed => colors.red,
-                IntentStatus::Draft | IntentStatus::Queued | IntentStatus::Cancelled => {
-                    colors.muted
+        let mut launch = None;
+        let mut remove = None;
+        let mut open = None;
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(10)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let last = intents.len() - 1;
+                for (index, intent) in intents.iter().enumerate() {
+                    match self.queue_row(ui, intent, index == 0, index == last) {
+                        QueueAction::None => {}
+                        QueueAction::Open => open = Some(intent.id.clone()),
+                        QueueAction::Launch => launch = Some(intent.id.clone()),
+                        QueueAction::Remove => {
+                            remove = Some((intent.id.clone(), intent.title.clone()));
+                        }
+                    }
                 }
-            };
-            egui::Frame::new()
-                .fill(colors.surface)
-                .stroke(Stroke::new(1.0_f32, colors.border))
-                .corner_radius(10)
-                .inner_margin(egui::Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        status_pill(ui, intent.status.label(), st_col);
-                        ui.label(
-                            RichText::new(&intent.title)
-                                .size(13.0)
-                                .strong()
-                                .color(colors.text),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_action(
-                                ui,
-                                Icon::Trash,
-                                "Remove intent",
-                                if board::intent_removable(&intent) {
-                                    "Remove this intent from the queue. You will be asked to confirm."
-                                } else {
-                                    "Cancel this intent's run on the Factory floor before removing it."
-                                },
-                                board::intent_removable(&intent),
-                            )
-                            .clicked()
-                            {
-                                delete_id = Some((intent.id.clone(), intent.title.clone()));
-                            }
-                            if let Some(rid) = &intent.active_run_id
-                                && run_exists
-                                && action_pill(ui, "Show run", colors.blue, false, true)
-                                    .on_hover_text("Open this intent's run on the Factory floor.")
-                                    .clicked()
-                            {
-                                inspect_run = Some(rid.clone());
-                            }
-                            match board::intent_action(&intent, admitted) {
-                                IntentAction::Launch | IntentAction::Retry => {
-                                    let retry = board::intent_action(&intent, admitted) == IntentAction::Retry;
-                                    if action_pill(ui, if retry { "Run again" } else { "Launch" }, colors.green, true, true)
-                                        .on_hover_text("Start this intent now, or queue it if every lane is busy.")
-                                        .clicked()
-                                    {
-                                        launch_id = Some(intent.id.clone());
-                                    }
-                                }
-                                IntentAction::WaitingForLane => {
-                                    ui.label(
-                                        RichText::new("Starts when a lane is free")
-                                            .size(11.0)
-                                            .color(colors.muted),
-                                    );
-                                }
-                                IntentAction::None => {}
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&intent.objective).size(12.0).color(colors.muted),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "Blueprint: {} · Risk: {} · Autonomy: {} · Budget: ${:.2} · Trigger: {} · Criteria: {}",
-                            intent.blueprint_id,
-                            intent.risk_tier.label(),
-                            intent.autonomy.label(),
-                            intent.budget_usd,
-                            intent.trigger.label(),
-                            intent.acceptance_criteria.len()
-                        ))
-                        .size(10.5)
-                        .color(colors.dim),
-                    );
-                });
-            ui.add_space(6.0);
-        }
-
-        if let Some(id) = launch_id {
-            let error_before = self.factory.error.clone();
+            });
+        if let Some(id) = launch {
             self.launch_factory_intent_from_ui(&id);
-            if self.factory.error == error_before {
-                self.factory.tab = FactoryTab::Floor;
+            if self.factory.error.is_none() {
+                open = Some(id);
             }
         }
-        if let Some(rid) = inspect_run {
-            self.factory.desk.selected = self
-                .factory
-                .store
-                .runs
-                .iter()
-                .find(|r| r.id == rid)
-                .map(|r| r.intent_id.clone());
-            self.factory.desk.detail_open = true;
-            self.factory.desk.board = false;
-            self.factory.selected_run = Some(rid);
+        if let Some(id) = open {
+            self.factory.desk.select_linked_task(&id);
             self.factory.tab = FactoryTab::Floor;
         }
-        if let Some((id, title)) = delete_id {
+        if let Some((id, title)) = remove {
             request_confirm(ui.ctx(), FactoryConfirm::RemoveIntent { id, title });
         }
-        if ui.is_enabled() {
-            self.render_factory_confirm(ui.ctx());
+    }
+
+    /// Fixed height and fixed edges: every row lines up whatever its content.
+    fn queue_row(
+        &self,
+        ui: &mut egui::Ui,
+        intent: &crate::factory::intent::Intent,
+        first: bool,
+        last: bool,
+    ) -> QueueAction {
+        let colors = theme::palette(ui.ctx());
+        let run = self
+            .factory
+            .store
+            .runs
+            .iter()
+            .find(|r| Some(&r.id) == intent.active_run_id.as_ref());
+        let state = crate::factory::handoffs::TaskState::of(intent.status, run);
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
+        let row = ui.interact(
+            rect,
+            ui.id().with(("queue-row", &intent.id)),
+            Sense::click(),
+        );
+        row.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                format!("{}, {}", intent.title, state.label()),
+            )
+        });
+        if row.hovered() || row.has_focus() {
+            let (top, bottom) = (if first { 9 } else { 0 }, if last { 9 } else { 0 });
+            ui.painter().rect_filled(
+                rect.shrink(1.0),
+                egui::CornerRadius {
+                    nw: top,
+                    ne: top,
+                    sw: bottom,
+                    se: bottom,
+                },
+                colors.hover,
+            );
         }
+        if !last {
+            ui.painter().hline(
+                rect.x_range(),
+                rect.bottom(),
+                Stroke::new(1.0_f32, colors.border),
+            );
+        }
+        let tone = desk::rail::tone(state, colors);
+        desk::rail::status_icon(
+            ui,
+            egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 22.0, rect.center().y),
+                Vec2::splat(15.0),
+            ),
+            state,
+            tone,
+            desk::rail::allow_motion(ui),
+        );
+
+        let mut action = QueueAction::None;
+        let actions = egui::Rect::from_min_max(
+            egui::pos2(rect.right() - 76.0, rect.top()),
+            egui::pos2(rect.right() - 8.0, rect.bottom()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt(("queue-actions", &intent.id))
+                .max_rect(actions)
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let removable = board::intent_removable(intent);
+                if action_pill(ui, "Remove", colors.red, false, removable)
+                    .on_disabled_hover_text("Cancel its run before removing this task.")
+                    .clicked()
+                {
+                    action = QueueAction::Remove;
+                }
+                let admitted = self.factory.admissions.contains_key(&intent.id);
+                let label = match board::intent_action(intent, admitted) {
+                    IntentAction::Launch => "Launch",
+                    IntentAction::Retry => "Run again",
+                    IntentAction::WaitingForLane | IntentAction::None => return,
+                };
+                if action_pill(ui, label, colors.green, false, true)
+                    .on_hover_text("If every lane is busy, it waits in the queue.")
+                    .clicked()
+                {
+                    action = QueueAction::Launch;
+                }
+            },
+        );
+
+        let status = if self.factory.admissions.contains_key(&intent.id)
+            && intent.status == IntentStatus::Queued
+        {
+            "Waiting for a lane"
+        } else {
+            state.label()
+        };
+        let status =
+            ui.fonts(|f| f.layout_no_wrap(status.to_owned(), FontId::proportional(11.5), tone));
+        let status_left = actions.left() - 12.0 - status.size().x;
+        ui.painter().galley(
+            egui::pos2(status_left, rect.center().y - status.size().y * 0.5),
+            status,
+            tone,
+        );
+
+        let left = rect.left() + 42.0;
+        let width = (status_left - 16.0 - left).max(40.0);
+        let line = |text: String, size: f32, color: Color32| {
+            let mut job =
+                egui::text::LayoutJob::simple(text, FontId::proportional(size), color, width);
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            ui.fonts(|f| f.layout_job(job))
+        };
+        let title = line(intent.title.clone(), 13.5, colors.text);
+        let workflow = self
+            .factory
+            .store
+            .blueprint(&intent.blueprint_id)
+            .map_or(intent.blueprint_id.as_str(), |b| b.name.as_str());
+        let mut meta = format!("{workflow} · {} risk", intent.risk_tier.label());
+        if !matches!(
+            intent.trigger,
+            crate::factory::intent::TriggerSource::Manual
+        ) {
+            meta.push_str(&format!(" · {}", intent.trigger.label()));
+        }
+        let meta = line(meta, 11.5, colors.muted);
+        let top = rect.center().y - (title.size().y + 3.0 + meta.size().y) * 0.5;
+        let below = top + title.size().y + 3.0;
+        let elided = title.elided;
+        ui.painter()
+            .galley(egui::pos2(left, top), title, colors.text);
+        ui.painter()
+            .galley(egui::pos2(left, below), meta, colors.muted);
+        let row = if elided {
+            row.on_hover_text(&intent.title)
+        } else {
+            row
+        };
+        if row
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            action = QueueAction::Open;
+        }
+        action
     }
 
     fn factory_context_repo(&self) -> PathBuf {
@@ -2423,6 +3111,7 @@ impl Pui {
             .draft
             .target_repo
             .as_ref()
+            .filter(|_| self.factory.draft.open)
             .unwrap_or(&self.prefs.cwd)
             .clone()
     }
@@ -2518,62 +3207,116 @@ impl Pui {
         self.render_document_footer(ui, &cwd, None, true);
 
         ui.add_space(12.0);
+        ui.label(
+            RichText::new("Default check commands")
+                .size(12.5)
+                .strong()
+                .color(colors.text),
+        );
+        ui.label(theme::small(ui, "One per line. New tasks in this repository start with these. Pui asks before running them."));
+        let pack = self.factory.store.context_for_mut(&cwd);
+        let checks_id = ui.make_persistent_id(("factory-default-checks", &cwd));
+        let mut text = ui
+            .data(|d| d.get_temp::<String>(checks_id))
+            .unwrap_or_else(|| pack.default_checks.join("\n"));
+        let edit = ui.add(
+            egui::TextEdit::multiline(&mut text)
+                .id(checks_id.with("edit"))
+                .hint_text("cargo test")
+                .desired_rows(2)
+                .desired_width(f32::INFINITY)
+                .font(FontId::monospace(12.0)),
+        );
+        if edit.changed() {
+            pack.default_checks = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect();
+            changed = true;
+        }
+        if edit.has_focus() {
+            ui.data_mut(|d| d.insert_temp(checks_id, text));
+        } else {
+            ui.data_mut(|d| d.remove::<String>(checks_id));
+        }
 
-        ui.collapsing("Recorded decisions and service owners", |ui| {
-            // Decision Log (ADRs)
-            ui.label(
-                RichText::new("Architecture decisions")
-                    .size(12.5)
-                    .strong()
-                    .color(colors.text),
-            );
-            ui.add_space(4.0);
-            let decisions = self
-                .factory
-                .store
-                .context_for(&cwd)
-                .map(|c| c.decisions.clone())
-                .unwrap_or_default();
-            for adr in decisions.iter().rev().take(12) {
-                egui::Frame::new()
-                    .fill(colors.surface)
-                    .stroke(Stroke::new(1.0_f32, colors.border))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            status_pill(ui, &adr.id, colors.accent);
-                            ui.label(
-                                RichText::new(&adr.title)
-                                    .size(12.0)
-                                    .strong()
-                                    .color(colors.text),
-                            );
-                        });
-                        ui.label(RichText::new(&adr.rationale).size(11.5).color(colors.muted));
-                    });
+        ui.add_space(12.0);
+
+        disclosure(
+            ui,
+            "Recorded decisions and service owners",
+            "Recorded decisions and service owners",
+            false,
+            |ui| {
+                // Decision Log (ADRs)
+                ui.label(
+                    RichText::new("Architecture decisions")
+                        .size(12.5)
+                        .strong()
+                        .color(colors.text),
+                );
                 ui.add_space(4.0);
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.allocate_ui(Vec2::new(220.0, 28.0), |ui| {
-                    factory_input(
-                        ui,
-                        &mut self.factory.adr_draft.title,
-                        "Decision title…",
-                        false,
-                    );
-                });
-                ui.allocate_ui(Vec2::new(320.0, 28.0), |ui| {
-                    factory_input(
-                        ui,
-                        &mut self.factory.adr_draft.rationale,
-                        "Why, and what it trades off…",
-                        false,
-                    );
-                });
-                let has_title = !self.factory.adr_draft.title.trim().is_empty();
-                if action_pill(ui, "Add decision", colors.accent, true, has_title)
+                let decisions = self
+                    .factory
+                    .store
+                    .context_for(&cwd)
+                    .map(|c| c.decisions.clone())
+                    .unwrap_or_default();
+                let mut drop_decision = None;
+                let mut drop_service = None;
+                for adr in decisions.iter().rev() {
+                    egui::Frame::new()
+                        .fill(colors.surface)
+                        .stroke(Stroke::new(1.0_f32, colors.border))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                status_pill(ui, &adr.id, colors.accent);
+                                ui.label(
+                                    RichText::new(&adr.title)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(colors.text),
+                                );
+                                if icon_action(
+                                    ui,
+                                    Icon::Trash,
+                                    "Remove decision",
+                                    "Workers stop receiving it as context.",
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    drop_decision = Some(adr.id.clone());
+                                }
+                            });
+                            ui.label(RichText::new(&adr.rationale).size(11.5).color(colors.muted));
+                        });
+                    ui.add_space(4.0);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.allocate_ui(Vec2::new(220.0, 28.0), |ui| {
+                        factory_input(
+                            ui,
+                            &mut self.factory.adr_draft.title,
+                            "Decision title…",
+                            false,
+                        );
+                    });
+                    ui.allocate_ui(Vec2::new(320.0, 28.0), |ui| {
+                        factory_input(
+                            ui,
+                            &mut self.factory.adr_draft.rationale,
+                            "Why, and what it trades off…",
+                            false,
+                        );
+                    });
+                    let has_title = !self.factory.adr_draft.title.trim().is_empty();
+                    if action_pill(ui, "Add decision", colors.accent, true, has_title)
                 .on_hover_text(
                     "Record this decision. Factory workers receive recent decisions as context.",
                 )
@@ -2589,87 +3332,111 @@ impl Pui {
                 self.factory.adr_draft = AdrDraft::default();
                 changed = true;
             }
-            });
+                });
 
-            ui.add_space(12.0);
+                ui.add_space(12.0);
 
-            // Service Ownership Registry
-            ui.label(
-                RichText::new("Service owners")
-                    .size(12.5)
-                    .strong()
-                    .color(colors.text),
-            );
-            ui.add_space(4.0);
-            let services = self
-                .factory
-                .store
-                .context_for(&cwd)
-                .map(|c| c.services.clone())
-                .unwrap_or_default();
-            for svc in &services {
+                // Service Ownership Registry
                 ui.label(
-                    RichText::new(format!(
-                        "• {} ({}) — Owner: {}{}",
-                        svc.name,
-                        svc.path_prefix,
-                        svc.owner,
-                        if svc.runbook.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · Runbook: {}", svc.runbook)
-                        }
-                    ))
-                    .size(11.5)
-                    .color(colors.text),
+                    RichText::new("Service owners")
+                        .size(12.5)
+                        .strong()
+                        .color(colors.text),
                 );
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.allocate_ui(Vec2::new(140.0, 28.0), |ui| {
-                    factory_input(
-                        ui,
-                        &mut self.factory.service_draft.name,
-                        "Service name",
-                        false,
-                    );
-                });
-                ui.allocate_ui(Vec2::new(140.0, 28.0), |ui| {
-                    factory_input(
-                        ui,
-                        &mut self.factory.service_draft.owner,
-                        "Owner / team",
-                        false,
-                    );
-                });
-                ui.allocate_ui(Vec2::new(150.0, 28.0), |ui| {
-                    factory_input(
-                        ui,
-                        &mut self.factory.service_draft.path_prefix,
-                        "Path prefix (e.g. src/api/)",
-                        false,
-                    );
-                });
-                let has_name = !self.factory.service_draft.name.trim().is_empty();
-                if action_pill(ui, "Add service", colors.blue, false, has_name)
-                    .on_disabled_hover_text("Enter a service name first.")
-                    .clicked()
-                {
-                    let entry = ServiceEntry {
-                        name: self.factory.service_draft.name.trim().to_owned(),
-                        owner: self.factory.service_draft.owner.trim().to_owned(),
-                        path_prefix: self.factory.service_draft.path_prefix.trim().to_owned(),
-                        runbook: self.factory.service_draft.runbook.trim().to_owned(),
-                    };
-                    self.factory
-                        .store
-                        .context_for_mut(&cwd)
-                        .services
-                        .push(entry);
-                    self.factory.service_draft = ServiceDraft::default();
+                ui.add_space(4.0);
+                let services = self
+                    .factory
+                    .store
+                    .context_for(&cwd)
+                    .map(|c| c.services.clone())
+                    .unwrap_or_default();
+                for (idx, svc) in services.iter().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "• {} ({}) — Owner: {}{}",
+                                svc.name,
+                                svc.path_prefix,
+                                svc.owner,
+                                if svc.runbook.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · Runbook: {}", svc.runbook)
+                                }
+                            ))
+                            .size(11.5)
+                            .color(colors.text),
+                        );
+                        if icon_action(ui, Icon::Trash, "Remove service", "", true).clicked() {
+                            drop_service = Some(idx);
+                        }
+                    });
+                }
+                if drop_decision.is_some() || drop_service.is_some() {
+                    let pack = self.factory.store.context_for_mut(&cwd);
+                    if let Some(id) = drop_decision {
+                        pack.decisions.retain(|d| d.id != id);
+                    }
+                    if let Some(idx) = drop_service {
+                        pack.services.remove(idx);
+                    }
                     changed = true;
                 }
-            });
-        });
+                ui.horizontal_wrapped(|ui| {
+                    ui.allocate_ui(Vec2::new(140.0, 28.0), |ui| {
+                        factory_input(
+                            ui,
+                            &mut self.factory.service_draft.name,
+                            "Service name",
+                            false,
+                        );
+                    });
+                    ui.allocate_ui(Vec2::new(140.0, 28.0), |ui| {
+                        factory_input(
+                            ui,
+                            &mut self.factory.service_draft.owner,
+                            "Owner / team",
+                            false,
+                        );
+                    });
+                    ui.allocate_ui(Vec2::new(150.0, 28.0), |ui| {
+                        factory_input(
+                            ui,
+                            &mut self.factory.service_draft.path_prefix,
+                            "Path prefix (e.g. src/api/)",
+                            false,
+                        );
+                    });
+                    ui.allocate_ui(Vec2::new(190.0, 28.0), |ui| {
+                        factory_input(
+                            ui,
+                            &mut self.factory.service_draft.runbook,
+                            "Runbook link (optional)",
+                            false,
+                        );
+                    });
+                    let has_name = !self.factory.service_draft.name.trim().is_empty();
+                    if action_pill(ui, "Add service", colors.blue, false, has_name)
+                        .on_disabled_hover_text("Enter a service name first.")
+                        .clicked()
+                    {
+                        let entry = ServiceEntry {
+                            name: self.factory.service_draft.name.trim().to_owned(),
+                            owner: self.factory.service_draft.owner.trim().to_owned(),
+                            path_prefix: self.factory.service_draft.path_prefix.trim().to_owned(),
+                            runbook: self.factory.service_draft.runbook.trim().to_owned(),
+                        };
+                        self.factory
+                            .store
+                            .context_for_mut(&cwd)
+                            .services
+                            .push(entry);
+                        self.factory.service_draft = ServiceDraft::default();
+                        changed = true;
+                    }
+                });
+            },
+        );
 
         if changed {
             self.factory.persist();
@@ -3254,7 +4021,61 @@ impl Pui {
                 self.handbook_switch(ui, flag);
             }
             let p = &self.factory.store.policy;
-            ui.label(format!("Default run budget: ${:.2} · Daily limit: ${:.2} · Approval needed above {} files or {} changed lines",p.default_run_budget_usd,p.daily_budget_usd,p.max_files_changed,p.max_diff_lines));
+            let mut limits = (
+                p.default_run_budget_usd,
+                p.daily_budget_usd,
+                p.max_files_changed,
+                p.max_diff_lines,
+            );
+            let before = limits;
+            egui::Grid::new("factory-limits")
+                .num_columns(2)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Budget for a new task");
+                    ui.add(
+                        egui::DragValue::new(&mut limits.0)
+                            .prefix("$")
+                            .range(0.1..=500.0)
+                            .speed(0.5)
+                            .fixed_decimals(2),
+                    );
+                    ui.end_row();
+                    ui.label("Daily limit for all tasks");
+                    ui.add(
+                        egui::DragValue::new(&mut limits.1)
+                            .prefix("$")
+                            .range(1.0..=5000.0)
+                            .speed(1.0)
+                            .fixed_decimals(2),
+                    );
+                    ui.end_row();
+                    ui.label("Ask before release above");
+                    ui.add(
+                        egui::DragValue::new(&mut limits.2)
+                            .suffix(" files")
+                            .range(1..=5000),
+                    );
+                    ui.end_row();
+                    ui.label("or above");
+                    ui.add(
+                        egui::DragValue::new(&mut limits.3)
+                            .suffix(" changed lines")
+                            .range(1..=200_000)
+                            .speed(20.0),
+                    );
+                    ui.end_row();
+                });
+            if limits != before {
+                let p = &mut self.factory.store.policy;
+                (
+                    p.default_run_budget_usd,
+                    p.daily_budget_usd,
+                    p.max_files_changed,
+                    p.max_diff_lines,
+                ) = limits;
+                changed = true;
+            }
             // Protected Path Globs
             egui::Frame::new()
             .fill(colors.surface)
@@ -3400,6 +4221,7 @@ impl Pui {
     }
     fn render_factory_automation(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
+        let mut typed = false;
         let colors = theme::palette(ui.ctx());
         let bps = self.factory.store.blueprints.clone();
         egui::Frame::new()
@@ -3475,7 +4297,17 @@ impl Pui {
                 self.handbook_switch(ui,handbook::Flag::Watch);
                 ui.small(if self.factory.store.triggers.jira.auto_launch {"Matching tickets may start with an eligible owner and free lane."}else{"Matching tickets become drafts for review."});
                 if let Some(error)=&self.factory.jira_board_error {ui.colored_label(colors.red,error);}
-                ui.collapsing("Ticket matching & delivery", |ui|{
+                disclosure(ui, "Ticket matching & delivery", "Ticket matching & delivery", false, |ui|{
+                let repo = self.jira_watch_repo();
+                let here = self.factory_context_repo();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::small(ui, "Tickets are worked on in"));
+                    ui.add(egui::Label::new(RichText::new(repo.display().to_string()).size(11.5).monospace()).wrap());
+                    if repo != here && action_pill(ui, "Use the open repository", colors.accent, false, true).on_hover_text(here.display().to_string()).clicked() {
+                        self.factory.store.triggers.jira.repo = Some(here.clone());
+                        changed = true;
+                    }
+                });
                 self.handbook_switch(ui,handbook::Flag::Assigned);
                 self.handbook_switch(ui,handbook::Flag::JiraAuto);
                 ui.horizontal_wrapped(|ui| {
@@ -3490,7 +4322,7 @@ impl Pui {
                         );
                     });
                     if self.factory.store.triggers.jira.project_key != prev_proj {
-                        changed = true;
+                        typed = true;
                     }
                     ui.add_space(8.0);
                     ui.label(
@@ -3508,7 +4340,7 @@ impl Pui {
                         );
                     });
                     if self.factory.store.triggers.jira.trigger_statuses != prev_st {
-                        changed = true;
+                        typed = true;
                     }
                 });
                 ui.add_space(4.0);
@@ -3539,7 +4371,7 @@ impl Pui {
                 ui.add_space(8.0);
 
                 });
-                ui.collapsing("Pull request events", |ui|{
+                disclosure(ui, "Pull request events", "Pull request events", false, |ui|{
                 for flag in [handbook::Flag::Checks,handbook::Flag::Conflicts,handbook::Flag::Reviewer,handbook::Flag::PrAuto] {self.handbook_switch(ui,flag);}
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("PR blueprint:").size(11.5).color(colors.muted));
@@ -3564,7 +4396,7 @@ impl Pui {
                 });
 
                 });
-                ui.collapsing("Scheduled jobs & monitors",|ui|{
+                disclosure(ui, "Scheduled jobs & monitors", "Scheduled jobs & monitors", false, |ui|{
                 // Scheduled Tasks & Monitors rules
                 ui.label(
                     RichText::new("Scheduled tasks and monitors")
@@ -3734,6 +4566,11 @@ impl Pui {
                 });
             });
 
+        if typed {
+            // Tickets already in the new range are not new work.
+            self.factory.store.triggers.jira.primed = false;
+            self.factory.persist();
+        }
         if changed {
             self.factory.store.record_audit(
                 AuditActor::Human,
@@ -3772,7 +4609,7 @@ impl Pui {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let io_blocked = self.factory_file_io_blocked();
                         if action_pill(ui, "Export report", colors.accent, true, io_blocked.is_none())
-                            .on_hover_text("Write a Markdown report of intents, runs and the audit log to a temporary file.")
+                            .on_hover_text("Save a Markdown report of tasks, runs and the audit log.")
                             .on_disabled_hover_text(io_blocked.unwrap_or_default())
                             .clicked()
                         {
@@ -3782,17 +4619,20 @@ impl Pui {
                                 &self.factory.store.audit,
                                 now,
                             );
-                            let path = std::env::temp_dir()
-                                .join(format!("pui-factory-audit-{now}.md"));
-                            match std::fs::write(&path, report) {
-                                Ok(()) => {
-                                    self.factory.exported_report_path = Some(path.clone());
-                                    self.factory.notice =
-                                        Some(format!("Exported the report to {}", path.display()));
-                                }
-                                Err(e) => {
-                                    self.factory.error =
-                                        Some(format!("Could not write the report: {e}"));
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("Save Factory report")
+                                .set_file_name(format!("pui-factory-report-{now}.md"))
+                                .save_file()
+                            {
+                                match std::fs::write(&path, report) {
+                                    Ok(()) => {
+                                        self.factory.notice =
+                                            Some(format!("Saved the report to {}", path.display()));
+                                    }
+                                    Err(e) => {
+                                        self.factory.error =
+                                            Some(format!("Could not save the report: {e}"));
+                                    }
                                 }
                             }
                         }

@@ -94,11 +94,8 @@ fn admitted_queued_intents_do_not_offer_a_duplicate_launch() {
 
 #[test]
 fn launch_notice_follows_the_runner_outcome() {
-    assert!(
-        launch_outcome(Some(IntentStatus::Running))
-            .unwrap()
-            .contains("launched")
-    );
+    // The task list already shows a started run.
+    assert_eq!(launch_outcome(Some(IntentStatus::Running)), None);
     assert!(
         launch_outcome(Some(IntentStatus::Queued))
             .unwrap()
@@ -214,11 +211,13 @@ fn removing_an_intent_asks_first_and_cancel_keeps_it() {
     for _ in 0..2 {
         frame(&ctx, &mut app, vec![]);
     }
-    let rects = icons::action_rects(&ctx, "Remove intent");
-    assert!(
-        !rects.is_empty(),
-        "queue rows expose a labelled remove action"
-    );
+    let out = frame(&ctx, &mut app, vec![]);
+    let removes = out
+        .shapes
+        .iter()
+        .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Remove"))
+        .count();
+    assert_eq!(removes, before, "every queue row names its remove action");
     // Running/awaiting-approval intents render a disabled remove action.
     let live = app
         .factory
@@ -415,6 +414,7 @@ fn context_import_needs_confirmation_for_the_displayed_repository() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("architecture.md"), "From repo").unwrap();
     app.factory.draft.target_repo = Some(repo.clone());
+    app.factory.draft.open = true;
     app.factory.store.context_for_mut(&repo).architecture = "Local edits".into();
     frame(&ctx, &mut app, vec![]);
     let out = frame(&ctx, &mut app, vec![]);
@@ -488,4 +488,37 @@ fn context_import_reports_a_partial_blueprint_failure() {
     let err = app.factory.error.clone().unwrap();
     assert!(err.contains("blueprints were not saved"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn queue_rows_share_one_width_and_their_actions_one_column() {
+    let ctx = egui::Context::default();
+    let mut app = demo_app(&ctx);
+    app.open_factory();
+    app.factory.tab = FactoryTab::Queue;
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let out = frame(&ctx, &mut app, vec![]);
+    let xs: Vec<_> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Remove" => Some(t.pos.x),
+            _ => None,
+        })
+        .collect();
+    assert!(xs.len() > 2);
+    assert!(xs.iter().all(|x| (x - xs[0]).abs() < 0.5), "{xs:?}");
+}
+
+#[test]
+fn a_task_can_start_from_notes_alone() {
+    let mut draft = IntentDraft {
+        raw_intake: "## Stop **endless** retries\n\nCap them at six.".into(),
+        ..Default::default()
+    };
+    draft.adopt_notes();
+    assert_eq!(draft.title, "Stop endless retries");
+    assert_eq!(draft.objective, draft.raw_intake);
 }

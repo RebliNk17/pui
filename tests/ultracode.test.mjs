@@ -113,6 +113,20 @@ test('ordinary chat guidance batches independent CLI checks without enabling too
     assert.ok(!result?.systemPrompt?.includes('Reduce model round trips'));
   }
 });
+test('read-only workers can call approved-page browser tools through every hook and are told so', async () => {
+  const worker = await host(true);
+  worker.commands.get('pui-settings').handler(JSON.stringify({ permission: 'plan', compactPercent: 85, keepRecentTokens: 20000 }), worker.ctx);
+  const call = (toolName, input = {}) => worker.events.get('tool_call')({ toolName, input }, worker.ctx);
+  assert.equal(await call('pui_browser_navigate', { url: 'https://example.com/evidence' }), undefined);
+  assert.equal(await call('pui_browser_read'), undefined);
+  for (const tool of ['pui_browser_act', 'pui_browser_console', 'pui_browser_screenshot', 'bash', 'write'])
+    assert.equal((await call(tool)).block, true, tool);
+  const { systemPrompt } = await worker.events.get('before_agent_start')({ systemPrompt: 'base' });
+  assert.doesNotMatch(systemPrompt, /network tools/);
+  assert.match(systemPrompt, /pui_browser_navigate/);
+  const checks = await host(true, 'router');
+  assert.equal((await checks.events.get('tool_call')({ toolName: 'pui_browser_read', input: {} }, checks.ctx)).block, true);
+});
 test('ordinary spawn uses the host, forwards another repo cwd and survives Ultracode off', async () => {
   const h = await host();
   for (const mode of ['off', 'on', 'off']) {

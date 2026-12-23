@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 mod activity;
 #[path = "sidebar_dates.rs"]
@@ -619,6 +620,18 @@ impl Pui {
         .inner
     }
 
+    fn publish_rename(&mut self, path: &Path, title: String) {
+        self.invalidate_title_publication(path);
+        // Explicit user rename only; automatic metadata never takes this path.
+        if self
+            .state
+            .session_file
+            .as_deref()
+            .is_some_and(|p| Path::new(p) == path)
+        {
+            self.remote_action(sync::Action::Rename(title));
+        }
+    }
     fn begin_rename(&mut self, path: PathBuf) {
         self.rename_text = self
             .chat_prefs(&path)
@@ -628,6 +641,10 @@ impl Pui {
                     .iter()
                     .find(|s| s.path == path)
                     .map(|s| s.title.clone())
+            })
+            .or_else(|| {
+                let id = self.agent_for_path(&path)?;
+                Some(self.agents.nodes.get(&id)?.name.clone())
             })
             .unwrap_or_default();
         let id = egui::Id::new(("chat-rename", &path));
@@ -785,7 +802,28 @@ impl Pui {
                                 .on_hover_text(&branch.status);
                         }
                         attention::paint_unread(ui, row, title_y, unread);
-                        let title_elided = paint_text(
+                        let editing = !deleting
+                            && branch.path.is_some()
+                            && self.rename_chat == branch.path;
+                        if editing && let Some(path) = &branch.path {
+                            let renamed = rename_editor(
+                                ui,
+                                egui::Rect::from_min_size(
+                                    row.min + egui::vec2(32.0, title_y - 12.0),
+                                    egui::vec2((row.width() - 62.0).max(20.0), 24.0),
+                                ),
+                                path,
+                                &mut self.rename_text,
+                                &mut self.rename_chat,
+                            );
+                            if let Some(title) = renamed {
+                                let key = self.chat_prefs_path(path);
+                                self.prefs.chats.entry(key).or_default().title =
+                                    Some(title.clone());
+                                self.publish_rename(path, title);
+                            }
+                        }
+                        let title_elided = !editing && paint_text(
                             ui,
                             &branch.title,
                             row.min + egui::vec2(32.0, title_y),
@@ -793,14 +831,19 @@ impl Pui {
                             FontId::proportional(if compact { 11.5 } else { 12.0 }),
                             colors.text,
                         );
-                        activity::paint(
-                            ui,
-                            egui::Rect::from_min_size(
-                                row.min,
-                                Vec2::new(row.width(), if compact { row.height() } else { 26.0 }),
-                            ),
-                            branch.activity,
-                        );
+                        if !editing {
+                            activity::paint(
+                                ui,
+                                egui::Rect::from_min_size(
+                                    row.min,
+                                    Vec2::new(
+                                        row.width(),
+                                        if compact { row.height() } else { 26.0 },
+                                    ),
+                                ),
+                                branch.activity,
+                            );
+                        }
                         if !compact {
                             paint_text(
                                 ui,
@@ -921,19 +964,33 @@ impl Pui {
                                 ui.set_width(214.0);
                                 ui.set_max_width(214.0);
                                 let mut had_primary = false;
+                                let shortcut = branch
+                                    .path
+                                    .is_some()
+                                    .then(|| menu_keys::read(ui))
+                                    .flatten();
                                 if let Some(path) = &branch.path {
+                                    if menu_keys::button(
+                                        ui,
+                                        Icon::Edit,
+                                        "Rename",
+                                        egui::Key::R,
+                                        shortcut,
+                                        false,
+                                    ) {
+                                        action = Some(Action::Rename(path.clone()));
+                                        ui.close();
+                                    }
                                     let prefs_path = self.chat_prefs_path(path);
                                     let meta = self.prefs.chats.entry(prefs_path).or_default();
-                                    if menu_keys::icon_row(
+                                    if menu_keys::button(
                                         ui,
                                         Icon::Pin,
                                         if meta.pinned { "Unpin" } else { "Pin" },
-                                        None,
-                                        None,
+                                        egui::Key::P,
+                                        shortcut,
                                         false,
-                                    )
-                                    .clicked()
-                                    {
+                                    ) {
                                         action = Some(Action::Pin(path.clone(), !meta.pinned));
                                         ui.close();
                                     }
@@ -1007,29 +1064,51 @@ impl Pui {
                                 if let Some(path) = &branch.path {
                                     let prefs_path = self.chat_prefs_path(path);
                                     let meta = self.prefs.chats.entry(prefs_path).or_default();
-                                    if depth == 0
-                                        && !matches!(
-                                            branch.target,
-                                            sidebar_tree::Target::Task(_, _)
-                                        )
-                                    {
+                                    if depth == 0 {
                                         ui.separator();
+                                        if menu_keys::button(
+                                            ui,
+                                            Icon::Folder,
+                                            "Move to project…",
+                                            egui::Key::M,
+                                            shortcut,
+                                            false,
+                                        ) {
+                                            action = Some(Action::Move(path.clone()));
+                                            ui.close();
+                                        }
                                         sections::assignment_menu(
                                             ui,
                                             &self.prefs.sidebar_view.sections,
                                             meta,
                                         );
+                                        ui.separator();
+                                        if menu_keys::button(
+                                            ui,
+                                            Icon::File,
+                                            if meta.archived {
+                                                "Unarchive"
+                                            } else {
+                                                "Archive"
+                                            },
+                                            egui::Key::A,
+                                            shortcut,
+                                            false,
+                                        ) {
+                                            meta.auto_archive_exempt |= meta.archived;
+                                            meta.archived = !meta.archived;
+                                            ui.close();
+                                        }
                                     }
                                     if meta.hidden
-                                        && menu_keys::icon_row(
+                                        && menu_keys::button(
                                             ui,
                                             Icon::Check,
                                             "Restore chat",
-                                            None,
-                                            None,
+                                            egui::Key::H,
+                                            shortcut,
                                             false,
                                         )
-                                        .clicked()
                                     {
                                         action = Some(Action::Restore(path.clone()));
                                         ui.close();
@@ -1044,7 +1123,29 @@ impl Pui {
                                     } else {
                                         "Delete chat…"
                                     };
-                                    if ui.button(RichText::new(label).color(colors.red)).clicked() {
+                                    ui.separator();
+                                    // Workflow history has no transcript, so its menu reads no keys.
+                                    let clicked = if branch.path.is_some() {
+                                        menu_keys::button(
+                                            ui,
+                                            Icon::Trash,
+                                            label,
+                                            egui::Key::D,
+                                            shortcut,
+                                            true,
+                                        )
+                                    } else {
+                                        menu_keys::icon_row(
+                                            ui,
+                                            Icon::Trash,
+                                            label,
+                                            None,
+                                            None,
+                                            true,
+                                        )
+                                        .clicked()
+                                    };
+                                    if clicked {
                                         action = Some(Action::Delete(target.clone()));
                                         ui.close();
                                     }
@@ -1345,39 +1446,18 @@ impl Pui {
         }
         attention::paint_unread(ui, rect, indicator.y - rect.top(), unread);
         if editing {
-            let id = egui::Id::new(("chat-rename", &path));
-            let focused = ui.memory(|m| m.has_focus(id));
-            // Consume before TextEdit handles Enter/Escape, and before the composer renders.
-            let cancel = focused
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            let save =
-                focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            let edit = ui.put(
+            renamed = rename_editor(
+                ui,
                 egui::Rect::from_min_size(
                     rect.min + egui::vec2(32.0, 3.0),
                     egui::vec2((rect.width() - 62.0).max(20.0), 24.0),
                 ),
-                egui::TextEdit::singleline(&mut self.rename_text)
-                    .id(id)
-                    .font(FontId::proportional(12.0))
-                    .margin(egui::vec2(2.0, 3.0)),
+                &path,
+                &mut self.rename_text,
+                &mut self.rename_chat,
             );
-            if cancel {
-                edit.surrender_focus();
-                self.rename_chat = None;
-            } else if save {
-                if self.rename_text.trim().is_empty() {
-                    edit.request_focus();
-                } else {
-                    let title = self.rename_text.trim().to_owned();
-                    meta.title = Some(title.clone());
-                    renamed = Some(title);
-                    edit.surrender_focus();
-                    self.rename_chat = None;
-                }
-            } else if edit.lost_focus() {
-                // Only Enter saves; clicking elsewhere leaves the original title intact.
-                self.rename_chat = None;
+            if let Some(title) = &renamed {
+                meta.title = Some(title.clone());
             }
         } else {
             let is_cloud = cloud_meta.is_some() || node.is_some_and(|n| n.cloud_host.is_some());
@@ -1683,16 +1763,7 @@ impl Pui {
         });
         self.chat_section_source(ui, &path, &response, menu_rect, disclosure_rect);
         if let Some(title) = renamed {
-            self.invalidate_title_publication(&path);
-            // Explicit user rename only; automatic metadata never takes this path.
-            if self
-                .state
-                .session_file
-                .as_deref()
-                .is_some_and(|p| PathBuf::from(p) == path)
-            {
-                self.remote_action(sync::Action::Rename(title));
-            }
+            self.publish_rename(&path, title);
         }
         if response.clicked()
             && !(disclosure.is_some()
@@ -1705,6 +1776,46 @@ impl Pui {
         action
     }
 }
+/// Inline title editor. Returns the new title once Enter saves it.
+fn rename_editor(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    path: &Path,
+    text: &mut String,
+    editing: &mut Option<PathBuf>,
+) -> Option<String> {
+    let id = egui::Id::new(("chat-rename", path));
+    let focused = ui.memory(|m| m.has_focus(id));
+    // Consume before TextEdit handles Enter/Escape, and before the composer renders.
+    let cancel =
+        focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let save = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    let edit = ui.put(
+        rect,
+        egui::TextEdit::singleline(text)
+            .id(id)
+            .font(FontId::proportional(12.0))
+            .margin(egui::vec2(2.0, 3.0)),
+    );
+    if cancel {
+        edit.surrender_focus();
+        *editing = None;
+    } else if save {
+        let title = text.trim().to_owned();
+        if title.is_empty() {
+            edit.request_focus();
+        } else {
+            edit.surrender_focus();
+            *editing = None;
+            return Some(title);
+        }
+    } else if edit.lost_focus() {
+        // Only Enter saves; clicking elsewhere leaves the original title intact.
+        *editing = None;
+    }
+    None
+}
+
 fn session_scroll(reveal_new_chat: bool) -> egui::ScrollArea {
     let scroll = egui::ScrollArea::vertical();
     if reveal_new_chat {

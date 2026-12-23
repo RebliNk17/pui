@@ -292,3 +292,101 @@ fn shortcut_hints_fit_light_dark_narrow_and_zoomed_menus() {
         }
     }
 }
+
+#[test]
+fn chats_known_only_as_agents_get_the_same_menu_and_can_be_renamed() {
+    let ctx = egui::Context::default();
+    let mut app = Pui::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Options {
+            demo: true,
+            ..Default::default()
+        },
+    );
+    let path = PathBuf::from("/fixture/undiscovered.jsonl");
+    app.sessions.clear();
+    app.restore_composer_agent(
+        Some("agent-50"),
+        "Undiscovered",
+        "/fixture".as_ref(),
+        Some(&path),
+        false,
+    );
+    let branch = sidebar_tree::forest(&app)
+        .into_iter()
+        .find(|b| b.path.as_ref() == Some(&path))
+        .unwrap();
+    let frame = |app: &mut Pui, events: Vec<egui::Event>| {
+        let mut action = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 700.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(260.0);
+                    action = app.branch_row(ui, &branch, 0, "");
+                });
+            },
+        );
+        (output, action)
+    };
+    let tap = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![]);
+    let menu = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("sidebar-unsaved-menu", &branch.key))))
+        .unwrap();
+    for pressed in [true, false] {
+        frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(menu.center()),
+                egui::Event::PointerButton {
+                    pos: menu.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    let (output, _) = frame(&mut app, vec![]);
+    for (text, key) in [
+        ("Rename", "R"),
+        ("Pin", "P"),
+        ("Move to project…", "M"),
+        ("Archive", "A"),
+        ("Delete chat…", "D"),
+    ] {
+        assert!(
+            label(&output, key).left() > label(&output, text).right(),
+            "{text}"
+        );
+    }
+    let (_, action) = frame(&mut app, vec![tap(egui::Key::R)]);
+    let Some(Action::Rename(target)) = action else {
+        panic!("R should rename");
+    };
+    app.begin_rename(target);
+    assert_eq!(app.rename_text, "Undiscovered");
+    frame(&mut app, vec![]);
+    app.rename_text = "Better name".into();
+    frame(&mut app, vec![tap(egui::Key::Enter)]);
+    assert!(app.rename_chat.is_none());
+    assert_eq!(
+        app.chat_prefs(&path).unwrap().title.as_deref(),
+        Some("Better name")
+    );
+}

@@ -275,7 +275,16 @@ fn relaunch_recovery_requires_matching_session_id_and_explicit_check_completion(
             assert_eq!(next.factory.store.runs[0].total_cost_usd, 0.25);
         } else {
             assert!(next.factory.store.runs[0].review_required);
-            assert!(next.factory.store.runs[0].review_checkpoint.is_none());
+            // Kept for a manual resume, which still refuses the wrong chat.
+            assert!(
+                next.factory.store.runs[0]
+                    .review_checkpoint
+                    .as_ref()
+                    .is_some_and(|cp| cp.interrupted)
+            );
+            next.resume_factory_review(&id);
+            assert_eq!(next.factory.store.runs[0].status, RunStatus::Failed);
+            assert!(next.factory.error.is_some());
             assert!(next.factory.host_rx.is_empty());
             assert_eq!(next.agents.nodes.len(), 1);
         }
@@ -303,6 +312,7 @@ fn verified_tree_covers_renames_untracked_binary_and_mode_and_publishes_without_
         &candidate,
         &[("AC".into(), "test -x mode && test -f binary".into())],
         &Default::default(),
+        &AtomicBool::new(false),
     )
     .unwrap();
     assert!(checks[0].passed);
@@ -311,7 +321,7 @@ fn verified_tree_covers_renames_untracked_binary_and_mode_and_publishes_without_
         ["binary", "edit", "mode", "new name", "old", "text"]
     );
     assert!(findings.iter().any(|f| f.path.as_deref() == Some("text")));
-    let plan = prepare_release_plan(&candidate, "Reviewed tree".into(), false).unwrap();
+    let plan = prepare_release_plan(&candidate, "Reviewed tree".into(), false, None).unwrap();
     assert_eq!(
         repo.state(),
         before,
@@ -350,7 +360,7 @@ fn stale_content_and_index_are_refused_with_concurrent_work_unchanged() {
     fs::write(root.join("binary"), [0, 1, 2]).unwrap();
     fs::write(root.join("edit"), "verified").unwrap();
     let candidate = repo.candidate();
-    let plan = prepare_release_plan(&candidate, "Verified".into(), false).unwrap();
+    let plan = prepare_release_plan(&candidate, "Verified".into(), false, None).unwrap();
     let refuse = || {
         let state = repo.state();
         assert!(execute_release_job(&candidate, plan.clone()).is_err());
@@ -383,9 +393,25 @@ fn changed_during_check_or_between_consent_and_check_never_reports_verification(
         ("mutate".into(), "printf changed > edit".into()),
         ("later".into(), "touch second-check-ran".into()),
     ];
-    assert!(evaluate_candidate(&candidate, &checks, &Default::default()).is_err());
+    assert!(
+        evaluate_candidate(
+            &candidate,
+            &checks,
+            &Default::default(),
+            &AtomicBool::new(false)
+        )
+        .is_err()
+    );
     let guard = vec![("first".into(), "touch second-check-ran".into())];
-    assert!(evaluate_candidate(&candidate, &guard, &Default::default()).is_err());
+    assert!(
+        evaluate_candidate(
+            &candidate,
+            &guard,
+            &Default::default(),
+            &AtomicBool::new(false)
+        )
+        .is_err()
+    );
     assert!(!repo.lane.root.join("second-check-ran").exists());
     assert_eq!(fs::read(repo.lane.root.join("edit")).unwrap(), b"changed");
 }
@@ -398,7 +424,7 @@ fn wrong_repo_branch_head_or_locked_index_cannot_receive_approved_commit() {
     assert!(Lane::inspect(&repo.lane.repo, &repo.lane.repo, "factory/fixture").is_err());
     fs::write(root.join("edit"), "verified").unwrap();
     let candidate = repo.candidate();
-    let plan = prepare_release_plan(&candidate, "verified".into(), false).unwrap();
+    let plan = prepare_release_plan(&candidate, "verified".into(), false, None).unwrap();
     let dir = String::from_utf8(git(root, &["rev-parse", "--absolute-git-dir"])).unwrap();
     let lock = Path::new(dir.trim()).join("index.lock");
     fs::write(&lock, "owned by someone else").unwrap();
@@ -430,7 +456,8 @@ fn push_consent_lists_exact_commit_and_destination_and_withholding_it_publishes_
     );
     fs::write(root.join("edit"), "verified").unwrap();
     let candidate = repo.candidate();
-    let plan = prepare_release_plan(&candidate, "feat(factory): Fixture".into(), true).unwrap();
+    let plan =
+        prepare_release_plan(&candidate, "feat(factory): Fixture".into(), true, None).unwrap();
     let before = repo.state();
     let mut app = fixture();
     let id = run(&mut app, Capability::Release);
@@ -529,4 +556,26 @@ fn override_cannot_substitute_for_missing_candidate() {
     assert_eq!(app.factory.store.runs[0].status, RunStatus::Failed);
     assert!(!app.factory_host_consent_pending(&id));
     assert!(app.factory.host_rx.is_empty());
+}
+
+#[test]
+fn a_release_whose_push_failed_can_be_retried_without_a_second_commit() {
+    let repo = Repo::new();
+    let root = &repo.lane.root;
+    fs::write(root.join("edit"), "verified").unwrap();
+    let candidate = repo.candidate();
+    let plan = prepare_release_plan(&candidate, "Verified".into(), false, None).unwrap();
+    execute_release_job(&candidate, plan.clone()).unwrap();
+    let head = git(root, &["rev-parse", "HEAD"]);
+    execute_release_job(&candidate, plan.clone()).unwrap();
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+    // The rebuilt plan keeps the commit and looks up the destination again.
+    let again =
+        prepare_release_plan(&candidate, "Verified".into(), false, Some(&plan.oid)).unwrap();
+    assert_eq!(again.oid, plan.oid);
+    execute_release_job(&candidate, again).unwrap();
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+    assert!(Candidate::capture(&repo.lane).is_err());
+    let next = capture_after_release(&repo.lane, Some(&plan.oid)).unwrap();
+    assert_eq!(next.lane.head, plan.oid);
 }
