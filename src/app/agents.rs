@@ -2933,7 +2933,10 @@ impl Pui {
         let client = if source == self.agents.active {
             self.client.as_mut()
         } else {
-            self.agents.parked.get_mut(source).and_then(|chat| chat.client.as_mut())
+            self.agents
+                .parked
+                .get_mut(source)
+                .and_then(|chat| chat.client.as_mut())
         };
         if let Some(client) = client {
             let _ = client.send(response);
@@ -3662,7 +3665,7 @@ pub(super) fn worker_launch(
                 "--no-extensions",
                 "--no-mcp",
                 "--tools",
-                "read,grep,find,ls,pui_agents,pui_message_agent,pui_ask_questions",
+                "read,grep,find,ls,pui_agents,pui_message_agent,pui_ask_questions,pui_browser_navigate,pui_browser_read",
             ]
             .into_iter()
             .map(str::to_owned),
@@ -3856,6 +3859,23 @@ mod tests {
         app.ensure_agent();
         app
     }
+    #[test]
+    fn read_only_worker_launch_allows_only_browser_navigation_and_text() {
+        let launch = worker_launch(true, "Secure", None, None);
+        let allowlist = launch
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--tools")
+            .unwrap();
+        let browser: Vec<_> = allowlist[1]
+            .split(',')
+            .filter(|tool| tool.starts_with("pui_browser_"))
+            .collect();
+        assert_eq!(browser, ["pui_browser_navigate", "pui_browser_read"]);
+        assert!(launch.args.iter().any(|arg| arg == "--no-mcp"));
+        assert!(launch.args.iter().any(|arg| arg == "--no-extensions"));
+    }
+
     pub(super) fn spawn(app: &mut Pui, parent: &str) -> String {
         app.agent_control(parent,&json!({"action":"spawn","name":"Scoped reader","task":"Inspect just model selection and return file references","access":"read-only"})).unwrap()["agent_id"].as_str().unwrap().to_owned()
     }
