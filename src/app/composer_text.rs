@@ -318,6 +318,7 @@ pub(super) fn edit_document(
     id: egui::Id,
     source: &mut String,
     hint: &str,
+    rows: usize,
 ) -> egui::Response {
     let background = ui.painter().add(egui::Shape::Noop);
     let mut layouter = |ui: &egui::Ui, text: &dyn TextBuffer, width| {
@@ -335,7 +336,7 @@ pub(super) fn edit_document(
         .id(id)
         .frame(false)
         .desired_width(f32::INFINITY)
-        .desired_rows(4)
+        .desired_rows(rows)
         .hint_text(hint)
         .layouter(&mut layouter)
         .show(ui);

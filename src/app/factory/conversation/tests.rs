@@ -305,7 +305,10 @@ fn proposals_keep_repository_verified_originals_rules_and_review_before_fresh_ad
     a.factory.draft.title = "kept".into();
     assert!(a.review_chat_proposal(&id).is_err());
     assert_eq!(a.factory.draft.title, "kept");
+    // Closing keeps the text, so it still must not be replaced.
     a.factory.draft.open = false;
+    assert!(a.review_chat_proposal(&id).is_err());
+    a.factory.draft = Default::default();
     a.review_chat_proposal(&id).unwrap();
     assert_eq!(a.factory.store.intents.len(), 1);
     let d = &a.factory.draft;

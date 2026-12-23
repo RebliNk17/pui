@@ -117,6 +117,14 @@ pub(in crate::app) struct IntentDraft {
     pub open_pr: bool,
     pub operate_command: String,
     pub error: Option<String>,
+    intake_mode: ContextEditorMode,
+    /// Past the first step: the drafted fields are shown.
+    details: bool,
+    /// Text the user had before AI filled the form, for one-step undo.
+    before_ai: Option<Box<[String; 7]>>,
+    /// Existing unstarted task this form replaces when submitted.
+    editing: Option<String>,
+    objective_mode: ContextEditorMode,
 }
 
 impl IntentDraft {
@@ -137,6 +145,81 @@ impl IntentDraft {
             checks_lines: default_checks.join("\n"),
             ..Default::default()
         };
+    }
+
+    fn text_fields(&mut self) -> [&mut String; 7] {
+        [
+            &mut self.title,
+            &mut self.objective,
+            &mut self.constraints,
+            &mut self.non_goals,
+            &mut self.criteria_lines,
+            &mut self.checks_lines,
+            &mut self.holdout_lines,
+        ]
+    }
+
+    fn restore_text(&mut self, before: &[String; 7]) {
+        for (field, old) in self.text_fields().into_iter().zip(before) {
+            field.clone_from(old);
+        }
+    }
+
+    /// Starting from notes alone uses them as written.
+    pub(super) fn adopt_notes(&mut self) {
+        let notes = self.raw_intake.trim();
+        if self.objective.trim().is_empty() {
+            self.objective = notes.to_owned();
+        }
+        if self.title.trim().is_empty() {
+            let line = self
+                .objective
+                .lines()
+                .map(|l| l.trim().trim_start_matches(['#', '-', '*', '>', ' ']))
+                .find(|l| !l.is_empty())
+                .unwrap_or_default()
+                .replace(['*', '`'], "");
+            self.title = crate::factory::context::truncate_utf8(&line, 80);
+        }
+    }
+
+    pub(super) fn has_content(&self) -> bool {
+        !self.attachments.is_empty()
+            || [
+                &self.raw_intake,
+                &self.title,
+                &self.objective,
+                &self.constraints,
+                &self.non_goals,
+                &self.criteria_lines,
+                &self.holdout_lines,
+                &self.design_rules,
+            ]
+            .iter()
+            .any(|text| !text.trim().is_empty())
+    }
+
+    /// Switching workflow swaps its default checks and keeps everything else.
+    fn use_blueprint_checks(&mut self, all: &[crate::factory::intent::Blueprint], next: &str) {
+        let of = |id: &str| {
+            all.iter()
+                .find(|b| b.id == id)
+                .map(|b| b.default_checks.clone())
+                .unwrap_or_default()
+        };
+        let old = of(&self.blueprint_id);
+        let mut lines: Vec<String> = self
+            .checks_lines
+            .lines()
+            .filter(|l| !old.iter().any(|o| o == l.trim()))
+            .map(str::to_owned)
+            .collect();
+        for check in of(next) {
+            if !lines.iter().any(|l| l.trim() == check) {
+                lines.push(check);
+            }
+        }
+        self.checks_lines = lines.join("\n");
     }
 
     /// Explicit ticket selection fills blank fields only; it neither refines nor starts work.
@@ -163,6 +246,11 @@ impl IntentDraft {
         s: crate::factory::intent::StructuredIntent,
         valid_blueprints: &[crate::factory::intent::Blueprint],
     ) {
+        let before = self.text_fields().map(|field| field.clone());
+        self.before_ai = before
+            .iter()
+            .any(|text| !text.trim().is_empty())
+            .then(|| Box::new(before));
         if !s.title.trim().is_empty() {
             self.title = s.title.trim().to_owned();
         }
@@ -365,6 +453,14 @@ impl ContextEditorMode {
 
 pub(in crate::app) struct Factory {
     pub open: bool,
+    /// Chat chosen to own new Factory work. In memory only; `None` means the open chat.
+    pub launch_chat: Option<String>,
+    /// Stops a run’s host command when the run is cancelled.
+    host_cancel: std::collections::BTreeMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    queue_jira: bool,
+    loaded_at: Option<std::time::Instant>,
+    /// False when the saved records could not be read; saving would overwrite them.
+    store_loaded: bool,
     pub tab: FactoryTab,
     pub floor_kanban: bool,
     desk: ui::desk::DeskState,
@@ -378,7 +474,7 @@ pub(in crate::app) struct Factory {
     pub store: FactoryStore,
     pub store_dir: Option<PathBuf>,
     // Process-local authority: a queued intent cannot borrow the next foreground chat's permissions.
-    admissions: HashMap<String, agents::FactoryLaunchContext>,
+    pub(in crate::app) admissions: HashMap<String, agents::FactoryLaunchContext>,
     store_lock: Option<std::fs::File>,
     storage_error: Option<String>,
     pub draft: IntentDraft,
@@ -392,7 +488,6 @@ pub(in crate::app) struct Factory {
     pub notice: Option<String>,
     pub error: Option<String>,
     pub audit_filter: String,
-    pub exported_report_path: Option<PathBuf>,
     // None identifies a Jira refresh; stage jobs keep their run identity even if
     // the sender exits without producing a result.
     host_rx: Vec<(Option<String>, Receiver<HostJobResult>)>,
@@ -411,6 +506,11 @@ pub(in crate::app) struct Factory {
 impl Default for Factory {
     fn default() -> Self {
         Self {
+            launch_chat: None,
+            host_cancel: Default::default(),
+            queue_jira: false,
+            loaded_at: None,
+            store_loaded: false,
             open: false,
             tab: FactoryTab::Floor,
             floor_kanban: true,
@@ -438,7 +538,6 @@ impl Default for Factory {
             notice: None,
             error: None,
             audit_filter: String::new(),
-            exported_report_path: None,
             host_rx: Vec::new(),
             pending_host_runs: std::collections::BTreeSet::new(),
             review_transport_lost: Default::default(),
@@ -464,6 +563,7 @@ impl Factory {
         }
         if let Some(dir) = crate::factory::default_store_dir() {
             this.open_store(dir);
+            this.loaded_at = Some(std::time::Instant::now());
             this.selected_run = this.store.runs.last().map(|r| r.id.clone());
         } else {
             this.storage_error = Some("Factory storage is unavailable. No work will start.".into());
@@ -484,7 +584,10 @@ impl Factory {
             }
         }
         match FactoryStore::load_from(&dir) {
-            Ok(store) => self.store = store,
+            Ok(store) => {
+                self.store = store;
+                self.store_loaded = true;
+            }
             Err(err) => self.storage_error = Some(err),
         }
         self.store_dir = Some(dir);
@@ -580,19 +683,22 @@ impl Pui {
             self.open_factory();
             return;
         }
-        if self.factory.draft.open || self.factory.draft.refining_agent.is_some() {
-            self.open_factory();
-            self.factory.tab = FactoryTab::Queue;
-            self.factory.draft.open = true;
-            self.factory.error = Some("Your existing intent is still open. Finish or close it before sending another chat; nothing was replaced.".into());
-            return;
-        }
         if !cwd.is_dir() {
             self.open_factory();
             self.factory.error = Some(format!(
                 "This chat’s folder is unavailable: {}. No intent was created. Restore the folder and try again.",
                 cwd.display()
             ));
+            return;
+        }
+        if self.factory.draft.open
+            || self.factory.draft.has_content()
+            || self.factory.draft.refining_agent.is_some()
+        {
+            self.open_factory();
+            self.factory.tab = FactoryTab::Queue;
+            self.factory.draft.open = true;
+            self.factory.error = Some("You have an unfinished task draft. Start it, queue it or discard it before sending another chat.".into());
             return;
         }
         let target_repo = cwd;
@@ -834,9 +940,20 @@ impl Pui {
             }
             intent.follow_up_of = turn.tasks.first().cloned();
         }
-        let source = self.ensure_agent();
+        let source = self.factory_launch_source();
         if self.factory.store.intents.iter().any(|i| i.id == intent.id) {
             return Err("Task identity collision. Submit again to generate a new task ID.".into());
+        }
+        if let Some(old) = &self.factory.draft.editing
+            && !self
+                .factory
+                .store
+                .intents
+                .iter()
+                .any(|i| i.id == *old && i.active_run_id.is_none() && board_editable(i.status))
+        {
+            self.factory.draft.editing = None;
+            return Err("The original task has started or was removed, so it can’t be replaced. Submit again to add this as a separate task.".into());
         }
         self.admit_factory_intent(&intent.id, &source)?;
         if let Err(e) = crate::factory::attachments::save_originals(
@@ -847,6 +964,13 @@ impl Pui {
             return Err(e);
         }
         intent.status = IntentStatus::Queued;
+        let replaced = self.factory.draft.editing.clone().and_then(|old| {
+            let at = self.factory.store.intents.iter().position(|i| {
+                i.id == old && i.active_run_id.is_none() && board_editable(i.status)
+            })?;
+            self.factory.admissions.remove(&old);
+            Some((at, self.factory.store.intents.remove(at)))
+        });
         let id = intent.id.clone();
         let title = intent.title.clone();
         let previous_audit = self.factory.store.audit.clone();
@@ -876,6 +1000,9 @@ impl Pui {
         if let Some(reason) = self.factory.storage_blocked().map(str::to_owned) {
             self.factory.admissions.remove(&id);
             self.factory.store.intents.retain(|i| i.id != id);
+            if let Some((at, old)) = replaced {
+                self.factory.store.intents.insert(at, old);
+            }
             self.factory.store.audit = previous_audit;
             if let Some(t) = self
                 .factory
@@ -901,8 +1028,17 @@ impl Pui {
             .archive_source_session
             .then(|| self.factory.draft.source_session.clone())
             .flatten();
-        self.factory.draft.open = false;
-        self.factory.draft.error = None;
+        if let Some((_, old)) = &replaced
+            && !old.attachments.is_empty()
+            && let Some(dir) = &self.factory.store_dir
+        {
+            let _ = crate::factory::attachments::remove_originals(dir, &old.id);
+        }
+        // The chosen chat applied to this task only.
+        self.factory.launch_chat = None;
+        // Submitted: an empty closed form cannot come back as “Continue draft”.
+        let archive = std::mem::take(&mut self.factory.draft);
+        self.factory.draft.archive_source_session = archive.archive_source_session;
         self.factory.draft.attachments.clear();
         self.factory.draft.attachment_intake = Default::default();
         self.factory.draft.source_session = None;
@@ -921,6 +1057,10 @@ impl Pui {
         self.factory.tab = FactoryTab::Floor;
         Ok(id)
     }
+}
+
+fn board_editable(status: IntentStatus) -> bool {
+    matches!(status, IntentStatus::Draft | IntentStatus::Queued)
 }
 
 #[derive(Default)]

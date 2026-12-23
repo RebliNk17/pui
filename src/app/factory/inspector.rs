@@ -398,8 +398,8 @@ impl Pui {
                 "Return to the Factory to review this run."
             };
             format!(
-                "Waiting for {}. Factory workers can't be answered from the inspector, and inspecting never approves or answers. {hint}",
-                public_text(&dialog_reason(d),160)
+                "Waiting for {}. Answer it below, or stop it. {hint}",
+                public_text(&dialog_reason(d), 160)
             )
         });
         Some(Snapshot {
@@ -417,6 +417,43 @@ impl Pui {
         })
     }
 
+    pub(super) fn factory_worker_asking(&self, id: &str) -> bool {
+        let state = if id == self.agents.active {
+            Some(&self.state)
+        } else {
+            self.agents.parked.get(id).map(|c| &c.state)
+        };
+        self.agents
+            .nodes
+            .get(id)
+            .is_some_and(|n| n.factory_owner.is_some() && !n.stopped && !n.settled)
+            && state.is_some_and(|s| !s.dialogs.is_empty())
+    }
+
+    /// The worker's own question or approval, answered through its own connection.
+    /// Scope and choices are the ordinary inline prompt's.
+    pub(super) fn factory_worker_question(&mut self, ui: &mut egui::Ui, id: &str) {
+        if self.factory_worker_asking(id) {
+            ui.add_space(8.0);
+            // Search and chat fields are on screen too, so ⌘↵, ⌘⌫ and Escape must not
+            // decide for the worker. Its buttons stay reachable with Tab.
+            let keys = egui::Id::new("side-chat-prompt-keyboard");
+            let before = ui.data(|d| d.get_temp::<bool>(keys));
+            ui.data_mut(|d| d.insert_temp(keys, false));
+            self.with_agent_chat(id, |app| {
+                ui.push_id(("factory-worker-question", id), |ui| app.agent_question(ui));
+            });
+            ui.data_mut(|d| match before {
+                Some(value) => {
+                    d.insert_temp(keys, value);
+                }
+                None => {
+                    d.remove::<bool>(keys);
+                }
+            });
+        }
+    }
+
     /// Body of the right pane (the only active panel on narrow screens).
     pub(super) fn factory_inspector_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -431,6 +468,9 @@ impl Pui {
         let agent_id = inspector.agent_id.clone();
         let owner = inspector.owner.clone();
         let action = render(ui, &snapshot, task_expanded, &agent_id);
+        if snapshot.phase == Phase::Waiting {
+            self.factory_worker_question(ui, &agent_id);
+        }
 
         if confirm_cancel {
             let description = format!(
@@ -564,7 +604,7 @@ fn render(ui: &mut egui::Ui, snapshot: &Snapshot, task_expanded: bool, agent_id:
                 .color(colors.dim),
         )
         .on_hover_text(
-            "Inspecting never switches chats, answers approvals, or runs actions. Public messages and tool outcomes only; raw arguments and tool payloads are withheld.",
+            "Opening this view changes nothing. If the worker asks something, you can answer it here. Public messages and tool outcomes only; raw arguments and tool payloads are withheld.",
         );
         if snapshot.can_cancel {
             let label = if snapshot.stage_worker {
@@ -572,7 +612,7 @@ fn render(ui: &mut egui::Ui, snapshot: &Snapshot, task_expanded: bool, agent_id:
             } else {
                 "Cancel structuring"
             };
-            if prompt_ui::button(ui, label, prompt_ui::Button::Danger, true).clicked() {
+            if super::ui::action_pill(ui, label, colors.red, false, true).clicked() {
                 action = Action::RequestCancel;
             }
         }

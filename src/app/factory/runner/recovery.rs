@@ -481,6 +481,19 @@ impl Pui {
             .and_then(|_| self.recovery_context(id, &cp))
         {
             Ok(ctx) => ctx,
+            Err(_)
+                if mode == RecoveryMode::Relaunch
+                    && self
+                        .factory
+                        .loaded_at
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(45)) =>
+            {
+                // The originating chat is still reconnecting; refusing now is final.
+                self.ctx.request_repaint_after(Duration::from_secs(1));
+                return true;
+            }
+            // Not back in time: leave the checkpoint for a manual resume.
+            Err(_) if mode == RecoveryMode::Relaunch => return false,
             Err(e) => {
                 self.block_lost_worker(id, &e);
                 self.factory.error = Some(e);

@@ -329,7 +329,7 @@ fn refiner_inspect_stays_in_factory_preserves_draft_and_cancels_only_its_worker(
 }
 
 #[test]
-fn waiting_queued_and_unavailable_states_never_approve_or_route() {
+fn waiting_worker_can_be_answered_only_explicitly_and_never_routes() {
     let mut app = fixture();
     let ctx = app.ctx.clone();
     theme::install(&ctx);
@@ -357,15 +357,12 @@ fn waiting_queued_and_unavailable_states_never_approve_or_route() {
         "{shown:?}"
     );
     assert!(has(&shown, "Use Cancel run to stop it safely"));
-    assert!(
-        !shown
-            .iter()
-            .any(|(t, _)| t.starts_with("Approve") || t.starts_with("Allow once"))
-    );
+    assert!(has(&shown, "Allow once") && has(&shown, "Deny"));
+    assert!(!has(&shown, "Always allow"), "scope is the request's own");
     assert_eq!(
         app.agents.parked[&aid].state.dialogs.len(),
         1,
-        "dialog untouched"
+        "showing the request answers nothing"
     );
 
     // Stage Cancel uses a Quiet Mac confirmation; declining keeps the run.

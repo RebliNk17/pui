@@ -291,7 +291,7 @@ impl Pui {
                 for (label, tab, board) in [
                     ("Task desk", FactoryTab::Floor, false),
                     ("Stage board", FactoryTab::Floor, true),
-                    ("Queue and Jira intake", FactoryTab::Queue, false),
+                    ("Queue and Jira", FactoryTab::Queue, false),
                 ] {
                     if ui.button(label).clicked() {
                         self.close_factory_handbook();
@@ -333,24 +333,23 @@ impl Pui {
     }
     pub(super) fn new_factory_draft_action(&mut self, ui: &mut egui::Ui) -> bool {
         let colors = theme::palette(ui.ctx());
-        let editing = self.factory.draft.open || self.factory.draft.refining_agent.is_some();
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new(if editing {
-                        "Continue draft"
-                    } else {
-                        "+  New task"
-                    })
-                    .size(12.)
-                    .strong(),
-                )
-                .fill(colors.accent_bg)
-                .stroke(Stroke::new(1., colors.selection_bg))
-                .corner_radius(7)
-                .min_size(Vec2::new(0., 32.)),
-            )
-            .clicked()
+        let editing = self.factory.draft.open
+            || self.factory.draft.has_content()
+            || self.factory.draft.refining_agent.is_some();
+        // Same size as the filter button below it.
+        if sized_pill(
+            ui,
+            if editing {
+                "Continue draft"
+            } else {
+                "New task"
+            },
+            colors.accent,
+            true,
+            true,
+            34.0,
+        )
+        .clicked()
         {
             if editing {
                 self.factory.draft.open = true;
@@ -516,7 +515,9 @@ impl Pui {
             self.factory.persist();
         }
         self.doc_footer(ui, Doc::Brief);
-        ui.collapsing("Repository notes", |ui| self.render_factory_context(ui));
+        disclosure(ui, "Repository notes", "repository-notes", false, |ui| {
+            self.render_factory_context(ui)
+        });
         let open = std::mem::take(&mut self.factory.handbook.open_stage);
         egui::CollapsingHeader::new("Stage-specific instructions")
             .open(open.then_some(true))

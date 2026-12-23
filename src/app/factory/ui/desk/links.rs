@@ -149,7 +149,10 @@ impl Pui {
                     jump = Some(link.source.clone())
                 }
                 ui.label(link.milestone.label());
-                if eligible(task) && ui.small_button("Unlink…").clicked() {
+                if eligible(task)
+                    && action_pill(ui, "Unlink…", theme::palette(ui.ctx()).red, false, true)
+                        .clicked()
+                {
                     self.factory.desk.link_edit = Some(LinkEdit::Unlink {
                         owner: task.id.clone(),
                         source: link.source.clone(),

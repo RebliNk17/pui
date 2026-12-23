@@ -181,6 +181,8 @@ fn stale_jira_poll_keeps_board_data_but_can_only_create_a_draft() {
     config.enabled = true;
     config.auto_launch = true;
     config.project_key = "QA".into();
+    config.primed = true;
+    config.repo = Some(std::env::temp_dir());
     let origin = app.factory_launch_context(&app.agents.active).unwrap();
     app.client = Some(rpc::Client::stub());
     app.handle_factory_host_result(HostJobResult::JiraPollDone {
@@ -212,13 +214,18 @@ fn changed_source_model_is_not_a_new_stage_launch_authority() {
     app.state.model = "another".into();
     app.advance_factory_run(&id, false);
     assert!(app.factory.store.runs[0].stages[0].agent_id.is_none());
+    let run = &app.factory.store.runs[0];
+    assert_eq!(run.status, RunStatus::NeedsHuman);
     assert!(
-        app.factory.store.runs[0]
-            .error
-            .as_deref()
+        run.pending_gate
+            .as_ref()
             .unwrap()
-            .contains("No model was substituted")
+            .reason
+            .contains("test/chosen")
     );
+    // Approving without switching back still starts nothing.
+    app.approve_factory_gate(&id, false, String::new());
+    assert_eq!(app.factory.store.runs[0].status, RunStatus::NeedsHuman);
     assert_eq!(app.agents.nodes.len(), 1);
     assert!(app.factory.host_rx.is_empty());
 }
@@ -387,7 +394,7 @@ fn failed_security_intake_can_retry_but_cannot_be_approved_or_skip_to_build() {
     );
     assert!(
         retried
-            .revision_feedback
+            .prior_review
             .as_deref()
             .unwrap()
             .contains("required sign-in")
@@ -620,4 +627,360 @@ fn factory_refiner_requires_explicit_model_and_uses_target_repo() {
     assert!(app.factory.draft.open);
     assert!(app.factory.store.runs.is_empty());
     app.cancel_intent_structuring();
+}
+
+fn failed_intake(app: &mut Pui) -> String {
+    let id = run(app, Capability::Secure);
+    app.factory.store.runs[0]
+        .stages
+        .push(orchestrator::StageExecution::pending(Capability::Build));
+    app.launch_capability_agent(&id, 0);
+    let aid = worker(app, &id);
+    let chat = app.agents.parked.get_mut(&aid).unwrap();
+    chat.state.pending = false;
+    chat.state.messages.push(Message {
+        role: "assistant".into(),
+        text: "Confirmed: CVE-1 in service-a.\nSECURITY_VERDICT: FAIL".into(),
+        ..Default::default()
+    });
+    app.agents.nodes.get_mut(&aid).unwrap().settled = true;
+    app.poll_factory();
+    assert!(app.factory.store.runs[0].failed_review());
+    id
+}
+
+#[test]
+fn accepting_intake_evidence_starts_build_but_never_counts_as_the_audit() {
+    let mut app = fixture();
+    let id = failed_intake(&mut app);
+    app.accept_factory_intake(&id, "  ");
+    assert!(app.factory.store.runs[0].failed_review());
+    app.accept_factory_intake(&id, "Fix only CVE-1");
+    let run = &app.factory.store.runs[0];
+    assert_eq!(run.stages[0].status, StageStatus::Passed);
+    assert_eq!(run.current_stage_idx, 1);
+    assert_eq!(run.gate_history[0].note.as_deref(), Some("Fix only CVE-1"));
+    assert!(!explicit_pass(&run.stages[0].artifact, "SECURITY_VERDICT"));
+    assert!(!run.evidence.scorecard.release_ready());
+    let prompt = orchestrator::build_capability_prompt(
+        &app.factory.store.intents[0],
+        run,
+        Capability::Build,
+        "",
+    );
+    assert!(prompt.contains("Fix only CVE-1") && prompt.contains("CVE-1 in service-a"));
+}
+
+#[test]
+fn a_failed_intake_survives_an_app_restart_and_can_still_be_retried() {
+    let mut app = fixture();
+    let id = failed_intake(&mut app);
+    app.agents.factory_runs.clear();
+    app.poll_factory();
+    assert!(app.factory.store.runs[0].failed_review());
+    app.retry_factory_review(&id, "Signed in now");
+    let run = &app.factory.store.runs[0];
+    assert_eq!(run.status, RunStatus::Running);
+    assert_eq!(run.stages[0].attempt, 2);
+    assert!(app.agents.factory_runs.contains_key(&id));
+}
+
+#[test]
+fn factory_names_the_blocker_and_runs_from_the_chosen_chat() {
+    let mut app = fixture();
+    let source = app.agents.active.clone();
+    app.set_permission(crate::app::settings::PermissionMode::Plan);
+    assert!(
+        app.factory_launch_context(&source)
+            .err()
+            .unwrap()
+            .contains("Plan mode")
+    );
+    app.set_permission(crate::app::settings::PermissionMode::Manual);
+    assert!(app.factory_launch_context(&source).is_ok());
+    app.factory.launch_chat = Some("closed-chat".into());
+    assert_eq!(app.factory_launch_source(), source);
+}
+
+#[test]
+fn a_chat_that_owns_a_run_is_never_released_while_it_waits() {
+    let mut app = fixture();
+    let source = app.agents.active.clone();
+    assert!(!app.owns_factory_work(&source));
+    run(&mut app, Capability::Evaluate);
+    assert!(app.owns_factory_work(&source));
+}
+
+#[test]
+fn retry_after_build_starts_at_build_and_keeps_the_users_decision() {
+    let mut app = fixture();
+    let id = run(&mut app, Capability::Understand);
+    let run = &mut app.factory.store.runs[0];
+    run.blueprint_id = "security-remediation".into();
+    run.stages = [
+        Capability::Understand,
+        Capability::Secure,
+        Capability::Build,
+        Capability::Evaluate,
+        Capability::Secure,
+        Capability::Release,
+    ]
+    .map(orchestrator::StageExecution::pending)
+    .into();
+    for stage in &mut run.stages[..3] {
+        stage.status = StageStatus::Passed;
+    }
+    run.current_stage_idx = 3;
+    run.status = RunStatus::Failed;
+    run.revision_feedback = Some("Fix only CVE-1".into());
+    app.agents.factory_runs.remove(&id);
+    let intent = &mut app.factory.store.intents[0];
+    intent.blueprint_id = "security-remediation".into();
+    intent.status = IntentStatus::Failed;
+    let intent = intent.id.clone();
+    app.start_factory_run_for_intent(&intent);
+    let next = &app.factory.store.runs[0];
+    assert_ne!(next.id, id);
+    assert_eq!(next.current_capability(), Some(Capability::Build));
+    assert_eq!(next.stages[1].status, StageStatus::Passed);
+    assert_eq!(next.stages[2].status, StageStatus::Pending);
+    assert_eq!(next.revision_feedback.as_deref(), Some("Fix only CVE-1"));
+}
+
+#[cfg(unix)]
+#[test]
+fn long_check_output_passes_and_keeps_the_end() {
+    let cwd = std::env::temp_dir();
+    let ok = run_shell_check(
+        &cwd,
+        "A",
+        "yes line | head -c 400000; echo THE-END",
+        &AtomicBool::new(false),
+    );
+    assert!(ok.passed, "{}", ok.output_excerpt);
+    assert!(ok.output_excerpt.ends_with("THE-END"));
+    let bad = run_shell_check(
+        &cwd,
+        "B",
+        "sleep 30 & yes x | head -c 90000 >&2; echo broken >&2; exit 3",
+        &AtomicBool::new(false),
+    );
+    assert_eq!(bad.exit_code, 3);
+    assert!(bad.output_excerpt.ends_with("broken"));
+    assert!(bad.duration_ms < 15_000);
+}
+
+#[test]
+fn repair_tells_build_what_failed_without_revealing_hidden_checks() {
+    let mut app = fixture();
+    run(&mut app, Capability::Evaluate);
+    let intent = &mut app.factory.store.intents[0];
+    let mut hidden =
+        crate::factory::intent::AcceptanceCriterion::new("HOLD-1", "Secret burst", None);
+    hidden.holdout = true;
+    intent.acceptance_criteria.push(hidden);
+    let run = &mut app.factory.store.runs[0];
+    run.revision_feedback = Some("Keep the API stable".into());
+    run.stages[0].artifact =
+        "Fifty requests at once lose events\n## Fixes for Build\nNull check missing in a.rs\nHOLD-1 fails\n## Notes\nLoad drops data\nVERDICT: FAIL"
+            .into();
+    let text = repair_feedback(run, &app.factory.store.intents[0], "Review failed");
+    assert!(text.contains("Null check missing") && text.contains("Keep the API stable"));
+    for hidden in ["HOLD-1", "Fifty requests", "Load drops"] {
+        assert!(!text.contains(hidden), "{text}");
+    }
+}
+
+#[test]
+fn a_missing_verdict_asks_again_instead_of_rebuilding() {
+    for (report, rebuild) in [("Looks fine", false), ("Broken\nVERDICT: FAIL", true)] {
+        let mut app = fixture();
+        let id = run(&mut app, Capability::Build);
+        let run = &mut app.factory.store.runs[0];
+        run.stages[0].status = StageStatus::Passed;
+        run.stages
+            .push(orchestrator::StageExecution::pending(Capability::Evaluate));
+        run.current_stage_idx = 1;
+        app.finish_factory_agent_stage(&id, 1, None, report.into());
+        let run = &app.factory.store.runs[0];
+        assert_eq!(run.repairs_used, u8::from(rebuild));
+        assert_eq!(run.failed_review(), !rebuild);
+    }
+}
+
+#[test]
+fn revision_before_build_repeats_the_waiting_step() {
+    let mut app = fixture();
+    let id = run(&mut app, Capability::Understand);
+    app.factory.store.runs[0]
+        .stages
+        .push(orchestrator::StageExecution::pending(Capability::Build));
+    app.launch_capability_agent(&id, 0);
+    app.finish_factory_agent_stage(&id, 0, None, String::new());
+    app.request_factory_revision(&id, "Look at src/api".into());
+    let run = &app.factory.store.runs[0];
+    assert_eq!(run.current_stage_idx, 0);
+    assert_eq!(run.stages[1].attempt, 0);
+}
+
+#[test]
+fn changing_the_owner_chats_model_pauses_the_run_and_restoring_it_continues() {
+    let mut app = fixture();
+    let id = run(&mut app, Capability::Understand);
+    app.state.model = "another".into();
+    app.advance_factory_run(&id, false);
+    let run = &app.factory.store.runs[0];
+    assert_eq!(run.status, RunStatus::NeedsHuman);
+    assert!(
+        run.pending_gate
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("test/chosen")
+    );
+    app.state.model = "chosen".into();
+    app.approve_factory_gate(&id, false, String::new());
+    assert_eq!(app.factory.store.runs[0].status, RunStatus::Running);
+}
+
+#[test]
+fn a_factory_workers_question_can_be_answered_in_place() {
+    let mut app = fixture();
+    let id = run(&mut app, Capability::Understand);
+    app.launch_capability_agent(&id, 0);
+    let aid = worker(&app, &id);
+    let source = app.agents.active.clone();
+    let (client, _, commands) = rpc::Client::stub_with_commands();
+    let chat = app.agents.parked.get_mut(&aid).unwrap();
+    chat.client = Some(client);
+    chat.state
+        .dialogs
+        .push_back(json!({"method":"confirm","id":"ask","title":"Allow bash?","message":"x"}));
+    assert!(app.factory_worker_asking(&aid));
+    app.with_agent_chat(&aid, |app| {
+        app.answer_dialog("ask", json!({"confirmed":true}))
+    });
+    assert_eq!(app.agents.active, source);
+    assert!(!app.factory_worker_asking(&aid));
+    let sent = format!("{:?}", commands.try_iter().collect::<Vec<_>>());
+    assert!(sent.contains("ask") && sent.contains("confirmed"), "{sent}");
+}
+
+#[test]
+fn turning_on_jira_watching_records_current_tickets_without_starting_them() {
+    let mut app = fixture();
+    let triggers = &mut app.factory.store.triggers;
+    triggers.jira.enabled = true;
+    let now = vec![("ALTM-1".to_owned(), "In Progress".to_owned())];
+    assert!(triggers.prime_jira(&now, 1));
+    assert!(!triggers.prime_jira(&now, 2));
+    let mut signal = crate::factory::triggers::JiraTicketSignal {
+        key: "ALTM-1".into(),
+        summary: "Old".into(),
+        description: String::new(),
+        status: "In Progress".into(),
+        issue_type: String::new(),
+        priority: String::new(),
+        url: String::new(),
+        cwd: "/fixture/repo".into(),
+    };
+    let store = &mut app.factory.store;
+    assert!(crate::factory::triggers::handle_jira_signal(store, &signal, 3).is_none());
+    signal.key = "ALTM-2".into();
+    assert!(crate::factory::triggers::handle_jira_signal(store, &signal, 4).is_some());
+}
+
+#[test]
+fn a_draft_survives_close_and_an_unstarted_task_can_be_edited() {
+    let mut app = fixture();
+    let repo = std::env::temp_dir();
+    let mut task = Intent::new("Old title", "Old goal", repo, "feature-delivery", 1);
+    task.budget_usd = 12.0;
+    let id = task.id.clone();
+    app.factory.store.intents.push(task);
+    app.edit_factory_task(&id).unwrap();
+    assert_eq!(app.factory.draft.title, "Old title");
+    assert_eq!(app.factory.draft.budget_usd, "12.00");
+    app.factory.draft.open = false;
+    assert!(app.factory.draft.has_content());
+    assert!(app.edit_factory_task(&id).is_err());
+    app.factory.draft.title = "New title".into();
+    app.submit_factory_intent(false).unwrap();
+    assert_eq!(app.factory.store.intents.len(), 1);
+    assert_eq!(app.factory.store.intents[0].title, "New title");
+    assert!(!app.factory.draft.has_content());
+}
+
+#[test]
+fn a_repeated_evaluation_never_hands_its_earlier_report_to_build() {
+    let mut app = fixture();
+    let id = run(&mut app, Capability::Build);
+    let run = &mut app.factory.store.runs[0];
+    run.stages[0].status = StageStatus::Passed;
+    run.stages
+        .push(orchestrator::StageExecution::pending(Capability::Evaluate));
+    run.current_stage_idx = 1;
+    app.finish_factory_agent_stage(&id, 1, None, "The hidden burst case drops events".into());
+    app.retry_factory_review(&id, "Please give a verdict");
+    let prompt = |app: &Pui, cap| {
+        orchestrator::build_capability_prompt(
+            &app.factory.store.intents[0],
+            &app.factory.store.runs[0],
+            cap,
+            "",
+        )
+    };
+    assert!(prompt(&app, Capability::Evaluate).contains("hidden burst case"));
+    assert!(!prompt(&app, Capability::Build).contains("hidden burst case"));
+    app.finish_factory_agent_stage(&id, 1, None, "Broken\nVERDICT: FAIL".into());
+    assert_eq!(app.factory.store.runs[0].current_stage_idx, 0);
+    assert!(!prompt(&app, Capability::Build).contains("hidden burst case"));
+    assert!(prompt(&app, Capability::Build).contains("Please give a verdict"));
+}
+
+#[test]
+fn a_task_being_edited_cannot_start_or_be_duplicated() {
+    let mut app = fixture();
+    let mut task = Intent::new("Old", "Goal", std::env::temp_dir(), "feature-delivery", 1);
+    task.status = IntentStatus::Queued;
+    let id = task.id.clone();
+    app.factory.store.intents.push(task);
+    let source = app.agents.active.clone();
+    app.admit_factory_intent(&id, &source).unwrap();
+    app.edit_factory_task(&id).unwrap();
+    app.poll_factory();
+    assert!(app.factory.store.runs.is_empty());
+    // Started by hand meanwhile: say so instead of quietly adding a second task.
+    app.factory.store.intents[0].status = IntentStatus::Running;
+    assert!(app.submit_factory_intent(false).is_err());
+    assert_eq!(app.factory.store.intents.len(), 1);
+    app.submit_factory_intent(false).unwrap();
+    assert_eq!(app.factory.store.intents.len(), 2);
+}
+
+#[test]
+fn dont_ask_pauses_before_commands_and_manual_continues() {
+    let mut app = fixture();
+    let id = run(&mut app, Capability::Operate);
+    app.factory.store.intents[0].operate_command = Some("fixture".into());
+    app.set_permission(PermissionMode::DontAsk);
+    app.advance_factory_run(&id, true);
+    assert_eq!(app.factory.store.runs[0].status, RunStatus::NeedsHuman);
+    assert!(!app.factory_host_consent_pending(&id));
+    app.set_permission(PermissionMode::Manual);
+    app.approve_factory_gate(&id, false, String::new());
+    assert!(app.factory_host_consent_pending(&id));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_stops_a_running_check() {
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        flag.store(true, Ordering::Release);
+    });
+    let check = run_shell_check(&std::env::temp_dir(), "A", "sleep 60", &cancel);
+    assert!(!check.passed && check.duration_ms < 20_000);
 }

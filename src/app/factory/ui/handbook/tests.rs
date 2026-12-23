@@ -99,7 +99,7 @@ fn factory_settings_pane_keeps_one_breadcrumb_and_restores_the_underlying_page()
             text(&out, "Orchestrator").is_none(),
             "toolbar uses icons only"
         );
-        assert_eq!(text(&out, "Intent editor").is_some(), width > 920.);
+        assert_eq!(text(&out, "New task").is_some(), width > 920.);
         frame(&ctx, &mut p, width, vec![key(egui::Key::Escape)]);
         assert_eq!(p.factory.tab, FactoryTab::Queue);
         assert_eq!(p.factory.draft.title, "Keep the draft title");

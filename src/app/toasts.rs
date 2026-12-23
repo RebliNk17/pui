@@ -783,28 +783,44 @@ impl Pui {
                         }
                     }
 
+                    let full = match &item.detail {
+                        Some(detail) => format!("{}\n{detail}", item.title),
+                        None => item.title.clone(),
+                    };
                     // Title + optional muted detail, clipped cleanly inside the card.
                     let text_left = icon_center.x + 15.0;
                     let text_clip = egui::Rect::from_min_max(
                         egui::pos2(text_left, card_rect.top() + 6.0),
                         egui::pos2(text_right, card_rect.bottom() - 6.0),
                     );
-                    let title_galley = ui.painter().layout_no_wrap(
+                    ui.interact(
+                        text_clip,
+                        egui::Id::new(("toast-text", item.id)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(full);
+                    let mut title_job = egui::text::LayoutJob::simple(
                         item.title.clone(),
                         FontId::new(12.5, egui::FontFamily::Name("body-bold".into())),
                         colors.text.gamma_multiply(alpha),
+                        text_clip.width().max(1.0),
                     );
+                    title_job.wrap.max_rows = if item.detail.is_some() { 1 } else { 2 };
+                    let title_galley = ui.fonts(|f| f.layout_job(title_job));
                     ui.painter().with_clip_rect(text_clip).galley(
                         egui::pos2(text_left, content_top),
                         title_galley.clone(),
                         colors.text.gamma_multiply(alpha),
                     );
                     if let Some(detail) = &item.detail {
-                        let detail_galley = ui.painter().layout_no_wrap(
+                        let mut detail_job = egui::text::LayoutJob::simple(
                             detail.clone(),
                             FontId::proportional(11.5),
                             colors.muted.gamma_multiply(alpha),
+                            text_clip.width().max(1.0),
                         );
+                        detail_job.wrap.max_rows = 1;
+                        let detail_galley = ui.fonts(|f| f.layout_job(detail_job));
                         ui.painter().with_clip_rect(text_clip).galley(
                             egui::pos2(text_left, content_top + title_galley.size().y + 3.0),
                             detail_galley,

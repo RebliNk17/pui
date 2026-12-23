@@ -608,6 +608,19 @@ fn settings_row(
         );
         labels.set_width(label_width);
         labels.spacing_mut().item_spacing.y = 4.0;
+        if control_width.is_some() && description.is_empty() {
+            // A lone title sits on the control's center line.
+            let text = labels.fonts(|f| {
+                f.layout(
+                    title.to_owned(),
+                    egui::FontId::proportional(13.0),
+                    colors.text,
+                    label_width,
+                )
+            });
+            let slack = theme::CONTROL_HEIGHT - text.size().y;
+            labels.add_space((slack * 0.5).max(0.0));
+        }
         labels.add(egui::Label::new(RichText::new(title).size(13.0).color(colors.text)).wrap());
         if !description.is_empty() {
             labels.add(

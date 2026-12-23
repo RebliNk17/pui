@@ -279,6 +279,7 @@ impl Pui {
             return;
         }
         let start_watch = matches!(p.change, Change::Toggle(Flag::Watch, true));
+        let rescoped = matches!(p.change, Change::Toggle(Flag::Assigned, _));
         let label = p.change.label();
         let cwd = self.factory_context_repo();
         let s = &mut self.factory.store;
@@ -286,7 +287,16 @@ impl Pui {
             Change::Retry(n) => s.policy.recovery_retry_limit = n,
             Change::Lanes(n) => s.policy.max_concurrent_lanes = n,
             Change::Review(m) => s.policy.default_autonomy = m,
-            Change::Toggle(f, v) => *f.value(s).expect("revalidated setting") = v,
+            Change::Toggle(f, v) => {
+                *f.value(s).expect("revalidated setting") = v;
+                if rescoped {
+                    s.triggers.jira.primed = false;
+                }
+                if start_watch {
+                    s.triggers.jira.primed = false;
+                    s.triggers.jira.repo = Some(cwd.clone());
+                }
+            }
             Change::Append(t) => {
                 if !s.default_worker_brief.is_empty() {
                     s.default_worker_brief.push_str("\n\n");

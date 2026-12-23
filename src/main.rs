@@ -381,6 +381,12 @@ fn main() -> eframe::Result {
             | "--demo-factory=narrow-list"
             | "--demo-factory=long-request"
             | "--demo-factory=queue"
+            | "--demo-factory=new-task"
+            | "--demo-factory=new-task-review"
+            | "--demo-factory=narrow-new-task"
+            | "--demo-factory=narrow-queue"
+            | "--demo-factory=narrow-failed-review"
+            | "--demo-factory=failed-review"
             | "--demo-factory=context"
             | "--demo-factory=governance"
             | "--demo-factory=audit" => {
@@ -511,7 +517,9 @@ fn main() -> eframe::Result {
     // Narrow viewports are a sample-only fixture, not a change to production minimums.
     let narrow_factory = matches!(
         options.demo_factory.as_deref(),
-        Some("narrow" | "narrow-list")
+        Some(
+            "narrow" | "narrow-list" | "narrow-new-task" | "narrow-queue" | "narrow-failed-review"
+        )
     );
     let native = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
