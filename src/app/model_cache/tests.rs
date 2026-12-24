@@ -23,6 +23,7 @@ fn cache(app: &mut Pui) {
         context_window: 200000,
         input_cost: 1.0,
         output_cost: 2.0,
+        ..Default::default()
     }];
     app.state.model = "cached".into();
     app.state.provider = "fixture".into();

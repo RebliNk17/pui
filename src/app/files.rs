@@ -88,6 +88,7 @@ pub(super) struct SavedLayout {
     open: bool,
     expanded: bool,
     browser_mode: bool,
+    auto_verify: bool,
     selected: Option<PathBuf>,
     selected_url: Option<String>,
     paths: Vec<PathBuf>,
@@ -126,11 +127,19 @@ impl SavedLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PaneMode {
+    #[default]
+    Files,
+    Changes,
+}
+
 #[derive(Default)]
 pub(super) struct Browser {
     open: bool,
     expanded: bool,
     browser_mode: bool,
+    pane_mode: PaneMode,
     tree_open: bool,
     focus_address: bool,
     input_focus: bool,
@@ -304,6 +313,7 @@ impl Browser {
                 open: self.open,
                 expanded: self.expanded,
                 browser_mode: self.browser_mode,
+                auto_verify: self.web.auto_verify(),
                 ..saved.clone()
             };
         }
@@ -312,6 +322,7 @@ impl Browser {
             open: self.open,
             expanded: self.expanded,
             browser_mode: self.browser_mode,
+            auto_verify: self.web.auto_verify(),
             selected: self.selected.clone().filter(|p| !is_virtual(p)),
             selected_url: self
                 .selected_url
@@ -359,6 +370,9 @@ impl Browser {
         self.open = saved.open;
         self.expanded = saved.expanded;
         self.browser_mode = saved.browser_mode;
+        self.pane_mode = PaneMode::Files;
+        self.tree_open = saved.open && !saved.browser_mode && saved.selected.is_none();
+        self.web.set_auto_verify(saved.auto_verify);
         self.restored = pending.then_some(saved);
     }
 
@@ -399,7 +413,6 @@ impl Browser {
         self.tabs
             .sort_by_key(|tab| saved.paths.iter().position(|path| path == &tab.path));
         self.urls = saved.urls;
-        self.web.restore_suspended(&self.urls);
         self.selected = saved.selected;
         self.selected_url = saved.selected_url;
         self.expanded_dirs = saved.directories.into_iter().collect();
@@ -419,6 +432,126 @@ impl Browser {
         self.open && self.browser_mode
     }
 
+    #[allow(dead_code)]
+    pub(super) fn pane_mode(&self) -> PaneMode {
+        self.pane_mode
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_pane_mode(&mut self, mode: PaneMode) {
+        self.pane_mode = mode;
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn is_changes_mode(&self) -> bool {
+        self.open && !self.browser_mode && self.pane_mode == PaneMode::Changes
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_changes_mode(&mut self, changes: bool) {
+        self.pane_mode = if changes {
+            PaneMode::Changes
+        } else {
+            PaneMode::Files
+        };
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn open_changes(&mut self, ctx: &egui::Context, root: &Path) {
+        if self.root == root {
+            self.activate_restored_tabs(ctx);
+        }
+        self.workspace(ctx, root);
+        self.web.hide();
+        self.browser_mode = false;
+        self.pane_mode = PaneMode::Changes;
+        self.open = true;
+        self.address_error = None;
+        self.focus_address = false;
+        self.input_focus = false;
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn toggle_changes(&mut self, ctx: &egui::Context, root: &Path) {
+        if self.is_changes_mode() {
+            self.close();
+            return;
+        }
+        self.open_changes(ctx, root);
+        self.expanded = false;
+    }
+
+    pub(super) fn active_browser_key(&self) -> Option<&str> {
+        self.browser_open()
+            .then_some(self.selected_url.as_deref())
+            .flatten()
+    }
+
+    pub(super) fn web(&self) -> &super::webview::BrowserView {
+        &self.web
+    }
+
+    pub(super) fn web_mut(&mut self) -> &mut super::webview::BrowserView {
+        &mut self.web
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.web.stop_dev_server();
+    }
+
+    pub(super) fn on_user_turn_submitted(&mut self, messages: &[protocol::Message]) {
+        self.web.on_user_turn_submitted(messages);
+    }
+
+    pub(super) fn on_agent_turn_start(&mut self, messages: &[protocol::Message]) {
+        self.web.on_agent_turn_start(messages);
+    }
+
+    pub(super) fn on_agent_turn_settled(&mut self, messages: &[protocol::Message]) {
+        if !self.browser_open() {
+            return;
+        }
+        let Some(key) = self.selected_url.clone() else {
+            return;
+        };
+        let live = self.web.location(&key).unwrap_or_else(|| key.clone());
+        if super::webview::local_preview_url(&live) || super::webview::local_preview_url(&key) {
+            self.web.on_agent_turn_settled(&key, messages);
+        }
+    }
+
+    pub(super) fn auto_verify_pending(&self) -> bool {
+        self.web.auto_verify_pending()
+    }
+
+    pub(super) fn take_ready_auto_verify(&mut self) -> Option<String> {
+        self.web.poll_auto_verify()
+    }
+
+    fn navigate_ready_dev_server(&mut self, ctx: &egui::Context, url: &str) {
+        if !super::webview::local_preview_url(url) {
+            return;
+        }
+        let root = self.root.clone();
+        if cfg!(target_os = "macos") {
+            let _ = self.open_target(ctx, &root, url);
+        } else {
+            if !self.urls.iter().any(|u| u == url) {
+                if self.urls.len() >= MAX_TABS {
+                    let old = self.urls.remove(0);
+                    self.web.close(&old);
+                }
+                self.urls.push(url.to_owned());
+            }
+            self.open = true;
+            self.browser_mode = true;
+            self.selected_url = Some(url.to_owned());
+            self.address = url.to_owned();
+            self.address_error = None;
+        }
+        self.web.navigate_existing(url, url);
+    }
+
     pub(super) fn navigation_target(&self) -> Option<String> {
         if self.browser_mode {
             self.selected_url.clone()
@@ -427,6 +560,42 @@ impl Browser {
                 .as_ref()
                 .map(|path| path.display().to_string())
         }
+    }
+
+    /// Returns `(display_label, path, optional_bounded_text)` for the active open file tab.
+    pub(super) fn active_file_context(
+        &self,
+        workspace_root: &Path,
+    ) -> Option<(String, PathBuf, Option<String>)> {
+        let selected_path = if !self.browser_mode {
+            self.selected
+                .as_ref()
+                .or_else(|| self.tabs.last().map(|tab| &tab.path))
+        } else {
+            self.tabs.last().map(|tab| &tab.path)
+        }?;
+        let display = selected_path
+            .strip_prefix(workspace_root)
+            .unwrap_or(selected_path)
+            .display()
+            .to_string();
+        let tab = self.tabs.iter().find(|t| &t.path == selected_path);
+        let excerpt = tab.and_then(|t| match &t.content {
+            Some(Ok(Content::Text(text))) => {
+                let bounded: String = text.chars().take(20_000).collect();
+                Some(bounded)
+            }
+            _ => None,
+        });
+        Some((display, selected_path.clone(), excerpt))
+    }
+
+    pub(super) fn native_browser_focused(&self) -> bool {
+        self.open && self.web.native_page_focused()
+    }
+
+    pub(super) fn browser_edit(&mut self, edit: super::webview::EditAction) {
+        self.web.edit_action(edit);
     }
 
     pub(super) fn focused(&self, ctx: &egui::Context) -> bool {
@@ -489,7 +658,10 @@ impl Browser {
     }
 
     fn toggle_pane(&mut self, ctx: &egui::Context, root: &Path, browser: bool) {
-        if self.open && self.browser_mode == browser {
+        if self.open
+            && self.browser_mode == browser
+            && (browser || self.pane_mode == PaneMode::Files)
+        {
             self.close();
             return;
         }
@@ -499,6 +671,10 @@ impl Browser {
         self.workspace(ctx, root);
         self.web.hide();
         self.browser_mode = browser;
+        if !browser {
+            self.pane_mode = PaneMode::Files;
+            self.tree_open = true;
+        }
         self.open = true;
         self.expanded = false;
         self.address_error = None;
@@ -550,6 +726,7 @@ impl Browser {
         if !self.directories.contains_key(root) {
             self.load_directory(ctx, root.to_path_buf());
         }
+        self.web.sync_dev_workspace(root);
     }
 
     fn load_directory(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -625,6 +802,7 @@ impl Browser {
         selection.store(ctx);
         self.browser_mode = is_html(&path) && !source;
         if !self.browser_mode {
+            self.pane_mode = PaneMode::Files;
             self.selected = Some(path.clone());
         }
         let key = path.display().to_string();
@@ -787,7 +965,11 @@ impl Browser {
         path_menu::clear(ctx);
     }
     pub(super) fn context_inputs(&mut self, ctx: &egui::Context, visible: bool, enabled: bool) {
-        let showing = visible && self.open && !self.browser_mode && self.restored.is_none();
+        let showing = visible
+            && self.open
+            && !self.browser_mode
+            && self.pane_mode == PaneMode::Files
+            && self.restored.is_none();
         path_menu::inputs(ctx, &self.root, showing);
         for tab in &mut self.tabs {
             if (!showing || Some(&tab.path) != self.selected.as_ref())
@@ -828,13 +1010,14 @@ impl Browser {
         }
         self.open
             && !self.browser_mode
+            && self.pane_mode == PaneMode::Files
             && self.tabs.iter().any(|tab| {
                 Some(&tab.path) == self.selected.as_ref()
                     && matches!(&tab.content, Some(Ok(Content::Table(preview))) if preview.export_owns_keyboard(ctx))
             })
     }
     pub(super) fn svg_owns_keyboard(&self, ctx: &egui::Context) -> bool {
-        self.open && !self.browser_mode && self.tabs.iter().any(|tab| Some(&tab.path)==self.selected.as_ref() && matches!(&tab.content,Some(Ok(Content::Svg(preview))) if preview.owns_keyboard(ctx)))
+        self.open && !self.browser_mode && self.pane_mode == PaneMode::Files && self.tabs.iter().any(|tab| Some(&tab.path)==self.selected.as_ref() && matches!(&tab.content,Some(Ok(Content::Svg(preview))) if preview.owns_keyboard(ctx)))
     }
     pub(super) fn begin_frame(&mut self) {
         self.web_preview = None;
@@ -910,7 +1093,10 @@ impl Browser {
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(ready_url) = self.web.poll_dev_server() {
+            self.navigate_ready_dev_server(ctx, &ready_url);
+        }
         if self.browser_mode
             && let Some(location) = self.web.take_location()
             && self
@@ -939,26 +1125,46 @@ impl Browser {
     }
 
     /// Returns true only when this frame used the central workspace (expanded mode).
+    #[cfg(test)]
     pub(super) fn show(
         &mut self,
         ctx: &egui::Context,
         root: &Path,
         tables: &mut TableHeaders,
     ) -> bool {
+        self.show_with_changes(ctx, root, tables, 0, |_| {})
+    }
+
+    /// Unified Files & Changes dock render entry point. When `PaneMode::Changes`
+    /// is active (and not in Browser mode), renders `render_changes` inside the
+    /// same docked pane below the shared `Files | Changes (N)` header.
+    pub(super) fn show_with_changes(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        tables: &mut TableHeaders,
+        changes_count: usize,
+        render_changes: impl FnOnce(&mut egui::Ui),
+    ) -> bool {
         if !self.open {
+            if let Some(ready_url) = self.web.poll_dev_server() {
+                self.navigate_ready_dev_server(ctx, &ready_url);
+            }
             return false;
         }
         if self.root == root {
             self.activate_restored_tabs(ctx);
         }
         self.workspace(ctx, root);
-        self.poll();
+        self.poll(ctx);
         let colors = theme::palette(ctx);
         let expanded = self.expanded;
         if expanded {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(colors.bg))
-                .show(ctx, |ui| self.contents(ui, tables));
+                .show(ctx, |ui| {
+                    self.contents_with_changes(ui, tables, changes_count, render_changes)
+                });
         } else {
             let available = ctx.available_rect();
             if available.width() < 700.0 {
@@ -967,14 +1173,18 @@ impl Browser {
                     .height_range(140.0..=(available.height() - 240.0).max(140.0))
                     .resizable(true)
                     .frame(egui::Frame::new().fill(colors.bg))
-                    .show(ctx, |ui| self.contents(ui, tables));
+                    .show(ctx, |ui| {
+                        self.contents_with_changes(ui, tables, changes_count, render_changes)
+                    });
             } else {
                 egui::SidePanel::right("workspace-files-dock")
                     .default_width((available.width() * 0.52).clamp(320.0, 760.0))
                     .width_range(280.0..=(available.width() - 320.0).max(280.0))
                     .resizable(true)
                     .frame(egui::Frame::new().fill(colors.bg))
-                    .show(ctx, |ui| self.contents(ui, tables));
+                    .show(ctx, |ui| {
+                        self.contents_with_changes(ui, tables, changes_count, render_changes)
+                    });
             }
         }
         expanded
@@ -986,18 +1196,40 @@ impl Browser {
         root: &Path,
         tables: &mut TableHeaders,
     ) {
+        self.show_inside_with_changes(ui, root, tables, 0, |_| {});
+    }
+
+    pub(super) fn show_inside_with_changes(
+        &mut self,
+        ui: &mut egui::Ui,
+        root: &Path,
+        tables: &mut TableHeaders,
+        changes_count: usize,
+        render_changes: impl FnOnce(&mut egui::Ui),
+    ) {
         if self.root == root {
             self.activate_restored_tabs(ui.ctx());
         }
         self.workspace(ui.ctx(), root);
-        self.poll();
+        self.poll(ui.ctx());
         #[cfg(test)]
         ui.ctx()
             .data_mut(|data| data.insert_temp(egui::Id::new("btw-workspace-rect"), ui.max_rect()));
-        self.contents(ui, tables);
+        self.contents_with_changes(ui, tables, changes_count, render_changes);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn contents(&mut self, ui: &mut egui::Ui, tables: &mut TableHeaders) {
+        self.contents_with_changes(ui, tables, 0, |_| {});
+    }
+
+    fn contents_with_changes(
+        &mut self,
+        ui: &mut egui::Ui,
+        tables: &mut TableHeaders,
+        changes_count: usize,
+        render_changes: impl FnOnce(&mut egui::Ui),
+    ) {
         let rect = ui.max_rect();
         self.pane_rect = Some(rect);
         if let Some(pos) =
@@ -1011,10 +1243,16 @@ impl Browser {
         }
         let colors = theme::palette(ui.ctx());
         let ctx = ui.ctx().clone();
-        self.chrome(ui);
+        self.chrome_with_changes(ui, changes_count);
+        if !self.browser_mode && self.pane_mode == PaneMode::Changes {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().inner_margin(0))
+                .show_inside(ui, render_changes);
+            return;
+        }
         let tree_width = (ui.available_width() * 0.38).clamp(170.0, 300.0);
-        if !self.browser_mode && (self.selected.is_none() || self.tree_open) {
-            egui::SidePanel::right("files-tree")
+        if !self.browser_mode && self.tree_open {
+            egui::SidePanel::left("files-tree")
                 .default_width(tree_width)
                 .width_range(150.0..=(ui.available_width() * 0.65).max(150.0))
                 .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 16)))
@@ -1135,7 +1373,21 @@ impl Browser {
             return;
         }
         let selected = self.selected.as_ref() == Some(&entry.path);
-        if selected || response.hovered() {
+        let row_hovered = response.hovered() || ui.rect_contains_pointer(rect);
+        let copy_path = entry
+            .blocked
+            .is_none()
+            .then(|| {
+                entry
+                    .path
+                    .strip_prefix(&self.root)
+                    .ok()
+                    .and_then(|rel| rel.to_str())
+                    .filter(|s| !s.is_empty() && s.len() <= 16 * 1024)
+            })
+            .flatten();
+        let show_copy = row_hovered && copy_path.is_some() && rect.width() >= 96.0;
+        if selected || row_hovered {
             ui.painter().rect_filled(
                 rect,
                 4,
@@ -1185,7 +1437,8 @@ impl Browser {
                 colors.text
             },
         );
-        job.wrap.max_width = (rect.right() - x - 40.0).max(20.0);
+        let right_reserve = if show_copy { 64.0 } else { 40.0 };
+        job.wrap.max_width = (rect.right() - x - right_reserve).max(20.0);
         job.wrap.max_rows = 1;
         let galley = ui.painter().layout_job(job);
         ui.painter().galley(
@@ -1193,6 +1446,39 @@ impl Browser {
             galley,
             colors.text,
         );
+        let mut copy_clicked = false;
+        if show_copy && let Some(rel) = copy_path {
+            let copy_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - 12.0, rect.center().y),
+                Vec2::splat(18.0),
+            );
+            let copy_resp = ui.interact(
+                copy_rect,
+                ui.make_persistent_id(("workspace-file-copy", &self.root, &entry.path)),
+                Sense::click(),
+            );
+            if copy_resp.hovered() {
+                ui.painter().rect_filled(copy_rect, 4, colors.bg);
+            }
+            icons::draw(
+                ui,
+                copy_rect.shrink(2.0),
+                Icon::Copy,
+                if copy_resp.hovered() {
+                    colors.text
+                } else {
+                    colors.muted
+                },
+            );
+            if copy_resp
+                .on_hover_text("Copy relative path")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                ui.ctx().copy_text(rel.to_owned());
+                copy_clicked = true;
+            }
+        }
         let response = response.on_hover_text(
             entry
                 .blocked
@@ -1208,7 +1494,8 @@ impl Browser {
             )
         });
         self.path_context_menu(&response, &entry.path);
-        if entry.blocked.is_none()
+        if !copy_clicked
+            && entry.blocked.is_none()
             && response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
@@ -1235,6 +1522,7 @@ impl Browser {
                     return;
                 }
             } else {
+                self.web.show_dev_logs(ui);
                 ui.vertical_centered(|ui| {
                     ui.add_space((ui.available_height() * 0.30).max(24.0));
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
@@ -1244,12 +1532,7 @@ impl Browser {
                     ui.add_space(6.0);
                     ui.label(theme::small(
                         ui,
-                        "Enter a URL above, including localhost development servers.",
-                    ));
-                    ui.add_space(12.0);
-                    ui.label(theme::small(
-                        ui,
-                        "Chromium · Console & DevTools · Desktop & mobile previews",
+                        "Enter a web address or localhost URL above.",
                     ));
                 });
                 return;
@@ -1267,21 +1550,18 @@ impl Browser {
         else {
             ui.vertical_centered(|ui| {
                 ui.add_space(((ui.available_height() - 180.0) / 2.0).max(20.0));
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
-                let c = rect.center();
-                ui.painter().add(egui::Shape::closed_line(vec![
-                    c + egui::vec2(-17.0, -12.0), c + egui::vec2(-5.0, -12.0),
-                    c + egui::vec2(0.0, -7.0), c + egui::vec2(17.0, -7.0),
-                    c + egui::vec2(17.0, 13.0), c + egui::vec2(-17.0, 13.0),
-                ], Stroke::new(2.0, colors.muted)));
-                ui.add_space(12.0);
-                ui.label(RichText::new("Open files appear here").size(15.0).color(colors.muted));
-                ui.add_space(6.0);
-                ui.label(RichText::new("Pick a file in the tree to read it.").size(12.0).color(colors.muted));
+                icons::inline(ui, Icon::Folder, colors.muted);
                 ui.add_space(8.0);
-                ui.add(egui::Label::new(theme::small(ui,
-                    "Open a file or HTTP/HTTPS page above, or select a workspace file. Sensitive and oversized files are blocked."))
-                    .wrap().halign(Align::Center));
+                ui.label(
+                    RichText::new("Open files appear here")
+                        .size(15.0)
+                        .color(colors.text),
+                );
+                ui.add(
+                    egui::Label::new(theme::small(ui, "Choose a workspace file to preview it."))
+                        .wrap()
+                        .halign(Align::Center),
+                );
             });
             return;
         };
@@ -1627,7 +1907,7 @@ impl Pui {
         true
     }
 
-    fn present_preview(&mut self, target: &str) -> Result<(), String> {
+    pub(super) fn present_preview(&mut self, target: &str) -> Result<(), String> {
         self.files.open_target(&self.ctx, &self.prefs.cwd, target)?;
         self.settings_open = false;
         self.inspector_panel = false;
@@ -1659,11 +1939,22 @@ impl Pui {
 
     pub(super) fn process_open_links(&mut self, ctx: &egui::Context) {
         // Keep remote web links with the OS/default browser. Only local
-        // development previews and files are captured by the docked viewer.
+        // development previews, files, and internal terminal/session deep links
+        // are captured by Pui.
         let mut targets: Vec<(String, Option<usize>)> = Vec::new();
+        let mut terminal_tabs: Vec<String> = Vec::new();
+        let mut agent_links: Vec<String> = Vec::new();
         ctx.output_mut(|output| {
             output.commands.retain(|command| {
                 if let egui::OutputCommand::OpenUrl(url) = command {
+                    if let Some(tab_id) = crate::markdown::parse_terminal_link(&url.url) {
+                        terminal_tabs.push(tab_id.to_owned());
+                        return false;
+                    }
+                    if let Some(agent_id) = crate::markdown::parse_agent_link(&url.url) {
+                        agent_links.push(agent_id.to_owned());
+                        return false;
+                    }
                     if cfg!(target_os = "macos") && super::webview::local_preview_url(&url.url) {
                         targets.push((url.url.clone(), None));
                         return false;
@@ -1698,6 +1989,23 @@ impl Pui {
                 true
             })
         });
+        for tab_id in terminal_tabs {
+            if self.terminals.focus_tab_by_id(ctx, &tab_id) {
+                self.settings_open = false;
+            } else {
+                self.state.notice = Some(format!("Terminal tab '{tab_id}' is no longer open."));
+            }
+            ctx.request_repaint();
+        }
+        for agent_id in agent_links {
+            if self.agents.nodes.contains_key(&agent_id) {
+                self.settings_open = false;
+                self.view_agent(&agent_id);
+            } else {
+                self.state.notice = Some(format!("Session '{agent_id}' is no longer open."));
+            }
+            ctx.request_repaint();
+        }
         for (target, line) in targets {
             let result = if let Some(line_num) = line {
                 let candidate = Path::new(&target);
@@ -1747,8 +2055,17 @@ fn preview_target(root: &Path, target: &str) -> Result<String, String> {
         dirs::home_dir()
             .ok_or("Cannot resolve home directory.")?
             .join(relative)
+    } else if let Some(stripped) = target.strip_prefix('@') {
+        // Preserve existing literal `@`-prefixed paths (e.g. `@types/global.d.ts`, matching Pi 1.11.0);
+        // otherwise strip a leading `@` mention prefix for backward compatibility.
+        let literal = root.join(target);
+        if literal.exists() {
+            literal
+        } else {
+            root.join(stripped)
+        }
     } else {
-        root.join(target.strip_prefix('@').unwrap_or(target))
+        root.join(target)
     };
     if path.components().any(|part| {
         matches!(part, Component::ParentDir)

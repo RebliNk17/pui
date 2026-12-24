@@ -11,6 +11,10 @@ for line in sys.stdin:
     command = json.loads(line)
     kind = command['type']
     data = {}
+    if kind == 'fixture_review_exit':
+        # A completed metered provider exchange, then a process crash *before* Pi settled.
+        emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'usage': {'cost': {'total': 0.25}}}]})
+        sys.exit(9)
     if kind == 'get_state':
         data = {'model': {'id': 'fixture-model'}, 'isStreaming': False, 'fixturePid': os.getpid()}
     if kind == 'get_entries':

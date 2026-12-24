@@ -58,6 +58,14 @@ impl Pui {
         let mut filter = ctx
             .data(|data| data.get_temp::<JobFilter>(filter_id))
             .unwrap_or_default();
+        if self
+            .automation
+            .jobs
+            .iter()
+            .any(|job| reveal::wants(ctx, &reveal_key(&job.id)))
+        {
+            filter = JobFilter::All;
+        }
         let mut actions = Actions::default();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(colors.bg).inner_margin(24))
@@ -85,7 +93,9 @@ impl Pui {
                         let mut shown = false;
                         for job in self.automation.jobs.iter().filter(|j| filter.includes(j)) {
                             shown = true;
-                            self.job_entry(ui, job, access, &mut actions);
+                            reveal::around(ui, &reveal_key(&job.id), |ui| {
+                                self.job_entry(ui, job, access, &mut actions)
+                            });
                         }
                         if !shown {
                             ui.add_space(24.0);
@@ -95,6 +105,7 @@ impl Pui {
                     });
             });
         ctx.data_mut(|data| data.insert_temp(filter_id, filter));
+        reveal::settle(ctx);
         self.apply_automation_actions(ctx, actions, owner);
         self.monitor_test_dialog(ctx);
         self.cron_form(ctx);
@@ -125,7 +136,7 @@ impl Pui {
         let colors = theme::palette(ui.ctx());
         let wide = ui.available_width() >= 560.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Scheduled tasks").size(25.0).strong());
+            theme::workspace_heading(ui, Icon::Clock, "Scheduled tasks");
             if wide {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // Right-to-left: the primary action sits at the far edge.
@@ -136,7 +147,7 @@ impl Pui {
         });
         let counts = job_counts(&self.automation.jobs);
         let summary = if self.automation.jobs.is_empty() {
-            "Recurring prompts and shell monitors that wake your agents.".to_string()
+            "Schedule a prompt or run a check for a chat.".to_string()
         } else {
             format!(
                 "{} active · {} paused · {} completed",
@@ -146,7 +157,7 @@ impl Pui {
         ui.label(RichText::new(summary).size(12.0).color(colors.muted));
         if self.demo {
             ui.label(
-                RichText::new("Design preview · fixture jobs only · no commands or provider calls")
+                RichText::new("Design preview · no tasks will run")
                     .size(11.0)
                     .color(colors.amber),
             );

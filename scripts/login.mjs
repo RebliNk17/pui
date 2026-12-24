@@ -49,6 +49,10 @@ function jwtEmail(token) {
 async function email(family, credential) {
   try {
     if (family === "openai-codex") return jwtEmail(credential.access);
+    if (family === "google-ai-ultra") {
+      const response = await fetch("https://openidconnect.googleapis.com/v1/userinfo", { headers: { Authorization: `Bearer ${credential.access}` }, signal: AbortSignal.timeout(10_000) });
+      if (response.ok) return (await response.json())?.email;
+    }
     if (family === "anthropic") {
       const response = await fetch("https://api.anthropic.com/api/oauth/profile", { headers: { Authorization: `Bearer ${credential.access}`, "anthropic-beta": "oauth-2025-04-20" }, signal: AbortSignal.timeout(10_000) });
       if (response.ok) return (await response.json())?.account?.email;
@@ -62,29 +66,32 @@ async function main() {
     throw new LoginError("Invalid account ID.");
   const { ModelRuntime } = await import(pathToFileURL(sdk).href);
   const runtime = await ModelRuntime.create({ allowModelNetwork: false, refreshOnCreate: false });
-  if (target !== base) {
-    const providersAll = pathToFileURL(sdk.replace(/pi-coding-agent[\\/]dist[\\/]index\.js$/, "pi-ai/dist/providers/all.js")).href;
-    const { builtinProviders } = await import(providersAll);
-    const provider = builtinProviders().find(p => p.id === base);
-    if (!provider?.auth?.oauth) throw new LoginError(`${base} does not support browser sign-in.`);
-    runtime.registerNativeProvider(clone(provider, target));
+  try {
+    if (target !== base) {
+      const providersAll = pathToFileURL(sdk.replace(/pi-coding-agent[\\/]dist[\\/]index\.js$/, "pi-ai/dist/providers/all.js")).href;
+      const { builtinProviders } = await import(providersAll);
+      const provider = builtinProviders().find(p => p.id === base);
+      if (!provider?.auth?.oauth) throw new LoginError(`${base} does not support browser sign-in.`);
+      runtime.registerNativeProvider(clone(provider, target));
+    }
+    const interaction = {
+      signal: AbortSignal.timeout(10 * 60_000),
+      async prompt(prompt) {
+        if (prompt.type === "select") return (prompt.options.find(o => /browser/i.test(o.id + o.label)) || prompt.options[0]).id;
+        if (prompt.type === "manual_code" || prompt.type === "text") return nextPaste(prompt.signal);
+        throw new LoginError("This sign-in needs input Pui cannot provide; use Pi's /login in a terminal.");
+      },
+      notify(event) {
+        if (event.type === "auth_url") { openBrowser(event.url); emit({ event: "auth_url", url: event.url }); }
+        else if (event.type === "device_code") emit({ event: "device_code", code: event.userCode, url: event.verificationUri });
+        else if (event.type === "progress" || event.type === "info") emit({ event: "progress", message: String(event.message || "").slice(0, 200) });
+      },
+    };
+    const credential = await runtime.login(target, "oauth", interaction);
+    return { ok: true, email: await email(base, credential) };
+  } finally {
+    await (runtime.dispose?.() ?? runtime.settleCredentialWrites?.());
   }
-  const interaction = {
-    signal: AbortSignal.timeout(10 * 60_000),
-    async prompt(prompt) {
-      if (prompt.type === "select") return (prompt.options.find(o => /browser/i.test(o.id + o.label)) || prompt.options[0]).id;
-      if (prompt.type === "manual_code" || prompt.type === "text") return nextPaste(prompt.signal);
-      throw new LoginError("This sign-in needs input Pui cannot provide; use Pi's /login in a terminal.");
-    },
-    notify(event) {
-      if (event.type === "auth_url") { openBrowser(event.url); emit({ event: "auth_url", url: event.url }); }
-      else if (event.type === "device_code") emit({ event: "device_code", code: event.userCode, url: event.verificationUri });
-      else if (event.type === "progress" || event.type === "info") emit({ event: "progress", message: String(event.message || "").slice(0, 200) });
-    },
-  };
-  const credential = await runtime.login(target, "oauth", interaction);
-  await runtime.settleCredentialWrites?.();
-  return { ok: true, email: await email(base, credential) };
 }
 
 const result = await main().catch(error => ({ ok: false, error: error instanceof LoginError ? error.message : /cancel|abort|timed? ?out/i.test(String(error?.message)) ? "Sign-in was cancelled or timed out." : "Sign-in failed. Try again, or use Pi's /login in a terminal." }));

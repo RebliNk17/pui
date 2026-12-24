@@ -1,6 +1,7 @@
 use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Visuals,
 };
+use egui::emath::GuiRounding as _;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -86,8 +87,8 @@ const NEUTRAL_DARK: Palette = Palette {
     amber: Color32::from_rgb(231, 177, 82),
     code_bg: Color32::from_rgb(30, 28, 38),
     code_text: Color32::from_rgb(229, 225, 239),
-    inline_code_bg: Color32::from_rgb(41, 35, 57),
-    inline_code_text: Color32::from_rgb(199, 185, 255),
+    inline_code_bg: Color32::from_rgb(43, 34, 28),
+    inline_code_text: Color32::from_rgb(242, 174, 118),
     user_bg: Color32::from_rgb(39, 39, 39),
     accent_bg: Color32::from_rgb(44, 40, 80),
     error_bg: Color32::from_rgb(49, 30, 34),
@@ -118,8 +119,8 @@ const NEUTRAL_LIGHT: Palette = Palette {
     amber: Color32::from_rgb(147, 98, 15),
     code_bg: Color32::from_rgb(244, 241, 249),
     code_text: Color32::from_rgb(51, 43, 64),
-    inline_code_bg: Color32::from_rgb(238, 232, 248),
-    inline_code_text: Color32::from_rgb(96, 64, 165),
+    inline_code_bg: Color32::from_rgb(246, 237, 230),
+    inline_code_text: Color32::from_rgb(168, 66, 24),
     user_bg: Color32::from_rgb(235, 235, 231),
     accent_bg: Color32::from_rgb(237, 232, 252),
     error_bg: Color32::from_rgb(253, 235, 233),
@@ -270,6 +271,21 @@ fn install_style(ctx: &egui::Context, mode: Theme, theme: egui::Theme, colors: &
 
 /// Tiny status indicators need more color and area than text in light mode.
 /// Keep dark-mode colors/geometry unchanged and preserve each semantic hue.
+/// False when animations are off or macOS "Reduce motion" is on.
+pub fn allow_motion(ctx: &egui::Context) -> bool {
+    if ctx.style().animation_time <= 0.0 {
+        return false;
+    }
+    // Tests must not depend on the accessibility settings of the machine running them.
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    }
+    #[cfg(any(not(target_os = "macos"), test))]
+    {
+        true
+    }
+}
 pub fn status_dot(ui: &egui::Ui, center: egui::Pos2, color: Color32, radius: f32) {
     let colors = palette(ui.ctx());
     let (color, radius) = if ui.ctx().theme() == egui::Theme::Light {
@@ -310,6 +326,25 @@ pub fn status_dot(ui: &egui::Ui, center: egui::Pos2, color: Color32, radius: f32
         (color, radius)
     };
     ui.painter().circle_filled(center, radius, color);
+}
+
+/// Page titles share one baseline and one identifying icon; no extra banner or card.
+pub fn workspace_heading(ui: &mut egui::Ui, icon: crate::icons::Icon, title: &str) {
+    let colors = palette(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 9.0;
+        crate::icons::inline(ui, icon, colors.muted);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(title)
+                    .heading()
+                    .strong()
+                    .size(23.0)
+                    .color(colors.text),
+            )
+            .truncate(),
+        );
+    });
 }
 
 /// Matching input geometry for settings search, resource forms and toolbars.
@@ -379,9 +414,155 @@ pub fn caption(ui: &egui::Ui, text: impl Into<String>) -> egui::RichText {
         .extra_letter_spacing(1.0)
 }
 
+/// "BETA" tag across the bottom edge of `icon`. `around` is the background behind the icon.
+pub fn beta_tag(painter: &egui::Painter, icon: egui::Rect, around: Color32) {
+    let center = egui::pos2(icon.center().x, icon.bottom() + 0.75);
+    paint_beta(
+        painter,
+        center,
+        6.5,
+        egui::vec2(2.5, 1.5),
+        3.0,
+        Some(around),
+    );
+}
+
+/// The same tag on its own, for use beside a title.
+pub fn beta_label(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(31.0, 14.0), egui::Sense::hover());
+    paint_beta(
+        ui.painter(),
+        rect.center(),
+        8.0,
+        egui::vec2(4.0, 2.5),
+        4.0,
+        None,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Beta"));
+    response.on_hover_text("Software Factory is in beta")
+}
+
+fn paint_beta(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    font: f32,
+    pad: egui::Vec2,
+    radius: f32,
+    around: Option<Color32>,
+) {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "BETA",
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::new(font, FontFamily::Name("body-bold".into())),
+            extra_letter_spacing: 0.3,
+            color: Color32::WHITE,
+            ..Default::default()
+        },
+    );
+    let galley = painter.layout_job(job);
+    // Fit the tag around the letters in whole pixels. The line box has uneven space around
+    // them, and rounding the text and the tag separately leaves one side a pixel wider.
+    let scale = painter.ctx().pixels_per_point();
+    let ink = galley.mesh_bounds;
+    let pos = (center - ink.center().to_vec2()).round_to_pixels(scale);
+    let rect = ink
+        .translate(pos.to_vec2())
+        .round_to_pixels(scale)
+        .expand2(pad.round_to_pixels(scale));
+    if let Some(around) = around {
+        painter.rect_filled(rect.expand(1.5), radius + 1.5, around);
+    }
+    painter.rect_filled(rect, radius, palette(painter.ctx()).accent);
+    painter.galley(pos, galley, Color32::WHITE);
+}
+
+/// Crisp, single-row Quiet Mac badge chip (`corner_radius: 5`, exact `19px` height)
+/// that centers its text geometrically and never inflates parent row height.
+pub fn badge(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
+    let dark = ui.ctx().style().visuals.dark_mode;
+    let fill = color.gamma_multiply(if dark { 0.14 } else { 0.11 });
+    let stroke = color.gamma_multiply(if dark { 0.24 } else { 0.20 });
+    badge_custom(ui, label, color, fill, stroke)
+}
+
+pub fn badge_custom(
+    ui: &mut egui::Ui,
+    label: &str,
+    fg: Color32,
+    fill: Color32,
+    stroke: Color32,
+) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(10.5), fg);
+    let height = 19.0;
+    let pad_x = 6.5;
+    let width = (galley.size().x + pad_x * 2.0).max(20.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            5,
+            fill,
+            Stroke::new(0.75, stroke),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beta_tag_has_equal_space_around_its_letters() {
+        for scale in [1.0, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            install(&ctx);
+            ctx.set_pixels_per_point(scale);
+            for _ in 0..2 {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let icon = egui::Rect::from_min_size(
+                            egui::pos2(100.3, 100.7),
+                            egui::Vec2::splat(16.0),
+                        );
+                        beta_tag(ui.painter(), icon, Color32::BLACK);
+                        beta_label(ui);
+                    });
+                });
+                let accent = palette(&ctx).accent;
+                let mut tag = None;
+                let mut checked = 0;
+                for shape in &output.shapes {
+                    match &shape.shape {
+                        egui::Shape::Rect(r) if r.fill == accent => tag = Some(r.rect),
+                        egui::Shape::Text(t) if t.galley.text() == "BETA" => {
+                            let tag = tag.take().unwrap();
+                            let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                            let (l, r) = (ink.left() - tag.left(), tag.right() - ink.right());
+                            let (t, b) = (ink.top() - tag.top(), tag.bottom() - ink.bottom());
+                            // At most one physical pixel, from fitting the pixel grid.
+                            let pixel = 1.0 / scale + 0.01;
+                            assert!((l - r).abs() <= pixel, "{scale}: left {l}, right {r}");
+                            assert!((t - b).abs() <= pixel, "{scale}: top {t}, bottom {b}");
+                            checked += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(checked, 2);
+            }
+        }
+    }
 
     #[test]
     fn hebrew_letters_have_glyphs_in_every_text_family() {

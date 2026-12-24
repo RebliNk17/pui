@@ -38,6 +38,8 @@ exclusive_groups=(
   app::tasks::refresh::tests::
   sessions::watch::
   file_watch::
+  # Cross-window fixtures also wait for OS registry watches and loopback IPC.
+  app::sync::
 )
 # Lanes: real Git fixture deadlines, Python helper startup, projection permits and
 # ownership-lock handoffs failed under in-process bulk concurrency. Each group keeps
@@ -67,7 +69,6 @@ lane_3=(
 )
 lane_4=(
   workspace::commit::tests::
-  app::sync::
   app::tasks::recovery::tests::
 )
 # Exclusive, last: restart/OS-lock and owner-exit lock takeover tests must not

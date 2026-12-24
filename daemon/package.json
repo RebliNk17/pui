@@ -11,7 +11,7 @@
     "test": "node --experimental-strip-types --test tests/*.test.ts"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.6.0"
+    "@earendil-works/pi-coding-agent": "1.11.0"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",

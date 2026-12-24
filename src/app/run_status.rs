@@ -4,6 +4,9 @@ mod continue_tests;
 #[cfg(test)]
 #[path = "send_now_tests.rs"]
 mod send_now_tests;
+
+/// Height of the queued drawer header and of each queued message.
+const QUEUE_ROW: f32 = 30.0;
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct WaitingMessage {
     pub text: String,
@@ -63,6 +66,25 @@ impl Pui {
         {
             return;
         }
+        // Send the failed request again, without adding a message the user did not write.
+        if self.state.commands.iter().any(|c| c.name == "pui-retry") {
+            let sent = self
+                .client
+                .as_mut()
+                .map(|client| client.enqueue(json!({"type":"prompt","message":"/pui-retry"})));
+            match sent {
+                Some(Ok(_)) => {
+                    self.undo_rewind = None;
+                    self.agent_user_turn();
+                    self.state.pending = true;
+                    self.state.error = None;
+                }
+                Some(Err(error)) => self.state.error = Some(error),
+                None => {}
+            }
+            return;
+        }
+        // A cloud host may still run an older adapter, which would treat the command as text.
         self.deliver_message(
             WaitingMessage {
                 text: "Continue from where you stopped before the error. Use the existing conversation and completed work; do not restart the task or repeat completed actions.".into(),
@@ -249,6 +271,7 @@ impl Pui {
         match client.enqueue(record) {
             Ok(id) => {
                 self.new_chat = false;
+                self.undo_rewind = None;
                 self.agent_user_turn();
                 self.pending_receipt(id.clone(), &message, protocol::DeliveryStatus::Sending);
                 self.deliveries.push(Delivery {
@@ -393,13 +416,16 @@ impl Pui {
             return;
         };
         let message = WaitingMessage {
-            text: self.outgoing_text(),
+            text: self.outgoing_text().trim().to_owned(),
             images: self.draft_images.images(),
             mode,
         };
         if !self.remote_action(sync::Action::Queue(message.clone())) {
+            self.grant_tagged(&self.draft.clone());
             self.waiting.entry(path).or_default().push(message);
         }
+        self.undo_rewind = None;
+        self.turn_ux.on_user_submit();
         self.draft.clear();
         self.context_chips.clear();
         self.context_chips.clear_quotes();
@@ -461,6 +487,37 @@ impl Pui {
             self.waiting.entry(path).or_default().insert(index, message);
         }
     }
+    /// Open state, animation progress and visible rows height of the queued drawer.
+    fn queue_motion(
+        ctx: &egui::Context,
+        path: &std::path::Path,
+        count: usize,
+    ) -> (egui::Id, bool, f32, f32) {
+        let id = egui::Id::new(("queued-messages-open", path));
+        let open = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
+        let progress = ctx.animate_bool_with_time_and_easing(
+            id.with("anim"),
+            open,
+            if theme::allow_motion(ctx) { 0.22 } else { 0.0 },
+            egui::emath::easing::cubic_out,
+        );
+        let height = (count as f32 * QUEUE_ROW).min(132.0) * progress;
+        // Whole pixels keep the message box still.
+        let scale = ctx.pixels_per_point();
+        (id, open, progress, (height * scale).round() / scale)
+    }
+    /// Height the queued drawer takes this frame, including its header.
+    pub(super) fn queue_height(&self, ctx: &egui::Context) -> f32 {
+        let Some(path) = self.state.session_file.as_ref().map(PathBuf::from) else {
+            return 0.0;
+        };
+        match self.waiting.get(&path) {
+            Some(queue) if !queue.is_empty() => {
+                QUEUE_ROW + Self::queue_motion(ctx, &path, queue.len()).3
+            }
+            _ => 0.0,
+        }
+    }
     pub(super) fn waiting_messages(&mut self, ui: &mut egui::Ui) {
         let colors = crate::theme::palette(ui.ctx());
         let Some(path) = self.state.session_file.as_ref().map(PathBuf::from) else {
@@ -475,62 +532,292 @@ impl Pui {
         let mut remove = None;
         let mut edit = None;
         let mut steer = None;
-        egui::Frame::new()
-            .fill(colors.sidebar)
-            .corner_radius(10)
-            .inner_margin(9)
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(format!("Waiting messages · {}", queue.len()))
-                        .size(11.0)
-                        .color(colors.muted),
+        let (collapse_id, open, open_t, animated_h) =
+            Self::queue_motion(ui.ctx(), &path, queue.len());
+        let first_preview = queue
+            .first()
+            .map(|m| {
+                if m.text.is_empty() {
+                    "File message".to_owned()
+                } else {
+                    mentions::plain(&m.text)
+                }
+            })
+            .unwrap_or_default();
+        let can_send_now = self.connected
+            && self.interrupt.is_none()
+            && self.deliveries.is_empty()
+            && !self.loading_chat
+            && !self.state.compacting
+            && self.state.dialogs.is_empty()
+            && (self.state.ready() || self.state.busy);
+
+        // Full-bleed edge-to-edge docked drawer inside the top of the composer card
+        // (zero inner border, zero box-inside-a-box) matching the approved HTML mockup.
+        let header_w = ui.available_width();
+        let (hdr_rect, hdr_resp) =
+            ui.allocate_exact_size(Vec2::new(header_w, QUEUE_ROW), Sense::click());
+        let hdr_resp = hdr_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if open {
+                "Collapse queued messages"
+            } else {
+                "Expand queued messages"
+            });
+        // Subtle recessed header tint with rounded top corners matching the composer card.
+        let top_radius = egui::CornerRadius {
+            nw: 11,
+            ne: 11,
+            sw: 0,
+            se: 0,
+        };
+        let hdr_fill = if hdr_resp.hovered() {
+            colors.hover
+        } else {
+            colors.bg.linear_multiply(0.7)
+        };
+        ui.painter().rect_filled(hdr_rect, top_radius, hdr_fill);
+        let chev_rect = egui::Rect::from_center_size(
+            egui::pos2(hdr_rect.left() + 18.0, hdr_rect.center().y),
+            Vec2::splat(13.0),
+        );
+        icons::chevron(ui, chev_rect, open, colors.accent);
+        let title_galley = ui.painter().layout_no_wrap(
+            format!("{} queued", queue.len()),
+            FontId::new(11.5, egui::FontFamily::Name("body-bold".into())),
+            colors.accent,
+        );
+        let title_x = chev_rect.right() + 5.0;
+        ui.painter().galley(
+            egui::pos2(title_x, hdr_rect.center().y - title_galley.size().y * 0.5),
+            title_galley.clone(),
+            colors.accent,
+        );
+        if open_t < 0.99 && !first_preview.is_empty() {
+            let preview_alpha = (1.0 - open_t).clamp(0.0, 1.0);
+            let preview_x = title_x + title_galley.size().x + 8.0;
+            let preview_w = (hdr_rect.right() - preview_x - 12.0).max(0.0);
+            if preview_w > 24.0 {
+                let preview_col = colors.muted.gamma_multiply(preview_alpha);
+                let preview = ui.painter().layout_no_wrap(
+                    format!("— {}", first_preview.replace('\n', " ")),
+                    FontId::proportional(11.5),
+                    preview_col,
                 );
-                for (index, message) in queue.iter().enumerate() {
-                    ui.push_id(index, |ui| {
-                        ui.horizontal(|ui| {
+                let clip = egui::Rect::from_min_max(
+                    egui::pos2(preview_x, hdr_rect.top()),
+                    egui::pos2(hdr_rect.right() - 12.0, hdr_rect.bottom()),
+                );
+                ui.painter().with_clip_rect(clip).galley(
+                    egui::pos2(preview_x, hdr_rect.center().y - preview.size().y * 0.5),
+                    preview,
+                    preview_col,
+                );
+            }
+        }
+        if hdr_resp.clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(collapse_id, !open));
+        }
+
+        // Edge-to-edge hairline below header.
+        ui.painter().line_segment(
+            [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
+            Stroke::new(1.0, colors.border),
+        );
+
+        if animated_h > 0.5 {
+            // Bounded animated vertical scroll keeps large queues smooth and bounded.
+            egui::ScrollArea::vertical()
+                .id_salt(("queued-messages-scroll", &path))
+                .max_height(animated_h)
+                // The panel only offers last frame's height, so ask for the exact
+                // height: 0 never opens, and the default 64 jumps.
+                .min_scrolled_height(animated_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let total = queue.len();
+                    for (index, message) in queue.iter().enumerate() {
+                        ui.push_id(index, |ui| {
+                            let row_w = ui.available_width();
+                            let (row_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(row_w, QUEUE_ROW), Sense::hover());
+                            let row_hovered = ui.rect_contains_pointer(row_rect);
+                            let row_bg = if row_hovered {
+                                colors.hover
+                            } else {
+                                colors.bg.linear_multiply(0.55)
+                            };
+                            ui.painter().rect_filled(row_rect, 0, row_bg);
+                            let cy = row_rect.center().y;
+
+                            // 1. Centered 18px Steer / Follow-up badge on exact centerline.
+                            let badge_label = message.mode.label();
+                            let badge_galley = ui.painter().layout_no_wrap(
+                                badge_label.to_owned(),
+                                FontId::proportional(10.0),
+                                colors.accent,
+                            );
+                            let badge_w = badge_galley.size().x + 12.0;
+                            let badge_h = 18.0;
+                            let badge_rect = egui::Rect::from_min_size(
+                                egui::pos2(row_rect.left() + 13.0, cy - badge_h * 0.5),
+                                Vec2::new(badge_w, badge_h),
+                            );
+                            ui.painter().rect_filled(badge_rect, 4, colors.accent_bg);
+                            ui.painter().galley(
+                                egui::pos2(
+                                    badge_rect.center().x - badge_galley.size().x * 0.5,
+                                    cy - badge_galley.size().y * 0.5,
+                                ),
+                                badge_galley,
+                                colors.accent,
+                            );
+
+                            // 2. Three compact 22x22 right-aligned icons centered on exact cy.
+                            let btn_sz = 22.0;
+                            let btn_gap = 2.0;
+                            let right_pad = 10.0;
+                            let close_rect = egui::Rect::from_center_size(
+                                egui::pos2(row_rect.right() - right_pad - btn_sz * 0.5, cy),
+                                Vec2::splat(btn_sz),
+                            );
+                            let edit_rect = egui::Rect::from_center_size(
+                                egui::pos2(close_rect.left() - btn_gap - btn_sz * 0.5, cy),
+                                Vec2::splat(btn_sz),
+                            );
+                            let send_rect = egui::Rect::from_center_size(
+                                egui::pos2(edit_rect.left() - btn_gap - btn_sz * 0.5, cy),
+                                Vec2::splat(btn_sz),
+                            );
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::new(("queued-row-visible", index)),
+                                    row_rect.intersect(ui.clip_rect()),
+                                );
+                                d.insert_temp(egui::Id::new(("queued-send-now", index)), send_rect);
+                            });
+
+                            let icon_idle = if row_hovered {
+                                colors.muted
+                            } else {
+                                colors.dim.linear_multiply(0.55)
+                            };
+                            let draw_q_btn = |ui: &mut egui::Ui,
+                                              rect: egui::Rect,
+                                              id_salt: &str,
+                                              icon: Icon,
+                                              tip: &str,
+                                              enabled: bool|
+                             -> egui::Response {
+                                let resp = ui.interact(
+                                    rect,
+                                    ui.id().with((id_salt, index)),
+                                    if enabled {
+                                        Sense::click()
+                                    } else {
+                                        Sense::hover()
+                                    },
+                                );
+                                let hot = enabled && (resp.hovered() || resp.has_focus());
+                                if hot {
+                                    ui.painter().rect_filled(rect, 5, colors.surface);
+                                }
+                                let fg = if !enabled {
+                                    colors.dim.linear_multiply(0.45)
+                                } else if hot {
+                                    colors.text
+                                } else {
+                                    icon_idle
+                                };
+                                icons::draw(ui, rect, icon, fg);
+                                let resp = if enabled {
+                                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                } else {
+                                    resp
+                                };
+                                resp.on_hover_text(tip)
+                            };
+
+                            if draw_q_btn(
+                                ui,
+                                send_rect,
+                                "q-send",
+                                Icon::ArrowUp,
+                                "Send now · interrupts current run (completed actions are kept)",
+                                can_send_now,
+                            )
+                            .clicked()
+                            {
+                                steer = Some(index);
+                            }
+                            if draw_q_btn(
+                                ui,
+                                edit_rect,
+                                "q-edit",
+                                Icon::Edit,
+                                "Edit queued message",
+                                true,
+                            )
+                            .clicked()
+                            {
+                                edit = Some(index);
+                            }
+                            if draw_q_btn(
+                                ui,
+                                close_rect,
+                                "q-remove",
+                                Icon::Close,
+                                "Remove from queue",
+                                true,
+                            )
+                            .clicked()
+                            {
+                                remove = Some(index);
+                            }
+
+                            // 3. Single-line message text centered on exact cy, cleanly clipped.
                             let text = if message.text.is_empty() {
                                 "File message"
                             } else {
                                 &message.text
                             };
-                            let width = (ui.available_width() - 155.0).max(0.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(width, 24.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new(text).size(11.0)).truncate(),
-                                    );
-                                },
+                            let text_left = badge_rect.right() + 8.0;
+                            let text_right = (send_rect.left() - 8.0).max(text_left);
+                            if text_right > text_left + 8.0 {
+                                let clean = mentions::plain(text).replace('\n', " ");
+                                let galley = ui.painter().layout_no_wrap(
+                                    clean,
+                                    FontId::proportional(12.0),
+                                    colors.text,
+                                );
+                                let clip = egui::Rect::from_min_max(
+                                    egui::pos2(text_left, row_rect.top()),
+                                    egui::pos2(text_right, row_rect.bottom()),
+                                );
+                                ui.painter().with_clip_rect(clip).galley(
+                                    egui::pos2(text_left, cy - galley.size().y * 0.5),
+                                    galley,
+                                    colors.text,
+                                );
+                            }
+
+                            // Edge-to-edge hairline below every row (including last row dividing from editor).
+                            let sep_color = if index + 1 < total {
+                                colors.border.linear_multiply(0.6)
+                            } else {
+                                colors.border
+                            };
+                            ui.painter().line_segment(
+                                [row_rect.left_bottom(), row_rect.right_bottom()],
+                                Stroke::new(1.0, sep_color),
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icons::button(ui, Icon::Close, "Delete message").clicked() {
-                                    remove = Some(index);
-                                }
-                                if icons::button(ui, Icon::Edit, "Edit message").clicked() {
-                                    edit = Some(index);
-                                }
-                                if ui
-                                    .add_enabled(
-                                        self.connected
-                                            && self.interrupt.is_none()
-                                            && self.deliveries.is_empty()
-                                            && !self.loading_chat
-                                            && !self.state.compacting
-                                            && self.state.dialogs.is_empty()
-                                            && (self.state.ready() || self.state.busy),
-                                        egui::Button::new("Send now").small().frame(false),
-                                    )
-                                    .on_hover_text("Interrupt the current run, then send this message. Completed actions are not undone.")
-                                    .clicked()
-                                {
-                                    steer = Some(index);
-                                }
-                            });
                         });
-                    });
-                }
-            });
+                    }
+                });
+        }
+
         if let Some(index) = remove {
             if !self.remote_action(sync::Action::Remove(index)) {
                 self.waiting.get_mut(&path).unwrap().remove(index);
@@ -556,7 +843,6 @@ impl Pui {
             }
             self.send_now(index);
         }
-        ui.add_space(6.0);
     }
 }
 #[cfg(test)]

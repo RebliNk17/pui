@@ -1,26 +1,31 @@
 use super::*;
+mod panels;
+pub(super) use panels::DETAILS_MIN_WIDTH;
+
+/// Shared unified titlebar height across the sidebar header and workspace top bar.
+pub(super) const TOP_BAR_HEIGHT: f32 = 46.0;
+pub(super) const SESSION_DETAILS_PANE: &str = "session-details-sized-v1";
 
 impl Pui {
     pub(super) fn top_bar(&mut self, ctx: &egui::Context) {
         let colors = crate::theme::palette(ctx);
         let mut notifications_button = None;
         egui::TopBottomPanel::top("workspace-bar-v2")
-            .exact_height(if cfg!(target_os = "macos") && self.prefs.hide_sidebar {
-                64.0
-            } else {
-                54.0
-            })
+            .exact_height(TOP_BAR_HEIGHT)
             .frame(
                 egui::Frame::new()
                     .fill(colors.bg)
-                    .inner_margin(egui::Margin::symmetric(20, 0)),
+                    .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
-                if cfg!(target_os = "macos") && self.prefs.hide_sidebar {
-                    ui.add_space(24.0 / ctx.zoom_factor());
-                }
                 ui.horizontal_centered(|ui| {
-                    if icons::button(
+                    // Keep the titlebar on the exact same vertical line when the
+                    // sidebar is hidden by offsetting horizontally past macOS traffic lights.
+                    #[cfg(target_os = "macos")]
+                    if self.prefs.hide_sidebar {
+                        ui.add_space((78.0 / ctx.zoom_factor() - 16.0).max(0.0));
+                    }
+                    let toggle = icons::button(
                         ui,
                         Icon::Sidebar,
                         if self.prefs.hide_sidebar {
@@ -28,23 +33,53 @@ impl Pui {
                         } else {
                             "Hide sessions · ⌘B"
                         },
-                    )
-                    .clicked()
-                    {
+                    );
+                    #[cfg(test)]
+                    ctx.data_mut(|data| {
+                        data.insert_temp(egui::Id::new("workspace-sidebar-toggle"), toggle.rect);
+                    });
+                    if toggle.clicked() {
                         self.prefs.hide_sidebar = !self.prefs.hide_sidebar;
                     }
                     if self.prefs.hide_sidebar {
+                        if icons::button(ui, Icon::Plus, "New chat · ⌘N").clicked() {
+                            self.start_chat_in(self.prefs.cwd.clone());
+                        }
                         self.attention_button(ui);
                     }
                     let narrow = ui.available_width() < 520.0;
-                    let width =
-                        (ui.available_width() - if narrow { 68.0 } else { 266.0 }).max(40.0);
+                    let has_pr_chip = self.active_bound_pr().is_some() || self.pr_pane.open;
+                    let right_reserve = if narrow {
+                        68.0
+                    } else if has_pr_chip {
+                        270.0
+                    } else {
+                        216.0
+                    };
+                    if self.factory.open {
+                        // Factory actions live in the workspace titlebar, not in a
+                        // second breadcrumb/header. Keep global destinations in Views.
+                        let width = (ui.available_width() - 150.).max(24.);
+                        self.navigation_header(ui, width);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.;
+                            ui.spacing_mut().interact_size.y = 26.;
+                            notifications_button = Some(self.notifications_button(ui));
+                            self.compact_view_menu_icon(ui);
+                            ui.add_enabled_ui(self.factory.storage_blocked().is_none(), |ui| {
+                                self.factory_toolbar(ui)
+                            });
+                        });
+                        return;
+                    }
+                    let width = (ui.available_width() - right_reserve).max(40.0);
                     self.navigation_header(ui, width);
                     if narrow {
                         self.compact_view_menu(ui);
                         return;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
                         if self.loading_chat {
                             ui.label(
                                 RichText::new(if self.preview_partial {
@@ -57,8 +92,19 @@ impl Pui {
                             );
                         }
                         notifications_button = Some(self.notifications_button(ui));
-                        let response =
-                            icons::button(ui, Icon::Terminal, "Terminal · current project");
+                        // Hairline divider between workspace tools and notifications.
+                        let (sep, _) = ui.allocate_exact_size(Vec2::new(7.0, 16.0), Sense::hover());
+                        ui.painter().vline(
+                            sep.center().x,
+                            sep.y_range(),
+                            Stroke::new(1.0, colors.border.gamma_multiply(0.7)),
+                        );
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Terminal,
+                            "Terminal · current project",
+                            self.terminals.is_open(),
+                        );
                         #[cfg(test)]
                         ctx.data_mut(|data| {
                             data.insert_temp(
@@ -66,120 +112,132 @@ impl Pui {
                                 response.rect,
                             )
                         });
-                        if self.terminals.is_open() {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.5, colors.accent),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
                         if response.clicked() {
                             self.kanban.open = false;
+                            self.factory.open = false;
                             self.automation.open = false;
                             self.terminals.toggle(ctx, &self.prefs.cwd, self.demo);
                             self.focus_composer = !self.terminals.is_open();
                         }
-                        let response = icons::button(ui, Icon::Globe, "Browser · Chromium");
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Globe,
+                            "Browser",
+                            self.files.browser_open(),
+                        );
                         #[cfg(test)]
                         ctx.data_mut(|data| {
                             data.insert_temp(egui::Id::new("browser-toolbar-button"), response.rect)
                         });
-                        if self.files.browser_open() {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.5, colors.accent),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
                         if response.clicked() {
                             self.kanban.open = false;
+                            self.factory.open = false;
                             self.automation.open = false;
                             self.diff_rx = None; // explicit navigation abandons the pending review open
                             self.files.toggle_browser(ctx, &self.prefs.cwd);
                             self.inspector_panel = false;
+                            self.background_tasks.open = false;
+                            self.pr_pane.close();
                         }
-                        let response = icons::button(ui, Icon::Folder, "Browse workspace files");
+                        let files_or_changes_open = self.files.files_open() || self.inspector_panel;
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Folder,
+                            "Files & Changes",
+                            files_or_changes_open,
+                        );
                         #[cfg(test)]
                         ctx.data_mut(|data| {
                             data.insert_temp(egui::Id::new("files-toolbar-button"), response.rect)
                         });
-                        if self.files.files_open() {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                7,
-                                Stroke::new(1.5, colors.accent),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
                         if response.clicked() {
                             self.kanban.open = false;
+                            self.factory.open = false;
                             self.automation.open = false;
                             self.diff_rx = None;
-                            self.files.toggle(ctx, &self.prefs.cwd);
                             self.inspector_panel = false;
-                        }
-                        let response = icons::button(
-                            ui,
-                            Icon::File,
-                            "Changes · current Git and recorded edits",
-                        );
-                        if self.inspector_panel {
-                            ui.painter().rect_filled(response.rect, 7, colors.accent_bg);
-                            icons::draw(ui, response.rect, Icon::File, colors.text);
-                        }
-                        if response.clicked() {
-                            self.kanban.open = false;
-                            self.automation.open = false;
-                            self.files.close();
-                            self.inspector_panel = !self.inspector_panel;
-                            self.prefs.hide_inspector = false;
-                            if self.inspector_panel {
+                            self.files.toggle(ctx, &self.prefs.cwd);
+                            self.background_tasks.open = false;
+                            self.pr_pane.close();
+                            if self.files.files_open() {
                                 self.changes.invalidate();
                                 self.refresh_workspace();
                             }
                         }
-                        let active = !self.prefs.hide_inspector
-                            && !self.inspector_panel
-                            && !self.files.is_open();
-                        let response = icons::button(ui, Icon::Details, "Session details · ⌘I");
-                        if active {
-                            ui.painter().rect_stroke(
+                        let (bg_running, bg_finished) = self.active_background_counts();
+                        let bg_tip = if bg_running > 0 {
+                            format!("Background tasks · {bg_running} running")
+                        } else if bg_finished > 0 {
+                            format!("Background tasks · {bg_finished} finished")
+                        } else {
+                            "Background tasks".into()
+                        };
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Agents,
+                            &bg_tip,
+                            self.background_tasks.open,
+                        );
+                        #[cfg(test)]
+                        ctx.data_mut(|data| {
+                            data.insert_temp(
+                                egui::Id::new("bg-tasks-toolbar-button"),
                                 response.rect,
-                                7,
-                                Stroke::new(1.0, colors.hover),
-                                egui::StrokeKind::Inside,
+                            )
+                        });
+                        if !self.background_tasks.open && bg_running > 0 {
+                            ui.painter().circle_filled(
+                                response.rect.right_top() + egui::vec2(-5.0, 5.0),
+                                3.0,
+                                colors.accent,
                             );
                         }
                         if response.clicked() {
-                            self.kanban.open = false;
-                            self.automation.open = false;
-                            if self.files.is_open() {
-                                self.files.close();
-                                self.prefs.hide_inspector = false;
-                            } else if self.inspector_panel {
-                                self.inspector_panel = false;
-                                self.prefs.hide_inspector = false;
-                            } else {
-                                self.prefs.hide_inspector = !self.prefs.hide_inspector;
-                            }
+                            self.toggle_background_tasks_from_toolbar(ctx);
+                        }
+                        let details_active = self.details_panel_visible(ctx);
+                        let response = icons::toggle_button(
+                            ui,
+                            Icon::Details,
+                            "Session details · ⌘I",
+                            details_active,
+                        );
+                        #[cfg(test)]
+                        ctx.data_mut(|data| {
+                            data.insert_temp(egui::Id::new("details-toolbar-button"), response.rect)
+                        });
+                        if response.clicked() {
+                            self.toggle_details_from_toolbar(ctx);
                         }
                         response.context_menu(|ui| self.prefs.cards.menu(ui));
+                        // Pull request tab is hidden completely when the active chat has no PR.
+                        if let Some((num, auto_fix)) =
+                            self.active_bound_pr().map(|b| (b.number, b.auto_fix))
+                        {
+                            self.pr_toolbar_chip(ui, num, auto_fix);
+                        } else if self.pr_pane.open {
+                            let response =
+                                icons::toggle_button(ui, Icon::Branch, "Pull request", true);
+                            if response.clicked() {
+                                self.pr_pane.close();
+                            }
+                        }
                     });
                 });
             });
         if let Some(button) = notifications_button {
             self.notifications_popup(&button);
         }
+        self.split_view_picker_popup(ctx);
     }
 
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
         let colors = crate::theme::palette(ctx);
-        egui::SidePanel::right("floating-inspector-v2")
+        egui::SidePanel::right(SESSION_DETAILS_PANE)
             .default_width(300.0)
             .width_range(220.0..=(ctx.available_rect().width() - 320.0).clamp(220.0, 600.0))
             .resizable(true)
+            .constrain_content_width(true)
             .show_separator_line(true)
             .frame(
                 egui::Frame::new()
@@ -191,7 +249,17 @@ impl Pui {
                         bottom: 12,
                     }),
             )
-            .show(ctx, |ui| self.inspector_contents(ui));
+            .show(ctx, |ui| {
+                // Only dragging the edge may resize this pane, never its contents.
+                let rect = ui.available_rect_before_wrap();
+                let mut contents = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                self.inspector_contents(&mut contents);
+                ui.advance_cursor_after_rect(rect);
+            });
     }
 
     pub(super) fn inspector_contents(&mut self, ui: &mut egui::Ui) {
@@ -223,19 +291,24 @@ impl Pui {
                             .unwrap_or("")
                             .to_owned();
                         let connectors = load_mcp_connectors(&self.prefs.cwd, &self.state.diagnostics);
-                        let active_bg_count = self
-                            .state
-                            .messages
-                            .iter()
-                            .flat_map(|m| &m.tools)
-                            .filter(|t| !t.finished)
-                            .count()
-                            + self
-                                .agents
-                                .nodes
-                                .values()
-                                .filter(|n| n.id != self.agents.active && n.status == "Working")
-                                .count();
+                        let (active_bg_count, finished_bg_count) = self.active_background_counts();
+                        let bound_pr_summary = self.active_bound_pr().map(|b| {
+                            (
+                                format!("#{}", b.number),
+                                b.repo.clone(),
+                                b.auto_fix,
+                                b.detail.as_ref().map(|d| d.state.label().to_owned()),
+                            )
+                        });
+                        let jira_summary = if let Some(first) = self.jira.tickets.first() {
+                            if self.jira.tickets.len() == 1 {
+                                first.key.clone()
+                            } else {
+                                format!("{} (+{})", first.key, self.jira.tickets.len() - 1)
+                            }
+                        } else {
+                            "—".into()
+                        };
                         let summaries = [
                             status.to_owned(),
                             crate::context::usage_summary(&self.state),
@@ -245,14 +318,25 @@ impl Pui {
                                 self.outputs.len()
                             }
                             .to_string(),
-                            if self.demo { "4" } else { "—" }.into(),
+                            if let Some((ref num, _, _, _)) = bound_pr_summary {
+                                num.clone()
+                            } else if !self.pulls.links.is_empty() {
+                                self.pulls.links.len().to_string()
+                            } else if self.demo {
+                                "4".into()
+                            } else {
+                                "—".into()
+                            },
                             self.workspace.files.len().to_string(),
                             connectors.len().to_string(),
                             if active_bg_count > 0 {
                                 format!("{active_bg_count} running")
+                            } else if finished_bg_count > 0 {
+                                format!("{finished_bg_count} finished")
                             } else {
                                 "Idle".into()
                             },
+                            jira_summary,
                         ];
                         let mut layout = std::mem::take(&mut self.prefs.cards);
                         let original_hidden = layout.hidden.clone();
@@ -261,6 +345,7 @@ impl Pui {
                                 Card::Context,
                                 Card::Connectors,
                                 Card::Pulls,
+                                Card::Jira,
                                 Card::Changes,
                                 Card::BackgroundTasks,
                             ]);
@@ -269,8 +354,37 @@ impl Pui {
                         if workflow_id.is_none() {
                             layout.hidden.insert(Card::Workflow);
                         }
-                        let header_action = workflow_id.as_ref().map(|_| (Card::Workflow, "Open"));
-                        let action = inspector::stack(
+                        let outputs_empty = if task.is_some() {
+                            task_outputs.is_empty()
+                        } else {
+                            self.outputs.is_empty()
+                        };
+                        let pulls_empty =
+                            bound_pr_summary.is_none() && self.pulls.links.is_empty();
+                        let jira_empty = self.jira.tickets.is_empty();
+                        let has_bg_jobs = !self.agents.active.is_empty()
+                            && !self.automation.active_chat_jobs(&self.agents.active).is_empty();
+                        let bg_empty = active_bg_count == 0
+                            && finished_bg_count == 0
+                            && !has_bg_jobs
+                            && self
+                                .inspector_workflow()
+                                .is_none_or(|t| !t.phase.active());
+                        if outputs_empty {
+                            layout.hidden.insert(Card::Outputs);
+                        }
+                        if pulls_empty {
+                            layout.hidden.insert(Card::Pulls);
+                        }
+                        if jira_empty {
+                            layout.hidden.insert(Card::Jira);
+                        }
+                        if bg_empty {
+                            layout.hidden.insert(Card::BackgroundTasks);
+                        }
+                        let mut open_pr_from_card = false;
+                        let mut refresh_bound_pr = false;
+                        let action = inspector::stack_actions(
                             ui,
                             &mut layout,
                             |card| {
@@ -286,10 +400,20 @@ impl Pui {
                                     Card::Changes => 4,
                                     Card::Connectors => 5,
                                     Card::BackgroundTasks => 6,
+                                    Card::Jira => 7,
                                 }]
                                 .clone()
                             },
-                            header_action,
+                            |card| match card {
+                                Card::Workflow if workflow_id.is_some() => Some("Open workflow"),
+                                Card::BackgroundTasks
+                                    if active_bg_count > 0 || finished_bg_count > 0 =>
+                                {
+                                    Some("Open Background tasks")
+                                }
+                                Card::Pulls => Some("Open pull request"),
+                                _ => None,
+                            },
                             crate::context::usage_fraction(&self.state),
                             |ui, card| match card {
                                 Card::Workflow => self.task_workflow(ui),
@@ -400,7 +524,6 @@ impl Pui {
                                                 .filter(|s| !s.is_empty())
                                         })
                                         .unwrap_or_else(|| sessions::project_name(&self.prefs.cwd));
-                                    inspector::detail(ui, "Status", status);
                                     if active_cloud.is_some() {
                                         inspector::detail(ui, "Mode", "Auto · Isolated worktree");
                                     }
@@ -431,8 +554,8 @@ impl Pui {
                                                 crate::remote::cloud::compact_cloud_path(cwd);
                                             inspector::detail(ui, "Worktree", &short_wt);
                                         }
-                                    } else if !self.workspace.branch.is_empty() {
-                                        inspector::detail(ui, "Branch", &self.workspace.branch);
+                                    } else if let Some(branch) = self.local_branch() {
+                                        inspector::detail(ui, "Branch", branch);
                                     }
                                     if let Some(timestamp) = self
                                         .state
@@ -447,11 +570,7 @@ impl Pui {
                                             &crate::transcript::time_label(timestamp),
                                         );
                                     }
-                                    inspector::detail(
-                                        ui,
-                                        "Cost",
-                                        &format!("$ {:.2}", self.state.cost),
-                                    );
+                                    inspector::detail(ui, "Cost", &session_cost_label(&self.state));
                                     if !self.demo
                                         && self.client.is_none()
                                         && ui.button("Connect to Pi").clicked()
@@ -548,7 +667,51 @@ impl Pui {
                                     }
                                 }
                                 Card::Pulls => {
-                                    self.pulls.show(ui);
+                                    if let Some((ref num, ref repo, auto_fix, ref state)) =
+                                        bound_pr_summary
+                                    {
+                                        ui.horizontal(|ui| {
+                                            let icon_color = match state.as_deref() {
+                                                Some("Merged") => colors.accent,
+                                                Some("Closed") => colors.red,
+                                                Some("Open") => colors.green,
+                                                Some("Draft") => colors.muted,
+                                                _ if auto_fix => colors.accent,
+                                                _ => colors.green,
+                                            };
+                                            icons::inline(ui, Icon::Branch, icon_color);
+                                            let label = match (state.as_deref(), auto_fix) {
+                                                (Some(st), true) => {
+                                                    format!("{num} · {st} · Auto-fix ON")
+                                                }
+                                                (Some(st), false) => format!("{num} · {st}"),
+                                                (None, true) => format!("{num} · Auto-fix ON"),
+                                                (None, false) => format!("{num} · {repo}"),
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(label)
+                                                            .size(11.5)
+                                                            .color(colors.text),
+                                                    )
+                                                    .truncate()
+                                                    .frame(false),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                open_pr_from_card = true;
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                    if self.pulls.show(ui) {
+                                        refresh_bound_pr = true;
+                                    }
+                                }
+                                Card::Jira => {
+                                    let _ = self.jira.show(&mut ctx.clone(), ui);
                                 }
                                 Card::Changes => self.working_tree(ui),
                                 Card::BackgroundTasks => self.background_tasks_card(ui),
@@ -559,6 +722,7 @@ impl Pui {
                                 Card::Context,
                                 Card::Connectors,
                                 Card::Pulls,
+                                Card::Jira,
                                 Card::Changes,
                                 Card::BackgroundTasks,
                             ] {
@@ -570,14 +734,31 @@ impl Pui {
                         if workflow_id.is_none() && !original_hidden.contains(&Card::Workflow) {
                             layout.hidden.remove(&Card::Workflow);
                         }
+                        for (empty, card) in [
+                            (outputs_empty, Card::Outputs),
+                            (pulls_empty, Card::Pulls),
+                            (jira_empty, Card::Jira),
+                            (bg_empty, Card::BackgroundTasks),
+                        ] {
+                            if empty && !original_hidden.contains(&card) {
+                                layout.hidden.remove(&card);
+                            }
+                        }
                         self.prefs.cards = layout;
                         if action == Some(Card::Workflow) {
                             if let Some(id) = workflow_id {
                                 self.open_task_from_board(id, None);
                             }
+                        } else if action == Some(Card::BackgroundTasks) {
+                            self.open_background_tasks_panel(None, None);
+                        } else if action == Some(Card::Pulls) || open_pr_from_card {
+                            self.open_pr_pane();
                         } else if action == Some(Card::Connectors) {
                             self.settings_view.select("Resources");
                             self.settings_open = true;
+                        }
+                        if refresh_bound_pr {
+                            self.refresh_active_bound_pr();
                         }
                     });
     }
@@ -696,331 +877,169 @@ impl Pui {
             ui.label(theme::small(ui, "No MCP connectors configured."));
         } else {
             let blocked = self.connector_reconnect_blocked();
-            let mut reconnect = None;
+            let mut connector_action: Option<(String, bool)> = None;
             for conn in connectors {
                 ui.push_id(&conn.name, |ui| {
                     // Allocate the action first, from the shared right edge. A
                     // long connector name may elide but can never move Reconnect.
                     let width = ui.available_width();
-                    let height = ui.spacing().interact_size.y.max(28.0);
-                    let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-                    let action_width = 66.0_f32.min(width * 0.45);
-                    let action_rect = egui::Rect::from_min_max(
-                        egui::pos2(row.right() - action_width, row.top()), row.max);
+                    let height = ui.spacing().interact_size.y.max(24.0);
+                    let (row, row_resp) =
+                        ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
                     let reconnected = self.resource_reload.connector_reconnected(&conn.name);
                     let pending = self.resource_reload.connector_connecting(&conn.name);
-                    let action_label = if pending { "Connecting…" } else { "Reconnect" };
-                    let action = ui.scope_builder(egui::UiBuilder::new().max_rect(action_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
-                        ui.add_enabled(blocked.is_none(),
-                            egui::Button::new(RichText::new(action_label).size(10.5)
-                                .color(if conn.error.is_some() && !reconnected { colors.amber } else { colors.muted }))
-                                .frame(false))
-                    }).inner.on_hover_text(blocked.unwrap_or("Reconnect only this connector without restarting the chat. Active requests using it may fail; configuration is not reloaded."))
+                    let needs_login = !reconnected
+                        && conn
+                            .error
+                            .as_deref()
+                            .is_some_and(resource_reload::connector_needs_login);
+                    let action_width = if pending {
+                        72.0_f32.min(width * 0.45)
+                    } else if needs_login {
+                        52.0_f32.min(width * 0.45)
+                    } else {
+                        22.0
+                    };
+                    let action_rect = egui::Rect::from_min_max(
+                        egui::pos2(row.right() - action_width, row.top()),
+                        row.max,
+                    );
+                    let row_hovered = row_resp.hovered()
+                        || ui.ctx().input(|i| {
+                            i.pointer
+                                .hover_pos()
+                                .is_some_and(|p| row.contains(p))
+                        });
+                    if row_hovered {
+                        ui.painter()
+                            .rect_filled(row.expand2(egui::vec2(4.0, 0.0)), 4, colors.hover);
+                    }
+                    let tip = if needs_login {
+                        "Sign in to this OAuth MCP connector in your browser (/mcp login) without restarting the chat."
+                    } else {
+                        "Reconnect only this connector without restarting the chat. Active requests using it may fail; configuration is not reloaded."
+                    };
+                    let action = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(action_rect)
+                                .layout(Layout::right_to_left(Align::Center)),
+                            |ui| {
+                                if pending {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new(
+                                            RichText::new("Connecting…")
+                                                .size(10.5)
+                                                .color(colors.amber),
+                                        )
+                                        .frame(false),
+                                    )
+                                } else if needs_login {
+                                    ui.add_enabled(
+                                        blocked.is_none(),
+                                        egui::Button::new(
+                                            RichText::new("Sign in")
+                                                .size(10.5)
+                                                .color(colors.amber),
+                                        )
+                                        .frame(false),
+                                    )
+                                } else {
+                                    let (btn_rect, btn_resp) = ui.allocate_exact_size(
+                                        Vec2::new(22.0, height),
+                                        if blocked.is_none() {
+                                            Sense::click()
+                                        } else {
+                                            Sense::hover()
+                                        },
+                                    );
+                                    let show_icon = row_hovered || btn_resp.has_focus();
+                                    if show_icon {
+                                        let icon_col = if blocked.is_some() {
+                                            colors.dim.gamma_multiply(0.5)
+                                        } else if btn_resp.hovered() || btn_resp.has_focus() {
+                                            colors.text
+                                        } else {
+                                            colors.muted
+                                        };
+                                        icons::draw(
+                                            ui,
+                                            egui::Rect::from_center_size(
+                                                btn_rect.center(),
+                                                Vec2::splat(13.0),
+                                            ),
+                                            Icon::Refresh,
+                                            icon_col,
+                                        );
+                                    }
+                                    btn_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                }
+                            },
+                        )
+                        .inner
+                        .on_hover_text(blocked.unwrap_or(tip))
                         .on_disabled_hover_text(blocked.unwrap_or("Reconnect unavailable."));
-                    if action.clicked() { reconnect = Some(conn.name.clone()); }
+                    if action.clicked() {
+                        connector_action = Some((conn.name.clone(), needs_login));
+                    }
                     let dot_center = row.left_center() + egui::vec2(4.0, 0.0);
-                    ui.painter().circle_filled(dot_center, 3.0,
-                        if pending || (conn.error.is_some() && !reconnected) { colors.amber } else if self.connected { colors.green } else { colors.dim });
+                    ui.painter().circle_filled(
+                        dot_center,
+                        3.0,
+                        if pending || (conn.error.is_some() && !reconnected) {
+                            colors.amber
+                        } else if self.connected {
+                            colors.green
+                        } else {
+                            colors.dim
+                        },
+                    );
                     let name_rect = egui::Rect::from_min_max(
                         egui::pos2(row.left() + 16.0, row.top()),
-                        egui::pos2((action_rect.left() - 8.0).max(row.left() + 16.0), row.bottom()));
-                    let mut job = egui::text::LayoutJob::simple_singleline(conn.name.clone(), FontId::proportional(11.5), colors.text);
+                        egui::pos2((action_rect.left() - 8.0).max(row.left() + 16.0), row.bottom()),
+                    );
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        conn.name.clone(),
+                        FontId::proportional(11.5),
+                        colors.text,
+                    );
                     job.wrap.max_width = name_rect.width();
                     job.wrap.max_rows = 1;
                     job.wrap.break_anywhere = true;
                     let galley = ui.painter().layout_job(job);
                     let elided = galley.elided;
                     ui.painter().with_clip_rect(name_rect).galley(
-                        name_rect.left_center() - egui::vec2(0.0, galley.size().y / 2.0), galley, colors.text);
-                    let label = ui.interact(name_rect, ui.id().with("connector-name"), Sense::hover());
-                    if let Some(error) = &conn.error && !reconnected { label.on_hover_text(error); }
-                    else if elided { label.on_hover_text(&conn.name); }
+                        name_rect.left_center() - egui::vec2(0.0, galley.size().y / 2.0),
+                        galley,
+                        colors.text,
+                    );
+                    let label =
+                        ui.interact(name_rect, ui.id().with("connector-name"), Sense::hover());
+                    if let Some(error) = &conn.error
+                        && !reconnected
+                    {
+                        label.on_hover_text(error);
+                    } else if elided {
+                        label.on_hover_text(&conn.name);
+                    }
                     #[cfg(test)]
                     ui.ctx().data_mut(|data| {
-                        data.insert_temp(egui::Id::new(("connector-row", conn.name.as_str())), (row, name_rect, action.rect, elided));
+                        data.insert_temp(
+                            egui::Id::new(("connector-row", conn.name.as_str())),
+                            (row, name_rect, action.rect, elided),
+                        );
                     });
                 });
             }
-            if let Some(name) = reconnect {
-                self.request_connector_reconnect(&name);
-            }
-            ui.label(theme::small(ui, "Reconnect affects one connector, not the chat. Use /reload when idle to load configuration changes."));
-        }
-    }
-
-    fn background_tasks_card(&mut self, ui: &mut egui::Ui) {
-        let colors = crate::theme::palette(ui.ctx());
-        let mut stop_current = false;
-        let mut stop_agent_id: Option<String> = None;
-        let mut open_agent_id: Option<String> = None;
-
-        let active_tools: Vec<(String, String)> = self
-            .state
-            .messages
-            .iter()
-            .flat_map(|m| &m.tools)
-            .filter(|t| !t.finished)
-            .map(|t| {
-                let title = if !t.command.is_empty() {
-                    t.command
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or(&t.command)
-                        .trim()
-                        .to_owned()
-                } else if !t.path.is_empty() {
-                    format!("{} {}", t.name, t.path)
+            if let Some((name, login)) = connector_action {
+                if login {
+                    self.request_connector_login(&name);
                 } else {
-                    t.name.clone()
-                };
-                (t.id.clone(), title)
-            })
-            .collect();
-
-        let running_agents: Vec<(String, String, Option<std::time::SystemTime>)> = self
-            .agents
-            .nodes
-            .values()
-            .filter(|n| n.id != self.agents.active && n.status == "Working")
-            .map(|n| (n.id.clone(), n.name.clone(), n.created))
-            .collect();
-
-        let finished_agents: Vec<(String, String, String)> = self
-            .agents
-            .nodes
-            .values()
-            .filter(|n| n.id != self.agents.active && n.status != "Working")
-            .map(|n| (n.id.clone(), n.name.clone(), n.status.clone()))
-            .collect();
-
-        let finished_tools: Vec<(String, Option<u64>, bool)> = self
-            .state
-            .messages
-            .iter()
-            .flat_map(|m| &m.tools)
-            .filter(|t| t.finished)
-            .rev()
-            .take(15)
-            .map(|t| {
-                let title = if !t.command.is_empty() {
-                    t.command
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or(&t.command)
-                        .trim()
-                        .to_owned()
-                } else if !t.path.is_empty() {
-                    format!("{} {}", t.name, t.path)
-                } else {
-                    t.name.clone()
-                };
-                (title, t.duration_ms, t.failed)
-            })
-            .collect();
-
-        if active_tools.is_empty() && running_agents.is_empty() {
-            ui.label(theme::small(ui, "No active background tasks."));
-        } else {
-            let active_w = (ui.available_width() - 12.0).max(40.0);
-            for (id, title) in &active_tools {
-                ui.push_id(id, |ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(active_w, 20.0),
-                        Layout::right_to_left(Align::Center),
-                        |ui| {
-                            ui.set_max_width(active_w);
-                            if icons::button(ui, Icon::Stop, "Stop running command").clicked() {
-                                stop_current = true;
-                            }
-                            ui.add_space(6.0);
-                            let left_w = ui.available_width().max(20.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(left_w, 20.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.set_max_width(left_w);
-                                    icons::inline(ui, Icon::Terminal, colors.accent);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(title).size(11.0).color(colors.text),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(title);
-                                },
-                            );
-                        },
-                    );
-                });
+                    self.request_connector_reconnect(&name);
+                }
             }
-            for (id, name, created) in &running_agents {
-                ui.push_id(id, |ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(active_w, 20.0),
-                        Layout::right_to_left(Align::Center),
-                        |ui| {
-                            ui.set_max_width(active_w);
-                            if icons::button(ui, Icon::Stop, "Stop background agent").clicked() {
-                                stop_agent_id = Some(id.clone());
-                            }
-                            if let Some(elapsed) = created.and_then(|t| t.elapsed().ok()) {
-                                ui.label(
-                                    RichText::new(format_elapsed(elapsed))
-                                        .size(10.0)
-                                        .color(colors.muted),
-                                );
-                            }
-                            ui.add_space(6.0);
-                            let left_w = ui.available_width().max(20.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(left_w, 20.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.set_max_width(left_w);
-                                    dot(ui, colors.accent);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(name).size(11.0).color(colors.text),
-                                            )
-                                            .truncate()
-                                            .frame(false),
-                                        )
-                                        .on_hover_text(name)
-                                        .clicked()
-                                    {
-                                        open_agent_id = Some(id.clone());
-                                    }
-                                },
-                            );
-                        },
-                    );
-                });
-            }
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-        }
-
-        let finished_count = finished_tools.len() + finished_agents.len();
-        if finished_count > 0 {
-            ui.add_space(4.0);
-            let id = ui.make_persistent_id("bg-tasks-finished");
-            let mut open = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-            let header = ui
-                .scope_builder(
-                    egui::UiBuilder::new()
-                        .id_salt("bg-tasks-finished-row")
-                        .max_rect(egui::Rect::from_min_size(
-                            ui.next_widget_position(),
-                            Vec2::new(ui.available_width(), ui.spacing().interact_size.y),
-                        ))
-                        .layout(Layout::left_to_right(Align::Center))
-                        .sense(Sense::click()),
-                    |ui| {
-                        let (chev_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                        icons::chevron(ui, chev_rect, open, colors.dim);
-                        ui.label(
-                            RichText::new(format!("{finished_count} finished"))
-                                .size(11.0)
-                                .color(colors.muted),
-                        );
-                    },
-                )
-                .response
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if header.clicked() {
-                open = !open;
-                ui.ctx().data_mut(|d| d.insert_temp(id, open));
-            }
-            if open {
-                ui.indent("bg-finished-list", |ui| {
-                    // Reserve right clearance so the ScrollArea scrollbar never overlaps duration/status labels.
-                    let row_w = (ui.available_width() - 12.0).max(40.0);
-                    ui.set_max_width(row_w);
-                    for (id, name, status) in &finished_agents {
-                        ui.push_id(id, |ui| {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(row_w, 18.0),
-                                Layout::right_to_left(Align::Center),
-                                |ui| {
-                                    ui.set_max_width(row_w);
-                                    ui.label(RichText::new(status).size(10.0).color(colors.dim));
-                                    ui.add_space(8.0);
-                                    let left_w = ui.available_width().max(20.0);
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(left_w, 18.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.set_max_width(left_w);
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(name)
-                                                            .size(10.5)
-                                                            .color(colors.muted),
-                                                    )
-                                                    .truncate()
-                                                    .frame(false),
-                                                )
-                                                .on_hover_text(name)
-                                                .clicked()
-                                            {
-                                                open_agent_id = Some(id.clone());
-                                            }
-                                        },
-                                    );
-                                },
-                            );
-                        });
-                    }
-                    for (title, duration_ms, failed) in &finished_tools {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(row_w, 18.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
-                                ui.set_max_width(row_w);
-                                if let Some(ms) = duration_ms {
-                                    ui.label(
-                                        RichText::new(format_elapsed(Duration::from_millis(*ms)))
-                                            .size(10.0)
-                                            .color(colors.dim),
-                                    );
-                                    ui.add_space(8.0);
-                                }
-                                let left_w = ui.available_width().max(20.0);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(left_w, 18.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.set_max_width(left_w);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(title).size(10.5).color(if *failed {
-                                                    colors.red
-                                                } else {
-                                                    colors.muted
-                                                }),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(title);
-                                    },
-                                );
-                            },
-                        );
-                    }
-                });
-            }
-        }
-
-        if stop_current {
-            self.stop();
-        }
-        if let Some(id) = stop_agent_id {
-            self.stop_agent_tree(&id);
-        }
-        if let Some(id) = open_agent_id {
-            self.view_agent(&id);
         }
     }
 
@@ -1094,21 +1113,12 @@ impl Pui {
                                     }
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    egui::Frame::new()
-                                        .fill(colors.accent.gamma_multiply(0.14))
-                                        .corner_radius(99)
-                                        .inner_margin(egui::Margin::symmetric(8, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("Auto · Worktree")
-                                                    .size(10.0)
-                                                    .color(colors.accent),
-                                            );
-                                        });
+                                    let _ = theme::badge(ui, "Auto · Worktree", colors.accent);
                                 });
                             });
                         });
                 }
+                self.prepare_turn_ux(ui, egui::Id::new("composer-v2"));
                 egui::TopBottomPanel::bottom("composer-v2")
                     .show_separator_line(false)
                     .frame(
@@ -1128,7 +1138,17 @@ impl Pui {
                             ui.add_space(padding);
                             ui.vertical(|ui| {
                                 ui.set_width(width);
+                                if !self.state.messages.is_empty()
+                                    || !self.state.pending_messages.is_empty()
+                                {
+                                    self.parallel_attempts_card(ui, ctx);
+                                    if self.has_active_parallel_group() {
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                                self.turn_ux_strip(ui, ctx);
                                 self.composer(ui, ctx);
+                                self.finish_composer_review_comments();
                             });
                         });
                     });
@@ -1184,6 +1204,23 @@ impl Pui {
                         !self.state.ready(),
                         self.state.session_file.as_deref().unwrap_or("new"),
                     );
+                } else if self.state.messages.is_empty()
+                    && self.state.pending_messages.is_empty()
+                    && !self.new_chat
+                    && (self.loading_chat
+                        || self.preview_rx.is_some()
+                        || self.pending_session.is_some())
+                {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.35).max(40.0));
+                        ui.spinner();
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Loading conversation…")
+                                .size(13.0)
+                                .color(colors.muted),
+                        );
+                    });
                 } else if self.state.messages.is_empty() && self.state.pending_messages.is_empty() {
                     let width = ui.available_width();
                     let pad = ((width - 720.0) / 2.0).max(30.0);
@@ -1195,7 +1232,12 @@ impl Pui {
                                 ui.add_space(pad);
                                 ui.vertical(|ui| {
                                     ui.set_width((width - pad * 2.0).max(180.0));
-                                    self.welcome(ui);
+                                    if self.has_active_parallel_group() {
+                                        ui.add_space(20.0);
+                                        self.parallel_attempts_card(ui, ctx);
+                                    } else {
+                                        self.welcome(ui);
+                                    }
                                 });
                             });
                         });
@@ -1254,6 +1296,25 @@ impl Pui {
                                 .open_visual_html(ctx, &self.prefs.cwd, &id, &title, &html);
                             self.settings_open = false;
                             self.inspector_panel = false;
+                            self.background_tasks.open = false;
+                            self.pr_pane.close();
+                        }
+                        crate::transcript::TranscriptAction::OpenWorkflow(id) => {
+                            self.settings_open = false;
+                            if self.background_tasks.workflows.iter().any(|w| w.id == id)
+                                || id.starts_with("wf-")
+                            {
+                                self.open_background_tasks_panel(None, None);
+                            } else {
+                                self.open_task_from_board(id, None);
+                            }
+                        }
+                        crate::transcript::TranscriptAction::OpenAgent(id) => {
+                            self.settings_open = false;
+                            self.view_agent(&id);
+                        }
+                        crate::transcript::TranscriptAction::RunInTerminal(command) => {
+                            self.run_in_terminal(ctx, &command);
                         }
                     }
                     ctx.request_repaint();
@@ -1275,6 +1336,22 @@ impl Pui {
 struct McpConnector {
     name: String,
     error: Option<String>,
+}
+
+fn session_cost_label(state: &protocol::State) -> String {
+    if state.cost.is_finite() && state.cost > 0.0 {
+        if state.cost < 0.01 {
+            "< $ 0.01".into()
+        } else {
+            format!("$ {:.2}", state.cost)
+        }
+    } else {
+        match state.tokens["total"].as_f64() {
+            Some(total) if total > 0.0 => "Unavailable".into(),
+            Some(0.0) => "$ 0.00".into(),
+            _ => "—".into(),
+        }
+    }
 }
 
 fn load_mcp_connectors(cwd: &std::path::Path, diagnostics: &[String]) -> Vec<McpConnector> {
@@ -1320,17 +1397,6 @@ fn is_previewable_output(path: &str) -> bool {
                 "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "md" | "markdown" | "csv"
             )
         })
-}
-
-fn format_elapsed(d: Duration) -> String {
-    let secs = d.as_secs();
-    if secs >= 3600 {
-        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
-    } else if secs >= 60 {
-        format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
-    }
 }
 
 fn output_row(ui: &mut egui::Ui, path: &str, added: &str, removed: &str) -> egui::Response {
@@ -1518,14 +1584,15 @@ mod tests {
         let stop = stops
             .iter()
             .find(|r| r.center().x > 800.0)
-            .expect("stop on right");
-        let send = sends
+            .expect("stop occupies the right action slot while busy with empty draft");
+        let slot = sends
             .iter()
-            .find(|r| {
-                r.center().x > stop.center().x && (r.center().y - stop.center().y).abs() < 1.0
-            })
-            .expect("adjacent send button");
-        assert!((send.center().x - stop.center().x - 32.0).abs() < 1.0);
+            .find(|r| r.center().x > 800.0 && (r.center().y - stop.center().y).abs() < 1.0)
+            .expect("single 28x28 action pill");
+        assert!(
+            (slot.center() - stop.center()).length() < 1.0,
+            "stop icon must sit centered inside the single right-side action slot"
+        );
         let total = app.transcript.total;
         render(&mut app, 4.1);
         assert!(
@@ -1536,6 +1603,24 @@ mod tests {
         render(&mut app, 5.0);
         assert!(app.transcript.progress.is_none());
     }
+    #[test]
+    fn cost_label_distinguishes_missing_prices_from_no_usage_and_subcent_usage() {
+        let mut state = protocol::State::default();
+        assert_eq!(session_cost_label(&state), "—");
+        for (cost, tokens, label) in [
+            (0.0, 0, "$ 0.00"),
+            (0.0, 18_000, "Unavailable"),
+            (0.0018, 12, "< $ 0.01"),
+            (0.25, 18_000, "$ 0.25"),
+        ] {
+            state.apply(json!({
+                "type": "response", "command": "get_session_stats", "success": true,
+                "data": {"cost": cost, "tokens": {"total": tokens}}
+            }));
+            assert_eq!(session_cost_label(&state), label);
+        }
+    }
+
     #[test]
     fn session_details_divider_spans_the_pane_even_with_collapsed_content() {
         fn has_divider(shape: &egui::Shape, bounds: egui::Rect) -> bool {
@@ -1625,7 +1710,7 @@ mod tests {
     }
 
     #[test]
-    fn expanding_finished_background_tasks_keeps_panel_width_and_aligns_durations() {
+    fn background_tasks_card_excludes_foreground_tools_and_shows_only_true_background_work() {
         fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
             match shape {
                 egui::Shape::Text(t) => out.push((
@@ -1650,7 +1735,7 @@ mod tests {
         );
         app.prefs.cards.collapsed.extend(Card::ALL);
         app.prefs.cards.collapsed.remove(&Card::BackgroundTasks);
-        // Populate finished tools with short and very long commands + varying durations.
+        // Ordinary foreground tool calls must never appear in Background tasks.
         app.state.messages = vec![protocol::Message {
             role: "assistant".into(),
             tools: vec![
@@ -1664,121 +1749,48 @@ mod tests {
                 },
                 protocol::Tool {
                     id: "t2".into(),
-                    name: "bash".into(),
-                    command: "git add scripts/visual.ts scripts/ultracode.ts scripts/permissions.ts scripts/bundle-macos.sh src/inline_visual.rs src/transcript.rs".into(),
-                    finished: true,
-                    duration_ms: Some(400),
-                    ..Default::default()
-                },
-                protocol::Tool {
-                    id: "t3".into(),
-                    name: "bash".into(),
-                    command: "export PATH=\"$HOME/.cargo/bin:$PATH\"\ncargo test --offline --locked --bin pui".into(),
-                    finished: true,
-                    duration_ms: Some(217_000),
+                    name: "read".into(),
+                    path: "src/app.rs".into(),
+                    finished: false,
                     ..Default::default()
                 },
             ],
             ..Default::default()
         }];
 
-        let run = |app: &mut Pui, events: Vec<egui::Event>| {
-            let mut remaining = egui::Rect::NOTHING;
-            let out = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1000.0, 800.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    app.inspector(ctx);
-                    remaining = ctx.available_rect();
-                },
-            );
-            (out, 1000.0 - remaining.width())
-        };
-
-        // Measure inspector panel width while "3 finished" is collapsed.
-        let _ = run(&mut app, vec![]);
-        let (collapsed_out, width_before) = run(&mut app, vec![]);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                app.inspector(ctx);
+            },
+        );
         let mut texts = Vec::new();
-        for clipped in &collapsed_out.shapes {
+        for clipped in &out.shapes {
             collect_texts(&clipped.shape, &mut texts);
         }
-        let toggle_pos = texts
-            .iter()
-            .find(|(t, _)| t == "3 finished")
-            .expect("finished disclosure visible")
-            .1
-            .center();
-
-        // Click "3 finished" to expand it.
-        let _ = run(
-            &mut app,
-            vec![
-                egui::Event::PointerMoved(toggle_pos),
-                egui::Event::PointerButton {
-                    pos: toggle_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
-        let _ = run(
-            &mut app,
-            vec![egui::Event::PointerButton {
-                pos: toggle_pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-        );
-        let (expanded_out, width_after) = run(&mut app, vec![]);
         assert!(
-            (width_after - width_before).abs() < 0.5,
-            "Inspector width changed when expanding finished tasks: before={width_before}, after={width_after}"
+            !texts
+                .iter()
+                .any(|(t, _)| t == "Background tasks" || t == "No active background tasks."),
+            "empty Background tasks card must stay hidden when only foreground tools ran: {texts:?}"
         );
-
-        let mut expanded_texts = Vec::new();
-        for clipped in &expanded_out.shapes {
-            collect_texts(&clipped.shape, &mut expanded_texts);
-        }
-        let duration_rects: Vec<_> = expanded_texts
-            .iter()
-            .filter(|(t, _)| t == "0s" || t == "3m 37s")
-            .collect();
-        assert_eq!(duration_rects.len(), 3, "expected all 3 duration labels");
-        let expected_right = duration_rects[0].1.right();
-        for (label, rect) in &duration_rects {
-            assert!(
-                (rect.right() - expected_right).abs() < 1.0,
-                "Duration '{label}' right edge {} misaligned with {expected_right}",
-                rect.right()
-            );
-            assert!(
-                rect.right() <= 1000.0 - 20.0,
-                "Duration '{label}' right edge {} leaves no scrollbar clearance (panel width_before={width_before}, width_after={width_after}, rect={rect:?})",
-                rect.right()
-            );
-        }
-        // Verify long truncated command text stays strictly to the left of its duration label.
-        let long_cmd = expanded_texts
-            .iter()
-            .find(|(t, _)| t.starts_with("git add scripts/"))
-            .expect("truncated long command visible");
-        let same_row_dur = duration_rects
-            .iter()
-            .find(|(_, r)| (r.center().y - long_cmd.1.center().y).abs() < 4.0)
-            .expect("matching duration on long command row");
         assert!(
-            long_cmd.1.right() + 4.0 <= same_row_dur.1.left(),
-            "Truncated command {:?} overlaps duration {:?}",
-            long_cmd.1,
-            same_row_dur.1
+            !texts
+                .iter()
+                .any(|(t, _)| t == "Pull requests" || t == "No pull request links in this chat."),
+            "empty Pull requests card must stay hidden: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|(t, _)| t.contains("git status") || t.contains("src/app.rs")),
+            "foreground tool labels must never leak into Background tasks: {texts:?}"
         );
     }
 }

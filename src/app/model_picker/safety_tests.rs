@@ -226,6 +226,7 @@ fn keyboard_search_navigates_and_selects_a_model_from_the_full_catalog() {
             context_window: 600000,
             input_cost: 2.0,
             output_cost: 10.0,
+            ..Default::default()
         })
         .collect();
     app.state.model = "model-29".into();

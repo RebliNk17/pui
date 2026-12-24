@@ -1,0 +1,16 @@
+{
+  "name": "pui-hub",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Central Pui Cloud Hub: Slack Socket Mode bridge, Pui Remote v1 auth proxy, and per-developer Kubernetes/Docker sandbox orchestrator",
+  "scripts": {
+    "start": "node --experimental-strip-types src/index.ts",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "typescript": "^5.9.3"
+  }
+}

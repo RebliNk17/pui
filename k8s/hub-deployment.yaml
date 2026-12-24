@@ -1,0 +1,170 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pui-hub-data
+  namespace: pui-cloud
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+# Fill in your Slack tokens before applying (or manage via ExternalSecrets / Vault):
+#   kubectl -n pui-cloud create secret generic pui-hub-slack \
+#     --from-literal=SLACK_BOT_TOKEN=xoxb-... \
+#     --from-literal=SLACK_APP_TOKEN=xapp-...
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pui-hub-slack
+  namespace: pui-cloud
+type: Opaque
+stringData:
+  SLACK_BOT_TOKEN: "REPLACE_WITH_XOXB_TOKEN"
+  SLACK_APP_TOKEN: "REPLACE_WITH_XAPP_TOKEN"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pui-hub
+  namespace: pui-cloud
+  labels:
+    app.kubernetes.io/name: pui-hub
+spec:
+  replicas: 1 # SQLite PVC is ReadWriteOnce; keep replicas=1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pui-hub
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pui-hub
+    spec:
+      serviceAccountName: pui-hub
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pui-hub
+          image: ghcr.io/your-org/pui-hub:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 4820
+          env:
+            - name: PUI_HUB_NAME
+              value: "Pui Cloud"
+            - name: PUI_HUB_PUBLIC_HOST
+              value: "pui.internal.example.com"
+            - name: PUI_HUB_PUBLIC_PORT
+              value: "443"
+            - name: PUI_HUB_PUBLIC_TLS
+              value: "1"
+            - name: PUI_HUB_DRIVER
+              value: "k8s"
+            - name: PUI_K8S_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: PUI_DAEMON_IMAGE
+              value: "ghcr.io/your-org/pui-daemon:latest"
+            - name: PUI_K8S_PVC_SIZE
+              value: "20Gi"
+            - name: PUI_HUB_IDLE_TIMEOUT_SEC
+              value: "1800"
+            - name: PUI_HUB_DEFAULT_PERMISSION_MODE
+              value: "auto"
+            # Optional comma-separated allowlists:
+            # - name: PUI_SLACK_ALLOWED_TEAMS
+            #   value: "T01234567"
+            # - name: PUI_SLACK_ALLOWED_USERS
+            #   value: "U01234567,U09876543"
+            - name: SLACK_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: pui-hub-slack
+                  key: SLACK_BOT_TOKEN
+            - name: SLACK_APP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: pui-hub-slack
+                  key: SLACK_APP_TOKEN
+          volumeMounts:
+            - name: hub-data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 4820
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 4820
+            initialDelaySeconds: 5
+            periodSeconds: 15
+      volumes:
+        - name: hub-data
+          persistentVolumeClaim:
+            claimName: pui-hub-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pui-hub
+  namespace: pui-cloud
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: pui-hub
+  ports:
+    - name: http
+      port: 80
+      targetPort: 4820
+---
+# Expose pui-hub over internal HTTPS (VPN / Tailscale / corporate Ingress)
+# so developers' Pui Desktop & Pui Mobile can sync credentials and watch live cloud sessions.
+# Slack itself uses outbound Socket Mode and does NOT require public Ingress.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pui-hub
+  namespace: pui-cloud
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  rules:
+    - host: pui.internal.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: pui-hub
+                port:
+                  number: 80
+  tls:
+    - hosts:
+        - pui.internal.example.com
+      secretName: pui-hub-tls

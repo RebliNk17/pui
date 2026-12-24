@@ -79,9 +79,80 @@ fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         modifiers,
     }
 }
+/// A menu action that Search can run.
+#[derive(Clone, Copy)]
+pub(super) struct Palette(Command);
+
 impl Pui {
+    /// (title, shortcut, action) for every menu action that is available now.
+    /// Editing commands act on the focused text, so Search cannot offer them.
+    pub(super) fn palette_commands(&self) -> Vec<(String, Option<String>, Palette)> {
+        fn collect(
+            entries: &[Entry],
+            group: Option<&str>,
+            state: MenuState,
+            out: &mut Vec<(String, Option<String>, Palette)>,
+        ) {
+            for entry in entries {
+                match entry {
+                    Entry::Action(label, command) => {
+                        use Command::*;
+                        if !state.enabled(*command)
+                            || matches!(
+                                command,
+                                Undo | Redo
+                                    | Cut
+                                    | Copy
+                                    | Paste
+                                    | SelectAll
+                                    | Bold
+                                    | Italic
+                                    | Underline
+                                    | Search
+                            )
+                        {
+                            continue;
+                        }
+                        let label = label.trim_end_matches('…');
+                        out.push((
+                            group.map_or_else(|| label.into(), |g| format!("{g}: {label}")),
+                            command.shortcut().map(|shortcut| {
+                                let mac = cfg!(target_os = "macos");
+                                shortcut.format(
+                                    if mac {
+                                        &egui::ModifierNames::SYMBOLS
+                                    } else {
+                                        &egui::ModifierNames::NAMES
+                                    },
+                                    mac,
+                                )
+                            }),
+                            Palette(*command),
+                        ));
+                    }
+                    Entry::Submenu(label, children) => collect(children, Some(label), state, out),
+                    Entry::Separator => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let state = self.menu_state(&self.ctx);
+        for entries in std::iter::once(entries::APP).chain(entries::GROUPS.iter().map(|g| g.1)) {
+            collect(entries, None, state, &mut out);
+        }
+        out
+    }
+    pub(super) fn run_palette(&mut self, Palette(command): Palette) {
+        // These act on the conversation behind Settings.
+        if matches!(command, Command::Find | Command::Inspector) {
+            self.settings_open = false;
+        }
+        self.menu.pending.push(command);
+        self.ctx.request_repaint();
+    }
     pub(super) fn menu_commands(&mut self, ctx: &egui::Context) {
         for command in self.menu.take() {
+            self.update_idle.touch();
             self.menu_command(ctx, command);
         }
         // Native accelerators are consumed by AppKit. These also make the
@@ -115,14 +186,20 @@ impl Pui {
             delivery: self.prefs.settings.delivery,
             sidebar: !self.prefs.hide_sidebar,
             agents_board: !self.settings_open && self.kanban.open,
+            factory: !self.settings_open && self.factory.open,
             automation: !self.settings_open && self.automation.open,
-            inspector: !self.prefs.hide_inspector && !self.files.is_open() && !self.inspector_panel,
-            inspector_available: ctx.screen_rect().width() > 1110.0,
+            inspector: !self.prefs.hide_inspector
+                && !self.files.is_open()
+                && !self.inspector_panel
+                && !self.background_tasks.open
+                && !self.pr_pane.open,
+            inspector_available: ctx.screen_rect().width() > views::DETAILS_MIN_WIDTH,
             files: self.files.files_open(),
             browser: self.files.browser_open(),
             changes: self.inspector_panel,
             terminal: self.terminals.is_open(),
             terminal_focused: !self.settings_open && self.terminals.focused(ctx),
+            browser_focused: !self.settings_open && self.files.native_browser_focused(),
             text_focused: text.is_some(),
             composer_focused: self.composer_formatting_available(ctx)
                 || self.side_composer_formatting_available(ctx),
@@ -132,6 +209,11 @@ impl Pui {
                 .is_some_and(|r| !r.is_empty()),
             fullscreen: ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
             zoom: ctx.zoom_factor(),
+            has_session_file: self
+                .state
+                .session_file
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
         }
     }
     pub(super) fn refresh_menu(&mut self, ctx: &egui::Context) {
@@ -153,10 +235,16 @@ impl Pui {
         match command {
             AgentsBoard => {
                 self.settings_open = false;
+                self.factory.open = false;
                 self.open_agents_board();
+            }
+            Factory => {
+                self.settings_open = false;
+                self.open_factory();
             }
             Automation => {
                 self.settings_open = false;
+                self.factory.open = false;
                 self.open_automation();
             }
             About => self.menu.about = true,
@@ -181,6 +269,36 @@ impl Pui {
                     self.new_session();
                 }
                 self.choose_chat_folder(self.prefs.cwd.clone());
+            }
+            ExportMarkdown => {
+                if let Some(path) = self
+                    .state
+                    .session_file
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    && let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name("session.md")
+                        .save_file()
+                {
+                    match sessions::export_markdown(&path, &dest) {
+                        Ok(()) => {
+                            self.state.notice = Some("Exported chat as Markdown.".into());
+                        }
+                        Err(error) => self.state.error = Some(error),
+                    }
+                }
+            }
+            CopySessionPath => {
+                if let Some(path) = self
+                    .state
+                    .session_file
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    ctx.copy_text(path.to_owned());
+                    self.state.notice = Some("Copied session path.".into());
+                }
             }
             NewWindow => {
                 #[cfg(not(test))]
@@ -219,6 +337,19 @@ impl Pui {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Undo | Redo | Cut | Copy | Paste | SelectAll => {
+                if !self.settings_open && self.files.native_browser_focused() {
+                    let edit = match command {
+                        Undo => webview::EditAction::Undo,
+                        Redo => webview::EditAction::Redo,
+                        Cut => webview::EditAction::Cut,
+                        Copy => webview::EditAction::Copy,
+                        Paste => webview::EditAction::Paste,
+                        SelectAll => webview::EditAction::SelectAll,
+                        _ => unreachable!(),
+                    };
+                    self.files.browser_edit(edit);
+                    return;
+                }
                 let event = match command {
                     Undo => key_event(egui::Key::Z, egui::Modifiers::COMMAND),
                     Redo => key_event(
@@ -251,6 +382,7 @@ impl Pui {
             }
             Find => self.open_chat_find(),
             Search => self.open_search(),
+            QuickEntry => self.open_quick_entry(ctx),
             QuickOpen => self.open_quick_files(),
             DarkTheme | LightTheme => {
                 self.prefs.theme = if command == DarkTheme {
@@ -295,14 +427,18 @@ impl Pui {
             Sidebar => self.prefs.hide_sidebar = !self.prefs.hide_sidebar,
             Inspector => {
                 self.kanban.open = false;
+                self.factory.open = false;
                 self.automation.open = false;
                 let shown = self.menu_state(ctx).inspector;
                 self.files.close();
                 self.inspector_panel = false;
+                self.background_tasks.open = false;
+                self.pr_pane.close();
                 self.prefs.hide_inspector = shown;
             }
             Terminal => {
                 self.kanban.open = false;
+                self.factory.open = false;
                 self.automation.open = false;
                 self.settings_open = false;
                 self.terminals.toggle(ctx, &self.prefs.cwd, self.demo);
@@ -311,24 +447,33 @@ impl Pui {
             Files => {
                 self.diff_rx = None;
                 self.kanban.open = false;
+                self.factory.open = false;
                 self.automation.open = false;
                 self.settings_open = false;
                 self.files.toggle(ctx, &self.prefs.cwd);
                 self.inspector_panel = false;
+                self.background_tasks.open = false;
+                self.pr_pane.close();
             }
             Browser => {
                 self.diff_rx = None;
                 self.kanban.open = false;
+                self.factory.open = false;
                 self.automation.open = false;
                 self.settings_open = false;
                 self.files.toggle_browser(ctx, &self.prefs.cwd);
                 self.inspector_panel = false;
+                self.background_tasks.open = false;
+                self.pr_pane.close();
             }
             Changes => {
                 self.kanban.open = false;
+                self.factory.open = false;
                 self.automation.open = false;
                 self.settings_open = false;
                 self.files.close();
+                self.background_tasks.open = false;
+                self.pr_pane.close();
                 self.inspector_panel = !self.inspector_panel;
                 self.prefs.hide_inspector = false;
                 if self.inspector_panel {
@@ -352,6 +497,8 @@ impl Pui {
         let colors = theme::palette(ui.ctx());
         let state = self.menu_state(ui.ctx());
         let active_tasks = self.automation.active_count();
+        let factory_gates = self.factory.needs_human_count();
+        let factory_active = self.factory.active_lanes_count();
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for (label, icon, command, selected) in [
@@ -360,6 +507,12 @@ impl Pui {
                     Icon::Board,
                     Command::AgentsBoard,
                     state.agents_board,
+                ),
+                (
+                    "Software Factory",
+                    Icon::Spark,
+                    Command::Factory,
+                    state.factory,
                 ),
                 (
                     "Scheduled tasks",
@@ -390,29 +543,56 @@ impl Pui {
                 } else {
                     colors.muted
                 };
-                icons::draw(
-                    ui,
-                    egui::Rect::from_center_size(
-                        rect.left_center() + egui::vec2(16.0, 0.0),
-                        Vec2::splat(16.0),
-                    ),
-                    icon,
-                    color,
+                let icon_rect = egui::Rect::from_center_size(
+                    rect.left_center() + egui::vec2(16.0, 0.0),
+                    Vec2::splat(16.0),
                 );
-                let badge = (command == Command::Automation && active_tasks > 0).then(|| {
-                    ui.painter().layout_no_wrap(
-                        format!("{active_tasks} active"),
-                        FontId::proportional(11.0),
+                icons::draw(ui, icon_rect, icon, color);
+                if command == Command::Factory {
+                    let around = if highlighted {
+                        colors.hover
+                    } else {
+                        colors.sidebar
+                    };
+                    theme::beta_tag(ui.painter(), icon_rect, around);
+                }
+                let badge = if command == Command::Automation && active_tasks > 0 {
+                    Some((
+                        ui.painter().layout_no_wrap(
+                            format!("{active_tasks} active"),
+                            FontId::proportional(11.0),
+                            colors.green,
+                        ),
                         colors.green,
-                    )
-                });
-                let label_right = if let Some(badge) = badge {
+                    ))
+                } else if command == Command::Factory && factory_gates > 0 {
+                    Some((
+                        ui.painter().layout_no_wrap(
+                            format!("{factory_gates} gate"),
+                            FontId::proportional(11.0),
+                            colors.amber,
+                        ),
+                        colors.amber,
+                    ))
+                } else if command == Command::Factory && factory_active > 0 {
+                    Some((
+                        ui.painter().layout_no_wrap(
+                            format!("{factory_active} running"),
+                            FontId::proportional(11.0),
+                            colors.accent,
+                        ),
+                        colors.accent,
+                    ))
+                } else {
+                    None
+                };
+                let label_right = if let Some((badge, badge_color)) = badge {
                     let pos = egui::pos2(
                         rect.right() - badge.size().x - 10.0,
                         rect.center().y - badge.size().y / 2.0,
                     );
                     let left = pos.x - 8.0;
-                    ui.painter().galley(pos, badge, colors.green);
+                    ui.painter().galley(pos, badge, badge_color);
                     left
                 } else {
                     rect.right() - 10.0
@@ -434,11 +614,18 @@ impl Pui {
                 response.widget_info(|| {
                     let label = if command == Command::Automation && active_tasks > 0 {
                         format!("{label}, {active_tasks} active")
+                    } else if command == Command::Factory {
+                        format!("{label}, beta")
                     } else {
                         label.into()
                     };
                     egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
                 });
+                let response = match command {
+                    Command::Factory => response.on_hover_text("Software Factory is in beta"),
+                    Command::Settings => response.on_hover_text("Settings · ⌘,"),
+                    _ => response,
+                };
                 if response
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
@@ -533,8 +720,12 @@ impl Pui {
         }
     }
     pub(super) fn menu_windows(&mut self, ctx: &egui::Context) {
-        self.updates
-            .show_with_preference(ctx, &mut self.prefs.settings.auto_check_updates);
+        if self
+            .updates
+            .show_with_preference(ctx, &mut self.prefs.settings)
+        {
+            self.update_install_requested = true;
+        }
         about::show(ctx, &mut self.menu.about);
         self.resource_reload_dialog(ctx);
     }
@@ -578,6 +769,7 @@ mod tests {
         );
         for command in [
             Command::NewChat,
+            Command::QuickEntry,
             Command::OpenProject,
             Command::LightTheme,
             Command::DarkTheme,

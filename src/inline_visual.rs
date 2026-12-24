@@ -113,13 +113,41 @@ impl PageSnapshots {
     }
 }
 
+fn hex_rgb(c: egui::Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+fn has_full_document_chrome(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    lower.contains("<!doctype")
+        || lower.contains("<html")
+        || lower.contains("body{")
+        || lower.contains("body {")
+}
+
 /// Wrap inline visual markup in the exact same restrictive CSP as Pui's local HTML viewer,
-/// plus subtle dark/light base typography defaults that agent `<style>` rules can override.
+/// matching the active Pui theme palette and avoiding extra body padding around full documents.
 pub fn prepare_visual_html(source: &str, dark: bool) -> String {
-    let (scheme, bg, fg, border) = if dark {
-        ("dark", "#191919", "#e8e8e6", "#323230")
+    let (bg, fg, border) = if dark {
+        ("#191919", "#e8e8e6", "#323230")
     } else {
-        ("light", "#fafaf8", "#262624", "#d7d7d2")
+        ("#fafaf8", "#262624", "#d7d7d2")
+    };
+    prepare_visual_html_colors(source, dark, bg, fg, border)
+}
+
+fn prepare_visual_html_colors(
+    source: &str,
+    dark: bool,
+    bg: &str,
+    fg: &str,
+    border: &str,
+) -> String {
+    let scheme = if dark { "dark" } else { "light" };
+    let body_pad = if has_full_document_chrome(source) {
+        "0"
+    } else {
+        "14px"
     };
     format!(
         concat!(
@@ -128,8 +156,8 @@ pub fn prepare_visual_html(source: &str, dark: bool) -> String {
             "<meta charset=\"utf-8\">",
             "<style>",
             ":root{{color-scheme:{scheme};--pui-bg:{bg};--pui-fg:{fg};--pui-border:{border};}}",
-            "html,body{{margin:0;padding:0;background:{bg};color:{fg};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;line-height:1.45;box-sizing:border-box;}}",
-            "body{{padding:14px;overflow-x:auto;}}",
+            "html,body{{width:100%;margin:0;padding:0;background:{bg};color:{fg};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;line-height:1.45;box-sizing:border-box;}}",
+            "body{{padding:{body_pad};overflow-x:auto;}}",
             "*,*::before,*::after{{box-sizing:border-box;}}",
             "svg{{max-width:100%;height:auto;display:block;}}",
             "::-webkit-scrollbar{{width:10px;height:10px;}}",
@@ -143,6 +171,7 @@ pub fn prepare_visual_html(source: &str, dark: bool) -> String {
         bg = bg,
         fg = fg,
         border = border,
+        body_pad = body_pad,
         source = source,
     )
 }
@@ -171,10 +200,12 @@ fn hash_visual(html: &str, height: Option<u32>) -> u64 {
 }
 
 fn quantize_width(width: f32) -> u32 {
-    // Quantize to 16pt increments so tiny window resizes don't thrash captures.
-    let clamped = width.clamp(220.0, 960.0);
-    ((clamped / 16.0).round() as u32 * 16).max(220)
+    // Capture at exact rounded logical width up to 1400pt so visuals fill 100% of
+    // the card width with zero right-side gap; resize thrash is prevented by RESIZE_SETTLE.
+    width.round().clamp(220.0, 1400.0) as u32
 }
+
+const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(350);
 
 enum VisualEntry {
     Pending,
@@ -217,14 +248,156 @@ struct LiveSession {
 
 /// Close a live page scrolled out of view, or idle (not hovered/focused) this long.
 #[cfg(target_os = "macos")]
-const LIVE_HIDDEN: std::time::Duration = std::time::Duration::from_millis(1500);
+const LIVE_HIDDEN: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(target_os = "macos")]
-const LIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+const LIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkflowCellState {
+    Pending,
+    Running,
+    Done,
+    Error,
+    Stopped,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkflowCell {
+    pub label: String,
+    pub state: WorkflowCellState,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkflowCardSnapshot {
+    pub title: String,
+    pub running: bool,
+    pub failed: bool,
+    pub stopped: bool,
+    pub total_agents: usize,
+    pub done_agents: usize,
+    pub failed_agents: usize,
+    pub total_tokens: u64,
+    pub elapsed_ms: u64,
+    pub cells: Vec<WorkflowCell>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentCardSnapshot {
+    pub id: String,
+    pub title: String,
+    pub is_background: bool,
+    pub running: bool,
+    pub failed: bool,
+    pub stopped: bool,
+    pub model: String,
+    pub tool_uses: usize,
+    pub tokens: u64,
+    pub elapsed_ms: u64,
+    pub preview: Option<String>,
+    pub error: Option<String>,
+}
+
+pub fn format_token_count(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 10_000 {
+        format!("{}k", (tokens + 500) / 1000)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Compact 6×6px agent status micro-grid matching Claude Desktop's workflow progress strip.
+/// Hovering any cell shows that agent's label and status detail.
+pub fn paint_workflow_cell_grid(
+    ui: &mut egui::Ui,
+    cells: &[WorkflowCell],
+    running: bool,
+    max_rows: usize,
+) {
+    let colors = crate::theme::palette(ui.ctx());
+    let cell_size = 6.0_f32;
+    let gap = 2.0_f32;
+    let pitch = cell_size + gap;
+    let avail_w = ui.available_width().max(pitch);
+    let cols = ((avail_w + gap) / pitch).floor().max(1.0) as usize;
+    let max_cells = cols.saturating_mul(max_rows.max(1));
+    let show_ghost = running && cells.len() < max_cells;
+    let visible = cells.len().min(max_cells);
+    let total_drawn = visible + usize::from(show_ghost);
+    if total_drawn == 0 {
+        return;
+    }
+    let rows = total_drawn.div_ceil(cols).min(max_rows.max(1));
+    let grid_w = (total_drawn.min(cols) as f32 * pitch - gap).max(cell_size);
+    let grid_h = (rows as f32 * pitch - gap).max(cell_size);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(grid_w, grid_h), Sense::hover());
+    let pulse = if running {
+        let t = ui.ctx().input(|i| i.time);
+        0.55 + 0.45 * (t * 3.2).sin().abs() as f32
+    } else {
+        1.0
+    };
+    if running {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(120));
+    }
+    let painter = ui.painter();
+    for (idx, cell) in cells.iter().take(visible).enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+        let min = rect.min + Vec2::new(col as f32 * pitch, row as f32 * pitch);
+        let cell_rect = egui::Rect::from_min_size(min, Vec2::splat(cell_size));
+        let fill = match cell.state {
+            WorkflowCellState::Done => colors.green.gamma_multiply(0.85),
+            WorkflowCellState::Running => colors.accent.gamma_multiply(pulse),
+            WorkflowCellState::Error => colors.red,
+            WorkflowCellState::Stopped => colors.dim.gamma_multiply(0.55),
+            WorkflowCellState::Pending => colors.border,
+        };
+        painter.rect_filled(cell_rect, 1.5_f32, fill);
+    }
+    if show_ghost {
+        let idx = visible;
+        let col = idx % cols;
+        let row = idx / cols;
+        let min = rect.min + Vec2::new(col as f32 * pitch, row as f32 * pitch);
+        let cell_rect = egui::Rect::from_min_size(min, Vec2::splat(cell_size));
+        painter.rect_stroke(
+            cell_rect,
+            1.5_f32,
+            Stroke::new(1.0_f32, colors.dim.gamma_multiply(0.45)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(pos) = response.hover_pos() {
+        let local = pos - rect.min;
+        if local.x >= 0.0 && local.y >= 0.0 {
+            let col = (local.x / pitch).floor() as usize;
+            let row = (local.y / pitch).floor() as usize;
+            let idx = row * cols + col;
+            if let Some(cell) = cells.get(idx) {
+                response.on_hover_ui_at_pointer(|ui| {
+                    ui.label(RichText::new(&cell.label).size(11.5).color(colors.text));
+                    if !cell.detail.is_empty() {
+                        ui.label(RichText::new(&cell.detail).size(10.5).color(colors.muted));
+                    }
+                });
+            }
+        }
+    }
+}
 
 pub struct InlineVisualHost {
     cache: HashMap<VisualKey, CachedVisual>,
+    resize_debounce: HashMap<(u64, bool), (u32, std::time::Instant)>,
     page_textures: HashMap<String, (u64, TextureHandle)>,
     pub page_snapshots: PageSnapshots,
+    pub workflow_cards: HashMap<String, WorkflowCardSnapshot>,
+    pub agent_cards: HashMap<String, AgentCardSnapshot>,
     svg_tx: mpsc::Sender<SvgCompleted>,
     svg_rx: mpsc::Receiver<SvgCompleted>,
     svg_pending: usize,
@@ -240,8 +413,11 @@ impl Default for InlineVisualHost {
         let (svg_tx, svg_rx) = mpsc::channel();
         Self {
             cache: HashMap::new(),
+            resize_debounce: HashMap::new(),
             page_textures: HashMap::new(),
             page_snapshots: PageSnapshots::default(),
+            workflow_cards: HashMap::new(),
+            agent_cards: HashMap::new(),
             svg_tx,
             svg_rx,
             svg_pending: 0,
@@ -264,7 +440,25 @@ impl InlineVisualHost {
                     || (!live.focused && !live.hovered && live.last_active.elapsed() > LIVE_IDLE)
             });
             if expired {
-                self.live = None; // Drop closes the offscreen browser.
+                // Keep the last rendered live frame (including scroll position and
+                // interactive state) in cache so retiring the offscreen browser never
+                // jumps the visual back to the top of the page.
+                if let Some(live) = self.live.take()
+                    && let Some(texture) = live.texture
+                {
+                    let key = VisualKey {
+                        content_hash: live.visual.key.content_hash,
+                        width: live.visual.key.width,
+                        dark: live.visual.key.dark,
+                    };
+                    self.cache.insert(
+                        key,
+                        CachedVisual {
+                            entry: VisualEntry::Ready(texture),
+                            used: self.tick,
+                        },
+                    );
+                }
                 changed = true;
             }
             if let Some(live) = &mut self.live {
@@ -364,7 +558,22 @@ impl InlineVisualHost {
                     image,
                     TextureOptions::LINEAR,
                 )),
-                Err(error) => VisualEntry::Failed(error),
+                Err(error) => {
+                    // Never clobber a visual that already has a valid rendered texture
+                    // at another width: simply drop the failed resize entry so the
+                    // existing rendered texture continues displaying cleanly.
+                    let has_ready_fallback = self.cache.iter().any(|(k, v)| {
+                        k.content_hash == key.content_hash
+                            && k.dark == key.dark
+                            && matches!(v.entry, VisualEntry::Ready(_))
+                    });
+                    if has_ready_fallback {
+                        self.cache.remove(&key);
+                        changed = true;
+                        continue;
+                    }
+                    VisualEntry::Failed(error)
+                }
             };
             self.cache.insert(
                 key,
@@ -380,6 +589,8 @@ impl InlineVisualHost {
 
     pub fn release_textures(&mut self) {
         let snapshots = self.page_snapshots.clone();
+        let workflow_cards = std::mem::take(&mut self.workflow_cards);
+        let agent_cards = std::mem::take(&mut self.agent_cards);
         #[cfg(target_os = "macos")]
         {
             self.live = None;
@@ -387,6 +598,8 @@ impl InlineVisualHost {
         }
         *self = Self::default();
         self.page_snapshots = snapshots;
+        self.workflow_cards = workflow_cards;
+        self.agent_cards = agent_cards;
     }
 
     /// Fetch or upload a cached GPU texture for a Browser preview card (`pui_open`).
@@ -413,6 +626,83 @@ impl InlineVisualHost {
         self.page_textures
             .insert(target.to_owned(), (revision, tex.clone()));
         Some(tex)
+    }
+
+    /// Find the closest already-rendered texture for the same visual + theme so
+    /// chat width changes scale smoothly without flashing "Rendering visual…".
+    fn best_ready_texture(
+        &mut self,
+        content_hash: u64,
+        target_width: u32,
+        dark: bool,
+    ) -> Option<(egui::TextureId, Vec2)> {
+        let best_key = self
+            .cache
+            .iter()
+            .filter(|(k, v)| {
+                k.content_hash == content_hash
+                    && k.dark == dark
+                    && matches!(v.entry, VisualEntry::Ready(_))
+            })
+            .min_by_key(|(k, _)| k.width.abs_diff(target_width))
+            .map(|(k, _)| k.clone())?;
+        let entry = self.cache.get_mut(&best_key)?;
+        entry.used = self.tick;
+        match &entry.entry {
+            VisualEntry::Ready(tex) => Some((tex.id(), tex.size_vec2())),
+            _ => None,
+        }
+    }
+
+    fn should_request_width(
+        &mut self,
+        ctx: &egui::Context,
+        content_hash: u64,
+        width: u32,
+        dark: bool,
+        has_fallback: bool,
+    ) -> bool {
+        if !has_fallback {
+            self.resize_debounce.remove(&(content_hash, dark));
+            return true;
+        }
+        let key = VisualKey {
+            content_hash,
+            width,
+            dark,
+        };
+        if self.cache.contains_key(&key) {
+            self.resize_debounce.remove(&(content_hash, dark));
+            return true;
+        }
+        // While dragging a panel splitter (primary button held), scale the existing
+        // texture continuously and wait until dragging stops before re-capturing.
+        if ctx.input(|i| i.pointer.primary_down()) {
+            self.resize_debounce
+                .insert((content_hash, dark), (width, std::time::Instant::now()));
+            ctx.request_repaint_after(RESIZE_SETTLE);
+            return false;
+        }
+        let now = std::time::Instant::now();
+        match self.resize_debounce.get_mut(&(content_hash, dark)) {
+            Some((prev_w, since)) if *prev_w == width => {
+                if now.duration_since(*since) >= RESIZE_SETTLE {
+                    self.resize_debounce.remove(&(content_hash, dark));
+                    true
+                } else {
+                    ctx.request_repaint_after(
+                        RESIZE_SETTLE.saturating_sub(now.duration_since(*since)),
+                    );
+                    false
+                }
+            }
+            _ => {
+                self.resize_debounce
+                    .insert((content_hash, dark), (width, now));
+                ctx.request_repaint_after(RESIZE_SETTLE);
+                false
+            }
+        }
     }
 
     fn request(
@@ -502,7 +792,14 @@ impl InlineVisualHost {
                 width: key.width,
                 dark: key.dark,
             };
-            let html = prepare_visual_html(&visual.html, dark);
+            let palette = crate::theme::palette(ui.ctx());
+            let html = prepare_visual_html_colors(
+                &visual.html,
+                dark,
+                &hex_rgb(palette.surface),
+                &hex_rgb(palette.text),
+                &hex_rgb(palette.border),
+            );
             match self.osr.enqueue(cef_osr::CaptureRequest {
                 key: osr_key,
                 html,
@@ -571,13 +868,21 @@ impl InlineVisualHost {
             && ui.ui_contains_pointer()
             && !egui::Popup::is_any_open(&ctx);
         let (width, height) = (rect.width().round() as i32, rect.height().round() as i32);
-        let current = self
-            .live
-            .as_ref()
-            .is_some_and(|live| live.tool_id == tool_id && live.visual.key == osr_key);
+        let current = self.live.as_ref().is_some_and(|live| {
+            live.tool_id == tool_id
+                && live.visual.key.content_hash == osr_key.content_hash
+                && live.visual.key.dark == dark
+        });
         if inside && !current {
             self.live = None;
-            let html = prepare_visual_html(&visual.html, dark);
+            let palette = crate::theme::palette(&ctx);
+            let html = prepare_visual_html_colors(
+                &visual.html,
+                dark,
+                &hex_rgb(palette.surface),
+                &hex_rgb(palette.text),
+                &hex_rgb(palette.border),
+            );
             let scale = ctx.pixels_per_point().clamp(1.0, 3.0);
             if let Ok(visual) = self
                 .osr
@@ -600,6 +905,10 @@ impl InlineVisualHost {
         let live = self.live.as_mut().filter(|live| live.tool_id == tool_id)?;
         let now = std::time::Instant::now();
         live.last_shown = now;
+        if inside {
+            live.hovered = true;
+            live.last_active = now;
+        }
         live.visual.resize(width, height);
         let focus_id = ui.make_persistent_id(("inline-visual-focus", tool_id));
         let local = |p: egui::Pos2| {
@@ -800,121 +1109,189 @@ impl InlineVisualHost {
         let before = (open, show_source);
         let mut expand = false;
 
-        ui.add_space(6.0);
-        // Header row matching "Made a visual  ⤢  v"
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let header_label = if visual.title.is_empty() {
-                "Made a visual".to_owned()
-            } else {
-                format!("Made a visual · {}", visual.title)
-            };
-            let label_resp = ui
-                .add(
-                    egui::Label::new(RichText::new(header_label).size(12.0).color(colors.muted))
-                        .truncate()
-                        .sense(Sense::click()),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if label_resp.clicked() {
-                open = !open;
-            }
-            if icons::button(ui, Icon::Expand, "Open interactive visual in Browser").clicked() {
-                expand = true;
-            }
-            if icons::button(
-                ui,
-                Icon::Code,
-                if show_source {
-                    "Show rendered visual"
-                } else {
-                    "View HTML source"
-                },
-            )
-            .clicked()
-            {
-                show_source = !show_source;
-                open = true;
-            }
-            let (chev_rect, chev_resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-            icons::chevron(
-                ui,
-                egui::Rect::from_center_size(chev_rect.center(), Vec2::splat(12.0)),
-                open,
-                if chev_resp.hovered() {
-                    colors.text
-                } else {
-                    colors.dim
-                },
-            );
-            if chev_resp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(if open {
-                    "Collapse visual"
-                } else {
-                    "Expand visual"
-                })
-                .clicked()
-            {
-                open = !open;
-            }
-        });
+        ui.add_space(8.0);
+        let card_width = ui.available_width().max(180.0);
+        egui::Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(12)
+            .inner_margin(0)
+            .show(ui, |ui| {
+                let inner_width = (card_width - 2.0).max(160.0);
+                ui.set_width(inner_width);
+                ui.spacing_mut().item_spacing.y = 0.0;
 
-        if open {
-            ui.add_space(4.0);
-            let card_width = ui.available_width().max(180.0);
-            egui::Frame::new()
-                .fill(colors.surface)
-                .stroke(Stroke::new(1.0_f32, colors.border))
-                .corner_radius(10)
-                .inner_margin(if show_source { 10 } else { 0 })
-                .show(ui, |ui| {
-                    ui.set_width((card_width - if show_source { 22.0 } else { 2.0 }).max(160.0));
-                    if show_source {
+                // Integrated Claude-style Artifact/Visual header bar inside the card
+                egui::Frame::new()
+                    .fill(colors.bg.gamma_multiply(0.35))
+                    .corner_radius(egui::CornerRadius {
+                        nw: 11,
+                        ne: 11,
+                        sw: if open { 0 } else { 11 },
+                        se: if open { 0 } else { 11 },
+                    })
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.set_width((inner_width - 24.0).max(120.0));
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("HTML")
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(colors.dim),
-                            );
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            icons::inline(ui, Icon::Spark, colors.accent);
+                            let header_label = if visual.title.is_empty() {
+                                "Made a visual".to_owned()
+                            } else {
+                                format!("Made a visual · {}", visual.title)
+                            };
+                            let max_title_w = (ui.available_width() - 84.0).max(40.0);
+                            let label_resp = ui
+                                .add_sized(
+                                    [max_title_w, 20.0],
+                                    egui::Label::new(
+                                        RichText::new(header_label)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(colors.text),
+                                    )
+                                    .truncate()
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if label_resp.clicked() {
+                                open = !open;
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icons::button(ui, Icon::Copy, "Copy HTML source").clicked() {
-                                    ui.ctx().copy_text(visual.html.clone());
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let (chev_rect, chev_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                                icons::chevron(
+                                    ui,
+                                    egui::Rect::from_center_size(
+                                        chev_rect.center(),
+                                        Vec2::splat(12.0),
+                                    ),
+                                    open,
+                                    if chev_resp.hovered() {
+                                        colors.text
+                                    } else {
+                                        colors.dim
+                                    },
+                                );
+                                if chev_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(if open {
+                                        "Collapse visual"
+                                    } else {
+                                        "Expand visual"
+                                    })
+                                    .clicked()
+                                {
+                                    open = !open;
+                                }
+                                if icons::button(
+                                    ui,
+                                    Icon::Expand,
+                                    "Open interactive visual in Browser",
+                                )
+                                .clicked()
+                                {
+                                    expand = true;
+                                }
+                                if icons::button(
+                                    ui,
+                                    Icon::Code,
+                                    if show_source {
+                                        "Show rendered visual"
+                                    } else {
+                                        "View HTML source"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    show_source = !show_source;
+                                    open = true;
                                 }
                             });
                         });
-                        egui::ScrollArea::both()
-                            .id_salt(("inline-visual-source-scroll", tool_id))
-                            .max_height(320.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(visual.html.trim_end())
-                                            .font(FontId::monospace(11.5))
-                                            .color(colors.code_text),
-                                    )
-                                    .selectable(true),
+                    });
+
+                if open {
+                    let divider_y = ui.cursor().top();
+                    let left = ui.min_rect().left();
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(left, divider_y),
+                            egui::pos2(left + inner_width, divider_y),
+                        ],
+                        Stroke::new(1.0, colors.border),
+                    );
+                    if show_source {
+                        egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                            ui.set_width((inner_width - 24.0).max(120.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("HTML")
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(colors.dim),
                                 );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icons::button(ui, Icon::Copy, "Copy HTML source").clicked() {
+                                        ui.ctx().copy_text(visual.html.clone());
+                                    }
+                                });
                             });
+                            ui.add_space(4.0);
+                            egui::ScrollArea::both()
+                                .id_salt(("inline-visual-source-scroll", tool_id))
+                                .max_height(320.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(visual.html.trim_end())
+                                                .font(FontId::monospace(11.5))
+                                                .color(colors.code_text),
+                                        )
+                                        .selectable(true),
+                                    );
+                                });
+                        });
                     } else {
-                        let inner_width = ui.available_width().max(160.0);
-                        let key = self.request(ui, visual, quantize_width(inner_width), dark);
-                        let entry = self.cache.get(&key).map(|c| match &c.entry {
+                        let q_width = quantize_width(inner_width);
+                        let content_hash = hash_visual(&visual.html, visual.height);
+                        let fallback_ready = self.best_ready_texture(content_hash, q_width, dark);
+                        let key = if self.should_request_width(
+                            ui.ctx(),
+                            content_hash,
+                            q_width,
+                            dark,
+                            fallback_ready.is_some(),
+                        ) {
+                            self.request(ui, visual, q_width, dark)
+                        } else {
+                            VisualKey {
+                                content_hash,
+                                width: q_width,
+                                dark,
+                            }
+                        };
+                        let exact_entry = self.cache.get(&key).map(|c| match &c.entry {
                             VisualEntry::Ready(tex) => (Some((tex.id(), tex.size_vec2())), None),
                             VisualEntry::Failed(err) => (None, Some(err.clone())),
                             VisualEntry::Pending => (None, None),
                         });
-                        match entry {
+                        let resolved = match exact_entry {
+                            Some((Some(tex), _)) => Some((Some(tex), None)),
+                            _ if fallback_ready.is_some() => Some((fallback_ready, None)),
+                            other => other,
+                        };
+                        match resolved {
                             Some((Some((tex_id, tex_size)), _)) => {
                                 let ppp = ui.ctx().pixels_per_point().max(1.0);
                                 let logical = tex_size / ppp;
-                                let scale = (inner_width / logical.x.max(1.0)).min(1.0);
-                                let display = Vec2::new(
-                                    (logical.x * scale).min(inner_width),
-                                    (logical.y * scale).clamp(80.0, 820.0),
-                                );
+                                // Always span 100% of inner_width flush edge-to-edge (no right gap).
+                                let scale = inner_width / logical.x.max(1.0);
+                                let display =
+                                    Vec2::new(inner_width, (logical.y * scale).clamp(80.0, 820.0));
                                 let (rect, _resp) = ui.allocate_exact_size(display, Sense::hover());
                                 #[cfg(target_os = "macos")]
                                 let painted = self.interact(ui, tool_id, visual, &key, dark, rect);
@@ -922,15 +1299,23 @@ impl InlineVisualHost {
                                 let painted = None;
                                 if ui.is_rect_visible(rect) {
                                     egui::Image::new((painted.unwrap_or(tex_id), display))
-                                        .corner_radius(9)
+                                        .corner_radius(egui::CornerRadius {
+                                            nw: 0,
+                                            ne: 0,
+                                            sw: 11,
+                                            se: 11,
+                                        })
                                         .paint_at(ui, rect);
                                 }
                             }
                             Some((None, Some(error))) => {
-                                egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                                egui::Frame::new().inner_margin(14).show(ui, |ui| {
                                     ui.label(RichText::new(error).size(11.5).color(colors.muted));
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
+                                        if ui.button("Retry").clicked() {
+                                            self.cache.remove(&key);
+                                        }
                                         if ui.button("Open in Browser").clicked() {
                                             expand = true;
                                         }
@@ -956,9 +1341,9 @@ impl InlineVisualHost {
                             }
                         }
                     }
-                });
-        }
-        ui.add_space(6.0);
+                }
+            });
+        ui.add_space(8.0);
         if (open, show_source) != before {
             ui.ctx().data_mut(|d| {
                 d.insert_temp(open_id, open);
@@ -1030,6 +1415,43 @@ mod tests {
             snapshots.snapshot("http://127.0.0.1:8765/").unwrap().0,
             rev,
             "cache replacement cannot reuse a texture revision after disposal"
+        );
+    }
+
+    #[test]
+    fn width_resize_keeps_existing_rendered_texture_and_debounces_recapture() {
+        let ctx = egui::Context::default();
+        let mut host = InlineVisualHost::default();
+        let html = "<div>Dashboard</div>";
+        let content_hash = hash_visual(html, Some(300));
+        let tex = ctx.load_texture(
+            "test-visual-832",
+            ColorImage::filled([832, 300], egui::Color32::from_rgb(30, 40, 50)),
+            TextureOptions::LINEAR,
+        );
+        host.cache.insert(
+            VisualKey {
+                content_hash,
+                width: 832,
+                dark: true,
+            },
+            CachedVisual {
+                entry: VisualEntry::Ready(tex.clone()),
+                used: 1,
+            },
+        );
+
+        // Narrowing chat pane to 576pt still finds the 832pt texture immediately
+        // and defers spawning a new capture during resize.
+        assert!(host.best_ready_texture(content_hash, 576, true).is_some());
+        assert!(!host.should_request_width(&ctx, content_hash, 576, true, true));
+        assert!(
+            !host.cache.contains_key(&VisualKey {
+                content_hash,
+                width: 576,
+                dark: true,
+            }),
+            "must not immediately insert a Pending width entry while resizing"
         );
     }
 }

@@ -77,24 +77,21 @@ fn terminal_files_changes_edges_resize_and_escape_without_dispatch() {
             edge
         );
         let start = after.center_top();
+        // One press for the whole drag: a second press would click whatever
+        // control is under the moved pointer.
         for (pos, pressed) in [
-            (start, true),
-            (start - egui::vec2(0.0, 24.0), true),
-            (start - egui::vec2(0.0, 24.0), false),
+            (start, Some(true)),
+            (start - egui::vec2(0.0, 24.0), None),
+            (start - egui::vec2(0.0, 24.0), Some(false)),
         ] {
-            frame(
-                &ctx,
-                &mut app,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-            );
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            events.extend(pressed.map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }));
+            frame(&ctx, &mut app, events);
         }
         let dragged = egui::containers::panel::PanelState::load(&ctx, panel)
             .unwrap()

@@ -79,6 +79,17 @@ struct Editor {
     stale: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::app) struct StagedCommentChip {
+    pub id: u64,
+    pub path: String,
+    pub location: String,
+    pub preview: String,
+    pub full_text: String,
+    pub recorded: bool,
+    pub stale: bool,
+}
+
 #[derive(Default)]
 pub(in crate::app) struct Comments {
     items: Vec<Comment>,
@@ -87,7 +98,9 @@ pub(in crate::app) struct Comments {
     revision: Option<u64>,
     expanded: bool,
     unresolved_only: bool, // window-local presentation; never checkpointed
-    query: String,         // ≤128 Unicode characters, presentation only
+    skip_auto_send: bool,  // false = unresolved notes auto-attach & resolve on main composer send
+    pending_focus_comment: Option<u64>,
+    query: String, // ≤128 Unicode characters, presentation only
     clear_requested: bool,
     delete_requested: Option<u64>,
     recheck_requested: Option<(u64, egui::Id)>,
@@ -123,6 +136,18 @@ impl Comments {
     #[cfg(test)]
     pub(in crate::app) fn test_count(&self) -> usize {
         self.items.len()
+    }
+    pub(in crate::app) fn unresolved_count_for(&self, root: &Path, session: &str) -> usize {
+        let Some(owner) = Owner::new(root, session) else {
+            return 0;
+        };
+        self.items
+            .iter()
+            .filter(|item| item.anchor.owner == owner && !item.resolved)
+            .count()
+    }
+    pub(in crate::app) fn expand_panel(&mut self) {
+        self.expanded = true;
     }
     pub(in crate::app) fn editor_owns_keyboard(&self, ctx: &egui::Context) -> bool {
         self.editor
@@ -370,6 +395,233 @@ impl Comments {
         } else {
             Ok(text)
         }
+    }
+
+    pub(in crate::app) fn enabled_for_send(&self) -> bool {
+        !self.skip_auto_send
+    }
+
+    pub(in crate::app) fn set_enabled_for_send(&mut self, enabled: bool) {
+        self.skip_auto_send = !enabled;
+    }
+
+    pub(in crate::app) fn unresolved_chips(
+        &self,
+        root: &Path,
+        session: &str,
+    ) -> Vec<StagedCommentChip> {
+        self.items
+            .iter()
+            .filter(|item| {
+                !item.resolved
+                    && item.anchor.owner.root == root
+                    && item.anchor.owner.session == session
+            })
+            .map(|item| {
+                let sel = &item.anchor.selection;
+                let line_part = if sel.located
+                    && let Some((first, last)) = sel.new.or(sel.old)
+                {
+                    if first == last {
+                        format!("{first}")
+                    } else {
+                        format!("{first}–{last}")
+                    }
+                } else if sel.rows.0 == sel.rows.1 {
+                    format!("r{}", sel.rows.0)
+                } else {
+                    format!("r{}–{}", sel.rows.0, sel.rows.1)
+                };
+                let location = format!("{}:{line_part}", item.anchor.path);
+                let flat = item.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut chars = flat.chars();
+                let head: String = chars.by_ref().take(64).collect();
+                let preview = if chars.next().is_some() {
+                    format!("{}…", head.trim_end())
+                } else {
+                    head
+                };
+                StagedCommentChip {
+                    id: item.id,
+                    path: item.anchor.path.clone(),
+                    location,
+                    preview,
+                    full_text: item.text.clone(),
+                    recorded: item.anchor.recorded,
+                    stale: item.stale,
+                }
+            })
+            .collect()
+    }
+
+    pub(in crate::app) fn batch_for_owner(
+        &self,
+        root: &Path,
+        session: &str,
+    ) -> Result<(Vec<u64>, String), &'static str> {
+        let mut ids = Vec::new();
+        let mut text = String::new();
+        for item in self.items.iter().filter(|item| {
+            !item.resolved && item.anchor.owner.root == root && item.anchor.owner.session == session
+        }) {
+            let entry = Self::format_note(item);
+            if text.len() + entry.len() > MAX_BATCH {
+                return Err(
+                    "Unresolved batch exceeds 24 KiB. Resolve some notes before sending all at once.",
+                );
+            }
+            ids.push(item.id);
+            text.push_str(&entry);
+        }
+        if ids.is_empty() {
+            Err("No unresolved comments for this repository/session.")
+        } else {
+            Ok((ids, text))
+        }
+    }
+
+    pub(in crate::app) fn resolve_for_owner(
+        &mut self,
+        root: &Path,
+        session: &str,
+        id: u64,
+    ) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| {
+            item.id == id
+                && !item.resolved
+                && item.anchor.owner.root == root
+                && item.anchor.owner.session == session
+        }) else {
+            return false;
+        };
+        item.resolved = true;
+        self.storage_dirty = true;
+        true
+    }
+
+    pub(in crate::app) fn resolve_many(
+        &mut self,
+        root: &Path,
+        session: &str,
+        ids: &[u64],
+    ) -> usize {
+        let mut count = 0;
+        for item in &mut self.items {
+            if !item.resolved
+                && item.anchor.owner.root == root
+                && item.anchor.owner.session == session
+                && ids.contains(&item.id)
+            {
+                item.resolved = true;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.storage_dirty = true;
+        }
+        count
+    }
+
+    pub(in crate::app) fn comment_target(
+        &self,
+        root: &Path,
+        session: &str,
+        id: u64,
+    ) -> Option<(String, bool, PathBuf)> {
+        self.items
+            .iter()
+            .find(|item| {
+                item.id == id
+                    && item.anchor.owner.root == root
+                    && item.anchor.owner.session == session
+            })
+            .map(|item| {
+                (
+                    item.anchor.path.clone(),
+                    item.anchor.recorded,
+                    item.anchor.root.clone(),
+                )
+            })
+    }
+
+    pub(in crate::app) fn prepare_for_comment_jump(
+        &mut self,
+        root: &Path,
+        session: &str,
+        revision: u64,
+        source_root: PathBuf,
+        id: u64,
+    ) {
+        self.bind(root, session, revision);
+        self.source_root = Some(source_root);
+        self.request_focus_comment(id);
+    }
+
+    pub(in crate::app) fn request_focus_comment(&mut self, id: u64) {
+        self.pending_focus_comment = Some(id);
+        self.expanded = true;
+    }
+
+    pub(in crate::app) fn take_pending_focus_comment(&mut self) -> Option<u64> {
+        self.pending_focus_comment.take()
+    }
+
+    pub(in crate::app) fn focus_and_edit_in_document(
+        &mut self,
+        id: u64,
+        ctx: &egui::Context,
+        document: &mut diff_viewer::Document,
+    ) -> bool {
+        self.expanded = true;
+        self.bind_document(&document.0, document.3, &document.2);
+        let _ = self.jump(
+            id,
+            ctx,
+            &document.0,
+            &document.1,
+            document.3,
+            &mut document.2,
+        );
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|ed| ed.editing.is_some() || ed.text.trim().is_empty())
+        {
+            self.editor = None;
+            self.editor_controls = [None; 3];
+        }
+        self.begin_edit(id)
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn test_add_unresolved(
+        &mut self,
+        owner: (&Path, &str),
+        target: (&str, &str, bool),
+        chosen: &str,
+        note_text: &str,
+    ) -> u64 {
+        let (root, session) = owner;
+        let (path, diff, recorded) = target;
+        self.source_root = Some(root.to_path_buf());
+        self.bind(root, session, 1);
+        let nav = diff_viewer::Navigation::new(diff);
+        let range = tests::range(diff, chosen);
+        assert!(self.begin(path, diff, recorded, nav.comment_digest(), range));
+        self.editor.as_mut().unwrap().text = note_text.into();
+        assert!(self.save());
+        self.storage_dirty = false;
+        self.items.last().unwrap().id
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn is_resolved(&self, id: u64) -> Option<bool> {
+        self.items.iter().find(|i| i.id == id).map(|i| i.resolved)
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn editing_comment_id(&self) -> Option<u64> {
+        self.editor.as_ref().and_then(|e| e.editing)
     }
 }
 

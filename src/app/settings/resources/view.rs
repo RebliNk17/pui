@@ -362,7 +362,9 @@ impl Resources {
                                     .count()
                             })
                             .unwrap_or_default();
-                        if nav(ui, title, *icon, self.kind == i, &count.to_string()).clicked() {
+                        let item = nav(ui, title, *icon, self.kind == i, &count.to_string());
+                        crate::app::reveal::mark(ui, title, item.rect.expand(3.0), false);
+                        if item.clicked() {
                             self.kind = i;
                             self.state_filter = 0;
                         }

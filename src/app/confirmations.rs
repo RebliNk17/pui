@@ -117,10 +117,19 @@ pub(super) fn actions(
         } else {
             prompt_ui::Button::Primary
         };
-        if prompt_ui::button(ui, confirm, kind, enabled).clicked() {
+        if prompt_ui::sized_button(ui, confirm, kind, enabled, prompt_ui::ACTION_WIDTH, false)
+            .clicked()
+        {
             choice = Some(Choice::Confirm);
         }
-        let cancel = prompt_ui::button(ui, cancel, prompt_ui::Button::Secondary, true);
+        let cancel = prompt_ui::sized_button(
+            ui,
+            cancel,
+            prompt_ui::Button::Secondary,
+            true,
+            prompt_ui::ACTION_WIDTH,
+            false,
+        );
         if focus_cancel {
             cancel.request_focus();
         }

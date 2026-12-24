@@ -241,3 +241,57 @@ fn clicking_outputs_opens_builtin_changes_and_focused_escape_never_stops_agent()
     assert!(app.inspector_panel && app.state.busy);
     assert!(commands.try_recv().is_err());
 }
+
+#[test]
+fn diff_viewer_ask_in_side_chat_attaches_selected_hunk_and_preserves_main_draft() {
+    let ctx = egui::Context::default();
+    let mut app = files::tests::app(&ctx);
+    app.demo = false;
+    app.connected = true;
+    app.new_chat = false;
+    app.client = Some(rpc::Client::stub());
+    app.state.busy = true;
+    app.state.run_observed = true;
+    app.prefs.hide_sidebar = true;
+    app.draft = "Main composer draft preserved".into();
+    app.ensure_agent();
+
+    let multi_hunk =
+        "@@ -1,2 +1,2 @@ fn one\n-old 1\n+new 1\n@@ -20,2 +20,2 @@ fn two\n-old 2\n+new 2\n";
+    app.open_diff_review(("src/viewer.rs".into(), multi_hunk.into()).into(), false);
+    for _ in 0..3 {
+        files::tests::frame(&ctx, &mut app, vec![]);
+    }
+
+    // Select hunk 1 via Next hunk button
+    let next_hunk = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("diff-next-hunk")))
+        .unwrap();
+    files::tests::click(&ctx, &mut app, next_hunk.center());
+    files::tests::frame(&ctx, &mut app, vec![]);
+
+    // Click "Ask hunk 1 in side chat"
+    let ask_btn = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("diff-ask-side-chat")))
+        .expect("Ask in side chat button rendered in Diff Viewer");
+    files::tests::click(&ctx, &mut app, ask_btn.center());
+    for _ in 0..2 {
+        files::tests::frame(&ctx, &mut app, vec![]);
+    }
+
+    let side = app
+        .docked_side_chat_target()
+        .expect("docked side chat opened from Diff Viewer");
+    assert_eq!(app.draft, "Main composer draft preserved");
+    assert!(!app.context_chips.has_quotes());
+
+    let side_composed = app.agents.parked[&side].context_chips.compose("");
+    assert!(side_composed.contains("src/viewer.rs (hunk 1/2)"));
+    assert!(side_composed.contains("+new 1"));
+    assert!(
+        !side_composed.contains("+new 2"),
+        "only selected hunk 1 attached"
+    );
+    let side_editor = egui::Id::new(("btw-editor", side.as_str()));
+    assert!(ctx.memory(|m| m.has_focus(side_editor) || m.had_focus_last_frame(side_editor)));
+}

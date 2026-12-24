@@ -24,7 +24,14 @@ fn reconcile(state: &mut State, session: Option<&mut Session>, saved: &mut sideb
     RECONCILIATIONS.with(|count| count.set(count.get() + 1));
     // Preferences pin observed legacy names conservatively, not an invitation to
     // regenerate unknown sessions from whatever survives the context projection.
-    if let Some(title) = &saved.initial_title {
+    let generated = state
+        .assigned_title()
+        .filter(|_| state.title.as_ref().is_some_and(|title| title.generated))
+        .map(str::to_owned);
+    if let Some(title) = generated {
+        // The one-time upgrade replaces the placeholder pinned moments earlier.
+        saved.initial_title = Some(title);
+    } else if let Some(title) = &saved.initial_title {
         if state.assigned_title() != Some(title.as_str()) {
             state.title = state
                 .session_file
@@ -33,6 +40,7 @@ fn reconcile(state: &mut State, session: Option<&mut Session>, saved: &mut sideb
                     session_file,
                     title: title.clone(),
                     initial_request: None,
+                    generated: false,
                 });
         }
     } else {
@@ -89,7 +97,7 @@ impl Pui {
         {
             return;
         }
-        let Some(title) = sessions::initial_title(&message.text)
+        let Some(title) = sessions::initial_title(&mentions::plain(&message.text))
             .or_else(|| (!message.images.is_empty()).then(|| "Image attachment".into()))
         else {
             return;

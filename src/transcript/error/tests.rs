@@ -49,7 +49,7 @@ fn continue_stays_right_of_wrapped_error_and_only_clicks_when_enabled() {
                         let button = output
                             .shapes
                             .iter()
-                            .find_map(|shape| label_rect(&shape.shape, "Continue"));
+                            .find_map(|shape| label_rect(&shape.shape, "Retry"));
                         let error = output
                             .shapes
                             .iter()
@@ -146,7 +146,7 @@ fn transcript_only_offers_continue_on_latest_settled_error() {
             output
                 .shapes
                 .iter()
-                .find_map(|shape| label_rect(&shape.shape, "Continue")),
+                .find_map(|shape| label_rect(&shape.shape, "Retry")),
             transcript.action.take(),
         )
     };

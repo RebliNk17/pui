@@ -14,6 +14,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+static RETIRING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Process-wide monotonic RPC request ID counter so reconnects and new clients
+/// never reuse `"pui-1"` / `"pui-2"` and falsely acknowledge lost deliveries.
+static NEXT_RPC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn retiring() -> bool {
+    RETIRING.load(Ordering::Acquire) != 0
+}
+
 pub enum Event {
     Record(Value),
     History(Vec<crate::protocol::Message>),
@@ -32,7 +41,20 @@ enum Control {
     WriteFailed(String),
 }
 
+/// Process-local identity for the current RPC session. Cloning this token never
+/// keeps the client, its channels, or its subprocess alive.
+#[derive(Clone, Default)]
+pub(crate) struct LocalSession(Arc<()>);
+
+impl LocalSession {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 pub struct Client {
+    local_session: Option<LocalSession>,
+    local_pid: Arc<std::sync::atomic::AtomicU32>,
     tx: Sender<Request>,
     control: Sender<Control>,
     pub events: Receiver<Event>,
@@ -49,6 +71,16 @@ pub fn pi_binary() -> PathBuf {
 }
 
 impl Client {
+    pub(crate) fn local_session(&self) -> Option<&LocalSession> {
+        self.local_session
+            .as_ref()
+            .filter(|_| self.worker.as_ref().is_some_and(|w| !w.is_finished()))
+    }
+    /// OS child identity observed by this supervisor. A missing PID is not proof of exit.
+    pub(crate) fn local_pid(&self) -> Option<u32> {
+        let pid = self.local_pid.load(Ordering::Acquire);
+        (pid > 0).then_some(pid)
+    }
     #[cfg(test)]
     pub(crate) fn stub() -> Self {
         Self::stub_with_events().0
@@ -79,6 +111,8 @@ impl Client {
         });
         (
             Self {
+                local_session: Some(LocalSession::default()),
+                local_pid: Default::default(),
                 tx,
                 control,
                 events,
@@ -124,6 +158,8 @@ impl Client {
             ctx.request_repaint();
         });
         Self {
+            local_session: None,
+            local_pid: Default::default(),
             tx,
             control,
             events,
@@ -143,6 +179,8 @@ impl Client {
         let (events_tx, events) = mpsc::channel();
         let cwd = cwd.to_path_buf();
         let session = session.map(Path::to_path_buf);
+        let local_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let worker_pid = local_pid.clone();
         let binary = pi_binary();
         let writer_tx = tx.clone();
         let (control, control_rx) = mpsc::channel();
@@ -150,6 +188,7 @@ impl Client {
         let worker = thread::spawn(move || {
             if let Err(error) = run(
                 &binary,
+                Some(&worker_pid),
                 &launch,
                 &cwd,
                 session.as_deref(),
@@ -166,6 +205,8 @@ impl Client {
             ctx.request_repaint();
         });
         Self {
+            local_session: Some(LocalSession::default()),
+            local_pid,
             tx,
             control,
             events,
@@ -182,12 +223,15 @@ impl Client {
         let (control, control_rx) = mpsc::channel();
         let writer_tx = tx.clone();
         let worker_control = control.clone();
+        let local_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let worker_pid = local_pid.clone();
         let worker = thread::spawn(move || {
             if let Err(error) = run(
                 Path::new(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/fixtures/pi-side-chat.py"
                 )),
+                Some(&worker_pid),
                 &Launch::default(),
                 Path::new(env!("CARGO_MANIFEST_DIR")),
                 None,
@@ -203,6 +247,8 @@ impl Client {
             let _ = events_tx.send(Event::Exited);
         });
         Self {
+            local_session: Some(LocalSession::default()),
+            local_pid,
             tx,
             control,
             events,
@@ -214,16 +260,37 @@ impl Client {
 
     /// Session changes must never join a child/extension shutdown on the UI thread.
     pub fn retire(self) {
-        thread::spawn(move || drop(self));
+        RETIRING.fetch_add(1, Ordering::AcqRel);
+        thread::spawn(move || {
+            struct Finished;
+            impl Drop for Finished {
+                fn drop(&mut self) {
+                    RETIRING.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _finished = Finished;
+            drop(self);
+        });
     }
 
     pub fn send(&mut self, record: Value) -> Result<(), String> {
         self.enqueue(record).map(|_| ())
     }
     pub fn enqueue(&mut self, mut record: Value) -> Result<String, String> {
+        // A reused transport can switch away and back between scheduler ticks.
+        // Invalidate before sending even if the requested switch is later refused.
+        if self.local_session.is_some()
+            && matches!(
+                record["type"].as_str(),
+                Some("switch_session" | "new_session" | "fork" | "set_model" | "cycle_model")
+            )
+        {
+            self.local_session = Some(LocalSession::default());
+        }
         if record["type"] != "extension_ui_response" {
             self.next_id += 1;
-            record["id"] = format!("pui-{}", self.next_id).into();
+            let seq = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+            record["id"] = format!("pui-{seq}").into();
         }
         let id = record["id"].as_str().unwrap_or_default().to_owned();
         #[cfg(test)]
@@ -255,6 +322,14 @@ pub(crate) fn child_path() -> Option<std::ffi::OsString> {
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let mut paths =
         crate::runtime::prepend_bundle_path(&inherited, crate::runtime::active_bundle().as_deref());
+    // Expose this exact app bundle's `pui` CLI (dev dist vs /Applications/Pui.app)
+    // to child processes so `pui mcp ...` works inside Pui without ambiguity.
+    if let Some(macos_dir) = crate::runtime::bundle_macos_dir() {
+        let insert_at = usize::from(crate::runtime::active_bundle().is_some());
+        if !paths.iter().any(|p| p == &macos_dir) {
+            paths.insert(insert_at.min(paths.len()), macos_dir);
+        }
+    }
     // Finder doesn't inherit shell startup files (nvm/Homebrew are often absent).
     if let Some(home) = dirs::home_dir() {
         paths.push(home.join(".local/share/pi-node/current/bin"));
@@ -285,6 +360,9 @@ pub struct Launch {
     pub worker: bool,
     pub task_role: Option<String>,
     pub settings: Value,
+    pub family_notes_dir: Option<PathBuf>,
+    /// Recorded once in a new worker session, so its parent survives without Pui preferences.
+    pub parent_session: Option<PathBuf>,
 }
 
 #[cfg(not(test))]
@@ -311,6 +389,7 @@ fn adapter_path() -> Result<PathBuf, String> {
 #[allow(clippy::too_many_arguments)]
 fn run(
     binary: &Path,
+    observed_pid: Option<&std::sync::atomic::AtomicU32>,
     launch: &Launch,
     cwd: &Path,
     session: Option<&Path>,
@@ -327,12 +406,30 @@ fn run(
     command.arg("--extension").arg(adapter_path()?);
     command.env("PUI_AGENT_CHILD", if launch.worker { "1" } else { "0" });
     command.env("PUI_TASK_ROLE", launch.task_role.as_deref().unwrap_or(""));
+    if let Some(notes_dir) = &launch.family_notes_dir {
+        command.env("PUI_FAMILY_NOTES_DIR", notes_dir);
+    } else {
+        command.env_remove("PUI_FAMILY_NOTES_DIR");
+    }
+    match &launch.parent_session {
+        Some(parent) => command.env("PUI_PARENT_SESSION", parent),
+        None => command.env_remove("PUI_PARENT_SESSION"),
+    };
     if let Some(data) = dirs::data_local_dir() {
         command.env("PUI_CHECKPOINT_DIR", data.join("pui/checkpoints-v1"));
     }
-    if let Some(vars) = crate::runtime::shell_provider_env() {
+    let mut shell_vars: serde_json::Map<String, Value> = crate::runtime::shell_provider_env()
+        .and_then(|raw| serde_json::from_str::<serde_json::Map<String, Value>>(&raw).ok())
+        .unwrap_or_default();
+    for (k, v) in crate::git_env::env_for_path_blocking(cwd) {
+        shell_vars.insert(k, Value::String(v));
+    }
+    if !shell_vars.is_empty() {
         // Withheld from Pi's provider discovery; restored for agent shell commands.
-        command.env("PUI_SHELL_PROVIDER_ENV", vars);
+        command.env(
+            "PUI_SHELL_PROVIDER_ENV",
+            Value::Object(shell_vars).to_string(),
+        );
     } else {
         command.env_remove("PUI_SHELL_PROVIDER_ENV");
     }
@@ -375,6 +472,9 @@ fn run(
             binary.display()
         )
     })?;
+    if let Some(pid) = observed_pid {
+        pid.store(child.id(), Ordering::Release);
+    }
     let stdin = child.stdin.take().ok_or("Missing Pi stdin")?;
     let stdout = child.stdout.take().ok_or("Missing Pi stdout")?;
     let stderr = child.stderr.take().ok_or("Missing Pi stderr")?;
@@ -587,20 +687,20 @@ fn run_cloud(
         crate::remote::cloud::percent_encode_component(&remote_path),
         crate::remote::cloud::percent_encode_component(permission_mode),
     );
-    let mut writer_stream =
-        crate::remote::ws::connect_client(&cfg.host, cfg.port, &query, &cfg.token)
-            .map_err(|e| format!("Could not connect to {} over Tailscale: {e}", cfg.name))?;
-    let mut reader_stream = writer_stream
-        .try_clone()
-        .map_err(|e| format!("Could not clone cloud RPC socket: {e}"))?;
+    let conn =
+        crate::remote::ws::connect_cloud_client(&cfg.host, cfg.port, &query, &cfg.token, cfg.tls)
+            .map_err(|e| {
+            let scheme = if cfg.tls { "HTTPS/WSS" } else { "Tailscale" };
+            format!("Could not connect to {} over {scheme}: {e}", cfg.name)
+        })?;
 
-    let pong_stream = writer_stream.try_clone().ok();
+    let (writer, incoming, ws_handle) = conn.split();
     let reader_events = events.clone();
     let reader_ctx = ctx.clone();
     let reader = thread::spawn(move || {
-        loop {
-            match crate::remote::ws::read_message(&mut reader_stream) {
-                Ok(crate::remote::ws::WsMessage::Text(text)) => {
+        while let Ok(msg) = incoming.recv() {
+            match msg {
+                crate::remote::ws::WsMessage::Text(text) => {
                     if let Ok(record) = serde_json::from_str::<Value>(&text) {
                         if record["type"] == "response"
                             && record["command"] == "get_entries"
@@ -620,13 +720,8 @@ fn run_cloud(
                         reader_ctx.request_repaint();
                     }
                 }
-                Ok(crate::remote::ws::WsMessage::Ping(payload)) => {
-                    if let Some(mut s) = pong_stream.as_ref().and_then(|s| s.try_clone().ok()) {
-                        let _ = crate::remote::ws::write_client_pong(&mut s, &payload);
-                    }
-                }
-                Ok(crate::remote::ws::WsMessage::Pong(_)) => {}
-                Ok(crate::remote::ws::WsMessage::Close) | Err(_) => break,
+                crate::remote::ws::WsMessage::Ping(_) | crate::remote::ws::WsMessage::Pong(_) => {}
+                crate::remote::ws::WsMessage::Close => break,
             }
         }
         let _ = reader_events.send(Event::Exited);
@@ -637,23 +732,20 @@ fn run_cloud(
         match request {
             Request::Shutdown => break,
             Request::Record(record) => {
-                if let Ok(line) = serde_json::to_string(&record) {
-                    if let Err(err) =
-                        crate::remote::ws::write_client_text(&mut writer_stream, &line)
-                    {
-                        let _ = events.send(Event::Error(format!(
-                            "Lost connection to {}: {err}",
-                            cfg.name
-                        )));
-                        break;
-                    }
+                if let Ok(line) = serde_json::to_string(&record)
+                    && let Err(err) = writer.send_text(line)
+                {
+                    let _ = events.send(Event::Error(format!(
+                        "Lost connection to {}: {err}",
+                        cfg.name
+                    )));
+                    break;
                 }
             }
         }
     }
 
-    let _ = crate::remote::ws::write_client_close(&mut writer_stream);
-    let _ = writer_stream.shutdown(std::net::Shutdown::Both);
+    ws_handle.close_and_join();
     let _ = reader.join();
     Ok(())
 }
@@ -698,6 +790,7 @@ else:
         let worker = thread::spawn(move || {
             let result = run(
                 Path::new("python3"),
+                None,
                 &launch,
                 Path::new(env!("CARGO_MANIFEST_DIR")),
                 None,
@@ -711,6 +804,8 @@ else:
             let _ = finished_tx.send(result);
         });
         let client = Client {
+            local_session: Some(LocalSession::default()),
+            local_pid: Default::default(),
             tx,
             control,
             events,
@@ -797,18 +892,20 @@ else:
     fn writer_preserves_large_records_in_order_and_idle_stdin_gets_eof() {
         let (mut client, finished, pid) = fixture_client("echo");
         let payload = "one\u{2028}two\u{2029}three\\\"\n".repeat(8192);
+        let mut ids = Vec::new();
         for sequence in 0..16 {
-            client
+            let id = client
                 .enqueue(json!({"type":"prompt", "sequence":sequence, "message":payload}))
                 .unwrap();
+            ids.push(id);
         }
-        for sequence in 0..16 {
+        for (sequence, expected_id) in ids.into_iter().enumerate() {
             let Event::Record(record) = client.events.recv_timeout(Duration::from_secs(5)).unwrap()
             else {
                 panic!("fixture should echo each record");
             };
             assert_eq!(record["record"]["sequence"], sequence);
-            assert_eq!(record["record"]["id"], format!("pui-{}", sequence + 1));
+            assert_eq!(record["record"]["id"], expected_id);
             assert_eq!(record["record"]["message"], payload);
         }
         // The writer is now blocked in recv, not polling. Shutdown must wake it
@@ -832,11 +929,13 @@ else:
             let (_unused_tx, unused_events) = mpsc::channel();
             let events = std::mem::replace(&mut client.events, unused_events);
             let payload = "x".repeat(128 * 1024);
-            client
-                .enqueue(json!({"type":"prompt", "message":payload}))
-                .unwrap();
-            client.enqueue(json!({"type":"clear_queue"})).unwrap();
-            client.enqueue(json!({"type":"abort"})).unwrap();
+            let ids = [
+                client
+                    .enqueue(json!({"type":"prompt", "message":payload}))
+                    .unwrap(),
+                client.enqueue(json!({"type":"clear_queue"})).unwrap(),
+                client.enqueue(json!({"type":"abort"})).unwrap(),
+            ];
             assert!(drop_with_deadline(client, pid) < Duration::from_secs(2));
             assert!(
                 finished
@@ -851,7 +950,7 @@ else:
                 };
                 assert_eq!(record["type"], "echo");
                 assert_eq!(record["record"]["type"], kind);
-                assert_eq!(record["record"]["id"], format!("pui-{}", index + 1));
+                assert_eq!(record["record"]["id"], ids[index]);
                 if index == 0 {
                     assert_eq!(record["record"]["message"], payload);
                 }
@@ -896,6 +995,7 @@ else:
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/fixtures/pi-rpc.py"
                 )),
+                None,
                 &Launch::default(),
                 Path::new(env!("CARGO_MANIFEST_DIR")),
                 None,
@@ -961,6 +1061,8 @@ else:
         let (_events, rx) = mpsc::channel();
         let (control, _control_rx) = mpsc::channel();
         let client = Client {
+            local_session: Some(LocalSession::default()),
+            local_pid: Default::default(),
             tx,
             control,
             events: rx,
@@ -985,5 +1087,13 @@ else:
             .collect();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0]["text"], "one\u{2028}two\u{2029}three");
+    }
+    #[test]
+    fn enqueue_generates_unique_monotonic_ids_across_separate_clients() {
+        let mut first = Client::stub();
+        let mut second = Client::stub();
+        let id1 = first.enqueue(json!({"type":"get_state"})).unwrap();
+        let id2 = second.enqueue(json!({"type":"get_state"})).unwrap();
+        assert_ne!(id1, id2, "separate clients must never collide on pui-1");
     }
 }

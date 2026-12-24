@@ -41,16 +41,68 @@ const APIS: [(&str, &str); 5] = [
     ("google-vertex", "Google Vertex AI (/v1)"),
 ];
 
-const BUILTIN_KEY_PROVIDERS: [(&str, &str); 6] = [
+const BUILTIN_KEY_PROVIDERS: [(&str, &str); 7] = [
     ("google", "Google Gemini (GEMINI_API_KEY)"),
     ("anthropic", "Anthropic (Claude API Key)"),
     ("openai", "OpenAI"),
     ("openrouter", "OpenRouter"),
+    ("radius", "Radius (RADIUS_API_KEY)"),
     ("deepseek", "DeepSeek"),
     ("xai", "xAI (Grok)"),
 ];
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+// Pi expects USD per million tokens. Zero is its default when no rate is known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EndpointRates {
+    input: f64,
+    output: f64,
+    cache_read: f64,
+    cache_write: f64,
+}
+
+impl EndpointRates {
+    fn positive(value: &Value, multiplier: f64) -> Option<f64> {
+        let rate = value.as_f64()? * multiplier;
+        (rate.is_finite() && rate > 0.0).then_some(rate)
+    }
+
+    fn discovered(item: &Value) -> Self {
+        let rate = |key: &str| {
+            Self::positive(&item[key], 1_000_000.0)
+                .or_else(|| Self::positive(&item["model_info"][key], 1_000_000.0))
+                .unwrap_or_default()
+        };
+        Self {
+            input: rate("input_cost_per_token"),
+            output: rate("output_cost_per_token"),
+            cache_read: rate("cache_read_input_token_cost"),
+            cache_write: rate("cache_creation_input_token_cost"),
+        }
+    }
+
+    fn configured(cost: &Value) -> Self {
+        let rate = |key: &str| Self::positive(&cost[key], 1.0).unwrap_or_default();
+        Self {
+            input: rate("input"),
+            output: rate("output"),
+            cache_read: rate("cacheRead"),
+            cache_write: rate("cacheWrite"),
+        }
+    }
+
+    fn with_fallback(self, previous: Self) -> Self {
+        let rate = |new, old| if new == 0.0 { old } else { new };
+        Self {
+            input: rate(self.input, previous.input),
+            output: rate(self.output, previous.output),
+            cache_read: rate(self.cache_read, previous.cache_read),
+            cache_write: rate(self.cache_write, previous.cache_write),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::app) struct DiscoveredModel {
     pub id: String,
     pub name: String,
@@ -59,9 +111,47 @@ pub(in crate::app) struct DiscoveredModel {
     pub vision: bool,
     pub context_window: u32,
     pub max_tokens: u32,
+    rates: EndpointRates,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+impl DiscoveredModel {
+    fn endpoint_config(&self, api: &str) -> Value {
+        let mut inputs = vec!["text"];
+        if self.vision {
+            inputs.push("image");
+        }
+        let id = self.id.trim();
+        let mut entry = json!({
+            "id": id,
+            "name": if self.name.trim().is_empty() { id } else { self.name.trim() },
+            "reasoning": self.reasoning,
+            "input": inputs,
+            "contextWindow": self.context_window.max(4096),
+            "maxTokens": self.max_tokens.max(1024),
+            "cost": self.rates,
+        });
+        if api == "openai-completions" && is_claude_model_id(id) {
+            entry["compat"] = json!({ "cacheControlFormat": "anthropic" });
+        }
+        entry
+    }
+}
+
+fn is_claude_model_id(model_id: &str) -> bool {
+    let lower: Vec<u8> = model_id
+        .as_bytes()
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .collect();
+    let needle = b"claude";
+    lower.windows(needle.len()).enumerate().any(|(i, window)| {
+        window == needle
+            && (i == 0 || !lower[i - 1].is_ascii_alphabetic())
+            && (i + needle.len() == lower.len() || !lower[i + needle.len()].is_ascii_alphabetic())
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::app) struct CustomProviderSummary {
     pub id: String,
     pub name: String,
@@ -167,9 +257,14 @@ struct EndpointModal {
     manual_model_id: String,
     models: Vec<DiscoveredModel>,
     discovering: bool,
-    discover_rx: Option<Receiver<Result<Vec<DiscoveredModel>, String>>>,
+    discover_rx: Option<Receiver<EndpointDiscovery>>,
     error: Option<String>,
     notice: Option<String>,
+}
+
+struct EndpointDiscovery {
+    base_url: String,
+    result: Result<Vec<DiscoveredModel>, String>,
 }
 
 impl Default for EndpointModal {
@@ -245,6 +340,59 @@ fn settings_json_path() -> Option<PathBuf> {
 
 fn fallbacks_json_path() -> Option<PathBuf> {
     agent_dir().map(|dir| dir.join(super::model_editor::FALLBACKS_FILE))
+}
+
+/// Pi 1.11 `models.json` entries this chat-model editor does not represent.
+fn is_non_chat_model(entry: &Value) -> bool {
+    matches!(entry["type"].as_str(), Some("classifier" | "image"))
+}
+
+/// Keep what the endpoint editor does not show: overrides, headers, per-model compat, and classifier/image models.
+fn keep_unedited_provider_fields(entry: &mut Value, existing: &Value) {
+    for key in [
+        "headers",
+        "modelOverrides",
+        "classifierModelOverrides",
+        "imageModelOverrides",
+    ] {
+        if let Some(value) = existing.get(key).filter(|v| v.is_object()) {
+            entry[key] = value.clone();
+        }
+    }
+    if let (Some(models), Some(old)) = (
+        entry["models"].as_array_mut(),
+        existing["models"].as_array(),
+    ) {
+        let existing_compat: std::collections::HashMap<&str, &serde_json::Map<String, Value>> = old
+            .iter()
+            .filter(|m| !is_non_chat_model(m))
+            .filter_map(|m| {
+                let id = m["id"].as_str()?;
+                let compat = m.get("compat")?.as_object()?;
+                Some((id, compat))
+            })
+            .collect();
+        for model in models.iter_mut() {
+            let Some(id) = model["id"].as_str() else {
+                continue;
+            };
+            let Some(old_compat) = existing_compat.get(id) else {
+                continue;
+            };
+            if old_compat.is_empty() {
+                continue;
+            }
+            if !model.get("compat").is_some_and(Value::is_object) {
+                model["compat"] = json!({});
+            }
+            if let Some(target) = model.get_mut("compat").and_then(Value::as_object_mut) {
+                for (k, v) in *old_compat {
+                    target.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        models.extend(old.iter().filter(|m| is_non_chat_model(m)).cloned());
+    }
 }
 
 fn read_json_object(path: &Path) -> Value {
@@ -854,9 +1002,18 @@ pub(in crate::app) fn parse_discovered_models(data: &Value) -> Vec<DiscoveredMod
             vision,
             context_window,
             max_tokens,
+            rates: EndpointRates::discovered(item),
         });
     }
     models
+}
+
+fn retain_unquoted_endpoint_rates(discovered: &mut [DiscoveredModel], saved: &[DiscoveredModel]) {
+    for model in discovered {
+        if let Some(previous) = saved.iter().find(|saved| saved.id == model.id) {
+            model.rates = model.rates.with_fallback(previous.rates);
+        }
+    }
 }
 
 fn discover_models_from_endpoint(
@@ -1119,7 +1276,7 @@ impl ProvidersManager {
                     let api_key = config["apiKey"].as_str().unwrap_or_default().to_owned();
                     let mut models = Vec::new();
                     if let Some(arr) = config["models"].as_array() {
-                        for m in arr {
+                        for m in arr.iter().filter(|m| !is_non_chat_model(m)) {
                             let Some(mid) = m["id"].as_str() else {
                                 continue;
                             };
@@ -1139,6 +1296,7 @@ impl ProvidersManager {
                                 vision,
                                 context_window,
                                 max_tokens,
+                                rates: EndpointRates::configured(&m["cost"]),
                             });
                         }
                     }
@@ -1371,9 +1529,23 @@ impl ProvidersManager {
         {
             self.endpoint.discover_rx = None;
             self.endpoint.discovering = false;
-            match result {
-                Ok(discovered) => {
+            if result.base_url.trim().trim_end_matches('/')
+                != self.endpoint.base_url.trim().trim_end_matches('/')
+            {
+                self.endpoint.notice = None;
+                self.endpoint.error = Some("Endpoint URL changed; discover models again.".into());
+                return;
+            }
+            match result.result {
+                Ok(mut discovered) => {
                     let count = discovered.len();
+                    if let Some(previous) = self.custom_providers.iter().find(|p| {
+                        self.endpoint.editing_id.as_deref() == Some(p.id.as_str())
+                            && p.base_url.trim_end_matches('/')
+                                == self.endpoint.base_url.trim().trim_end_matches('/')
+                    }) {
+                        retain_unquoted_endpoint_rates(&mut discovered, &previous.models);
+                    }
                     self.endpoint.models = discovered;
                     self.endpoint.error = None;
                     self.endpoint.notice = Some(format!(
@@ -1664,26 +1836,7 @@ impl ProvidersManager {
         };
         let models_json: Vec<Value> = selected_models
             .into_iter()
-            .map(|m| {
-                let mut inputs = vec!["text"];
-                if m.vision {
-                    inputs.push("image");
-                }
-                json!({
-                    "id": m.id.trim(),
-                    "name": if m.name.trim().is_empty() { m.id.trim() } else { m.name.trim() },
-                    "reasoning": m.reasoning,
-                    "input": inputs,
-                    "contextWindow": m.context_window.max(4096),
-                    "maxTokens": m.max_tokens.max(1024),
-                    "cost": {
-                        "input": 0,
-                        "output": 0,
-                        "cacheRead": 0,
-                        "cacheWrite": 0
-                    }
-                })
-            })
+            .map(|m| m.endpoint_config(api))
             .collect();
         let path = models_json_path().ok_or("Cannot resolve ~/.pi/agent/models.json.")?;
         let mut root = read_json_object(&path);
@@ -1691,6 +1844,9 @@ impl ProvidersManager {
             root["$schema"] = json!("https://pi.dev/schemas/models.schema.json");
             root["providers"] = json!({});
         }
+        // Read before a rename removes the old entry, so its settings move along.
+        let source_id = self.endpoint.editing_id.as_ref().unwrap_or(&id);
+        let existing_provider = root["providers"].get(source_id).cloned();
         if let Some(old_id) = &self.endpoint.editing_id {
             if old_id != &id {
                 if let Some(map) = root["providers"].as_object_mut() {
@@ -1698,10 +1854,6 @@ impl ProvidersManager {
                 }
             }
         }
-        let existing_overrides = root["providers"][&id]
-            .get("modelOverrides")
-            .cloned()
-            .filter(|v| v.is_object());
         let mut provider_entry = json!({
             "name": name,
             "baseUrl": base_url,
@@ -1709,8 +1861,8 @@ impl ProvidersManager {
             "apiKey": api_key,
             "models": models_json,
         });
-        if let Some(overrides) = existing_overrides {
-            provider_entry["modelOverrides"] = overrides;
+        if let Some(existing) = &existing_provider {
+            keep_unedited_provider_fields(&mut provider_entry, existing);
         }
         root["providers"][&id] = provider_entry;
         write_json_atomic(&path, &root, false)?;
@@ -2518,6 +2670,7 @@ impl ProvidersManager {
                             || lower.contains("gemini"),
                         context_window: 128_000,
                         max_tokens: 16_384,
+                        rates: EndpointRates::default(),
                     });
                 }
                 self.endpoint.manual_model_id.clear();
@@ -2534,7 +2687,8 @@ impl ProvidersManager {
             self.endpoint.discover_rx = Some(rx);
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(discover_models_from_endpoint(&base_url, &api_key));
+                let result = discover_models_from_endpoint(&base_url, &api_key);
+                let _ = tx.send(EndpointDiscovery { base_url, result });
                 ctx.request_repaint();
             });
         }
@@ -2754,8 +2908,16 @@ impl Pui {
             page::row(
                 ui,
                 "Sign in with subscription",
-                "Claude Pro/Max, ChatGPT Plus/Pro, or Google Antigravity via OAuth.",
+                "Claude Pro/Max, ChatGPT Plus/Pro, Google AI Ultra, Antigravity, or Radius via OAuth.",
                 |ui| {
+                    if ui.button("Radius…").clicked() {
+                        self.settings_view.providers.add_account(ui.ctx(), "radius");
+                    }
+                    if ui.button("AI Ultra…").clicked() {
+                        self.settings_view
+                            .providers
+                            .add_account(ui.ctx(), "google-ai-ultra");
+                    }
                     if ui.button("Antigravity…").clicked() {
                         self.settings_view
                             .providers
@@ -2824,7 +2986,7 @@ impl Pui {
             page::row(
                 ui,
                 "Terminal sign-in (All Pi providers)",
-                "Claude, ChatGPT and Antigravity sign in under Accounts. For other OAuth providers (GitHub Copilot, Radius), run Pi's interactive /login in your terminal.",
+                "Claude, ChatGPT, Google AI Ultra, Antigravity, Radius and Copilot sign in under Accounts. For other interactive providers, run Pi's /login in your terminal.",
                 |ui| {
                     let command = if crate::runtime::active_bundle().is_some() {
                         format!(
@@ -2854,6 +3016,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn endpoint_save_keeps_overrides_headers_and_non_chat_models() {
+        let existing = json!({
+            "headers": {"x-team": "a"},
+            "modelOverrides": {"chat": {"name": "Chat"}},
+            "classifierModelOverrides": {"guard": {"name": "Guard"}},
+            "imageModelOverrides": {"paint": {"name": "Paint"}},
+            "models": [
+                {"id": "removed-chat"},
+                {"id": "guard", "type": "classifier", "api": "openai-decisions"},
+                {"id": "paint", "type": "image", "api": "openrouter-images"},
+            ],
+        });
+        let mut entry = json!({"name": "New", "models": [{"id": "chat"}]});
+        keep_unedited_provider_fields(&mut entry, &existing);
+        for key in [
+            "headers",
+            "modelOverrides",
+            "classifierModelOverrides",
+            "imageModelOverrides",
+        ] {
+            assert_eq!(entry[key], existing[key]);
+        }
+        assert_eq!(
+            entry["models"],
+            json!([{"id": "chat"}, existing["models"][1], existing["models"][2]])
+        );
+        assert_eq!(entry["name"], "New");
+    }
+    #[test]
     fn parses_openai_and_ollama_model_discovery_payloads() {
         let payload = json!({
             "object": "list",
@@ -2880,6 +3071,111 @@ mod tests {
         assert!(!models[0].reasoning);
         assert!(models[1].reasoning);
         assert!(models[2].vision);
+    }
+
+    #[test]
+    fn endpoint_discovery_saves_usd_per_million_and_preserves_unquoted_rates() {
+        let mut discovered = parse_discovered_models(&json!({"data": [
+            {"id":"priced", "input_cost_per_token":0.000004, "output_cost_per_token":-1,
+             "model_info":{"output_cost_per_token":0.00002}, "cache_creation_input_token_cost":null},
+            {"id":"unknown", "input_cost_per_token":"0.000004", "output_cost_per_token":1e308},
+        ]}));
+        let saved = DiscoveredModel {
+            id: "priced".into(),
+            rates: EndpointRates::configured(&json!({"input":6, "output":12, "cacheRead":0.2})),
+            ..Default::default()
+        };
+        retain_unquoted_endpoint_rates(&mut discovered, &[saved]);
+        assert_eq!(
+            discovered[0].endpoint_config("openai-completions")["cost"],
+            json!({"input":4.0,"output":20.0,"cacheRead":0.2,"cacheWrite":0.0})
+        );
+        assert_eq!(discovered[1].rates, EndpointRates::default());
+    }
+
+    #[test]
+    fn defaults_anthropic_cache_control_for_claude_models_on_openai_completions() {
+        for id in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "haip-claude",
+            "anthropic/claude-3-7-sonnet",
+            "Claude-3.5-Sonnet",
+        ] {
+            let model = DiscoveredModel {
+                id: id.into(),
+                ..Default::default()
+            };
+            let openai_cfg = model.endpoint_config("openai-completions");
+            assert_eq!(
+                openai_cfg["compat"]["cacheControlFormat"],
+                json!("anthropic"),
+                "expected anthropic cacheControlFormat for {id}"
+            );
+            let anthropic_cfg = model.endpoint_config("anthropic-messages");
+            assert!(
+                anthropic_cfg.get("compat").is_none(),
+                "did not expect compat for {id} on anthropic-messages"
+            );
+        }
+
+        for id in ["gpt-5", "gemini-2.5-pro", "llama3.1", "claudette"] {
+            let model = DiscoveredModel {
+                id: id.into(),
+                ..Default::default()
+            };
+            assert!(
+                model
+                    .endpoint_config("openai-completions")
+                    .get("compat")
+                    .is_none(),
+                "did not expect compat for non-Claude model {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_save_preserves_existing_model_compat_fields_alongside_claude_default() {
+        let existing = json!({
+            "models": [
+                {
+                    "id": "claude-sonnet-5-6",
+                    "compat": { "supportsDeveloperRole": false, "maxTokensField": "max_tokens" }
+                },
+                {
+                    "id": "gpt-5",
+                    "compat": { "supportsStore": false }
+                }
+            ]
+        });
+        let claude = DiscoveredModel {
+            id: "claude-sonnet-5-6".into(),
+            ..Default::default()
+        };
+        let gpt = DiscoveredModel {
+            id: "gpt-5".into(),
+            ..Default::default()
+        };
+        let mut entry = json!({
+            "api": "openai-completions",
+            "models": [
+                claude.endpoint_config("openai-completions"),
+                gpt.endpoint_config("openai-completions"),
+            ]
+        });
+        keep_unedited_provider_fields(&mut entry, &existing);
+        assert_eq!(
+            entry["models"][0]["compat"],
+            json!({
+                "cacheControlFormat": "anthropic",
+                "supportsDeveloperRole": false,
+                "maxTokensField": "max_tokens",
+            })
+        );
+        assert_eq!(
+            entry["models"][1]["compat"],
+            json!({ "supportsStore": false })
+        );
     }
 
     #[test]

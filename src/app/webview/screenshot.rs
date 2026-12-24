@@ -5,7 +5,7 @@ use std::sync::Arc;
 mod pixels;
 mod transport;
 mod ui;
-use pixels::{Edits, Frozen, Tool};
+use pixels::{AnnotationColor, Edits, Frozen, Tool};
 pub(super) use transport::State;
 #[cfg(target_os = "macos")]
 pub(super) use transport::{Command, Reply, Ticket, decode};
@@ -41,6 +41,8 @@ pub(super) struct Editor {
     edits: Option<Edits>,
     history: Vec<Edits>,
     tool: Tool,
+    color: AnnotationColor,
+    callout_label: String,
     drag: Option<[u32; 2]>,
     render_rx: Option<mpsc::Receiver<Result<Review, String>>>,
     error: Option<String>,
@@ -63,6 +65,8 @@ impl Editor {
             edits: None,
             history: Vec::new(),
             tool: Tool::Crop,
+            color: AnnotationColor::default(),
+            callout_label: String::new(),
             drag: None,
             render_rx: None,
             error: None,
@@ -161,12 +165,17 @@ impl Editor {
     fn edit(&mut self, tool: Tool, from: [u32; 2], to: [u32; 2]) {
         if let (Some(frozen), Some(edits)) = (&self.frozen, &mut self.edits) {
             let previous = edits.clone();
-            if edits.apply(
+            if edits.apply_with(
                 tool,
+                self.color,
+                &self.callout_label,
                 from,
                 to,
                 [frozen.pixels.width(), frozen.pixels.height()],
             ) {
+                if tool == Tool::Callout {
+                    self.callout_label.clear();
+                }
                 if self.history.len() == 32 {
                     self.history.remove(0);
                 }

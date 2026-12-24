@@ -161,6 +161,308 @@ pub(in crate::app) fn label_button(
     response
 }
 
+/// Quiet fixed-height pill control for the Browser dev-server & auto-verify header.
+pub(in crate::app) fn pill_button(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    label: &str,
+    tip: &str,
+    active: bool,
+    status_dot: Option<Color32>,
+    max_width: f32,
+) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let font = FontId::proportional(11.0);
+    let text_color = if !ui.is_enabled() {
+        colors.dim.gamma_multiply(0.55)
+    } else if active {
+        colors.accent
+    } else {
+        colors.text
+    };
+    let dot_w = if status_dot.is_some() { 11.0 } else { 0.0 };
+    let icon_w = if icon.is_some() { 15.0 } else { 0.0 };
+    let pad_x = 14.0;
+    let label_budget = (max_width - dot_w - icon_w - pad_x).max(0.0);
+    let galley = if !label.is_empty() && label_budget >= 16.0 {
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, text_color);
+        job.wrap.max_width = label_budget;
+        job.wrap.max_rows = 1;
+        Some(ui.painter().layout_job(job))
+    } else {
+        None
+    };
+    let text_w = galley.as_ref().map_or(0.0, |g| g.size().x);
+    let width = if galley.is_none() && icon.is_some() && status_dot.is_none() {
+        26.0
+    } else {
+        (pad_x + dot_w + icon_w + text_w).clamp(26.0, max_width.max(26.0))
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+    let hovered = response.hovered() && ui.is_enabled();
+    let fill = if active {
+        colors.accent_bg
+    } else if hovered {
+        colors.hover
+    } else {
+        colors.surface
+    };
+    let stroke_color = if active {
+        colors.accent.gamma_multiply(0.65)
+    } else {
+        colors.border
+    };
+    ui.painter().rect_filled(rect, 6, fill);
+    ui.painter().rect_stroke(
+        rect,
+        6,
+        Stroke::new(1.0, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut cursor_x = rect.left() + 7.0;
+    if let Some(dot_color) = status_dot {
+        ui.painter()
+            .circle_filled(egui::pos2(cursor_x + 3.0, rect.center().y), 3.2, dot_color);
+        cursor_x += dot_w;
+    }
+    if let Some(ic) = icon {
+        let icon_rect = if galley.is_none() && status_dot.is_none() {
+            egui::Rect::from_center_size(rect.center(), Vec2::splat(14.0))
+        } else {
+            egui::Rect::from_center_size(
+                egui::pos2(cursor_x + 6.0, rect.center().y),
+                Vec2::splat(13.0),
+            )
+        };
+        icons::draw(
+            ui,
+            icon_rect,
+            ic,
+            if !ui.is_enabled() {
+                colors.dim.gamma_multiply(0.5)
+            } else if active {
+                colors.accent
+            } else {
+                colors.muted
+            },
+        );
+        cursor_x += icon_w;
+    }
+    if let Some(galley) = galley {
+        ui.painter().galley(
+            egui::pos2(cursor_x, rect.center().y - galley.size().y / 2.0),
+            galley,
+            text_color,
+        );
+    }
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(egui::Id::new(("browser-control", tip)), rect);
+    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
+    response
+        .on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Quiet, fixed-height `Tools ▾` trigger button for the Browser navigation row.
+pub(in crate::app) fn tools_button_width(has_dot: bool, compact: bool) -> f32 {
+    if compact {
+        if has_dot { 36.0 } else { 28.0 }
+    } else if has_dot {
+        68.0
+    } else {
+        58.0
+    }
+}
+
+pub(in crate::app) fn tools_button(
+    ui: &mut egui::Ui,
+    tip: &str,
+    open: bool,
+    accent_dot: Option<Color32>,
+    compact: bool,
+) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let width = tools_button_width(accent_dot.is_some(), compact);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let hovered = response.hovered() && ui.is_enabled();
+    let box_rect = rect.shrink(1.0);
+    ui.painter().rect_filled(
+        box_rect,
+        6,
+        if open {
+            colors.bg
+        } else if hovered {
+            colors.hover
+        } else {
+            colors.surface
+        },
+    );
+    ui.painter().rect_stroke(
+        box_rect,
+        6,
+        Stroke::new(
+            1.0,
+            if open {
+                colors.accent.gamma_multiply(0.55)
+            } else {
+                colors.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let content_color = if !ui.is_enabled() {
+        colors.dim.gamma_multiply(0.5)
+    } else if open || hovered {
+        colors.text
+    } else {
+        colors.muted
+    };
+    if compact {
+        if let Some(dot) = accent_dot {
+            ui.painter()
+                .circle_filled(egui::pos2(rect.left() + 8.5, rect.center().y), 2.8, dot);
+            icons::draw(
+                ui,
+                egui::Rect::from_center_size(
+                    egui::pos2(rect.right() - 12.0, rect.center().y),
+                    Vec2::splat(14.0),
+                ),
+                Icon::Sliders,
+                content_color,
+            );
+        } else {
+            icons::draw(ui, rect, Icon::Sliders, content_color);
+        }
+    } else {
+        let mut cursor_x = rect.left() + 8.0;
+        if let Some(dot) = accent_dot {
+            ui.painter()
+                .circle_filled(egui::pos2(cursor_x + 2.5, rect.center().y), 2.8, dot);
+            cursor_x += 9.5;
+        }
+        let galley = ui.painter().layout_no_wrap(
+            "Tools".to_owned(),
+            FontId::proportional(11.5),
+            content_color,
+        );
+        ui.painter().galley(
+            egui::pos2(cursor_x, rect.center().y - galley.size().y / 2.0),
+            galley,
+            content_color,
+        );
+        let chevron_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 10.5, rect.center().y + 0.5),
+            Vec2::splat(10.0),
+        );
+        icons::chevron(ui, chevron_rect, true, content_color);
+    }
+    #[cfg(test)]
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(egui::Id::new(("browser-control", tip)), rect));
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
+    response
+        .on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Quiet Mac segmented `Files | Changes (N)` toggle for the unified viewer header.
+pub(in crate::app) fn segmented_toggle(
+    ui: &mut egui::Ui,
+    changes_active: bool,
+    changes_count: usize,
+) -> Option<bool> {
+    let colors = theme::palette(ui.ctx());
+    let changes_label = if changes_count > 0 {
+        format!("Changes ({changes_count})")
+    } else {
+        "Changes".to_owned()
+    };
+    let mut clicked = None;
+    egui::Frame::new()
+        .fill(colors.hover.gamma_multiply(0.45))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (is_changes, label, key, tip) in [
+                    (false, "Files", "Files", "Browse workspace files"),
+                    (
+                        true,
+                        changes_label.as_str(),
+                        "Changes",
+                        "View Git and recorded changes",
+                    ),
+                ] {
+                    let active = changes_active == is_changes;
+                    let font = FontId::proportional(11.5);
+                    let text_color = if active { colors.text } else { colors.muted };
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(label.to_owned(), font, text_color);
+                    let width = (galley.size().x + 16.0).max(46.0);
+                    let (rect, response) =
+                        ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+                    let hovered = response.hovered();
+                    if active {
+                        ui.painter().rect_filled(rect, 5, colors.bg);
+                        ui.painter().rect_stroke(
+                            rect,
+                            5,
+                            Stroke::new(1.0, colors.border),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if hovered {
+                        ui.painter().rect_filled(rect, 5, colors.hover);
+                    }
+                    let final_color = if active || hovered {
+                        colors.text
+                    } else {
+                        colors.muted
+                    };
+                    let galley = ui.painter().layout_no_wrap(
+                        label.to_owned(),
+                        FontId::proportional(11.5),
+                        final_color,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(
+                            rect.center().x - galley.size().x / 2.0,
+                            rect.center().y - galley.size().y / 2.0,
+                        ),
+                        galley,
+                        final_color,
+                    );
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(egui::Id::new(("browser-control", key)), rect);
+                    });
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            active,
+                            key,
+                        )
+                    });
+                    if response
+                        .on_hover_text(tip)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        clicked = Some(is_changes);
+                    }
+                }
+            });
+        });
+    clicked
+}
+
 pub(in crate::app) fn divider(ui: &mut egui::Ui) {
     let colors = theme::palette(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 24.0), Sense::hover());
@@ -171,6 +473,35 @@ pub(in crate::app) fn divider(ui: &mut egui::Ui) {
         ],
         Stroke::new(1.0, colors.border),
     );
+}
+
+/// Quiet accent status badge shown in the Browser toolbar while an agent
+/// browser automation command is actively in flight.
+pub(super) fn agent_activity_indicator(ui: &mut egui::Ui, label: &str) {
+    let colors = theme::palette(ui.ctx());
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), FontId::proportional(11.0), colors.accent);
+    let width = galley.size().x + 26.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+    ui.painter().rect_filled(rect, 6, colors.accent_bg);
+    ui.painter().rect_stroke(
+        rect,
+        6,
+        Stroke::new(1.0_f32, colors.accent.gamma_multiply(0.35)),
+        egui::StrokeKind::Inside,
+    );
+    let dot_center = egui::pos2(rect.left() + 10.0, rect.center().y);
+    theme::status::indicator(ui, dot_center, label, colors.accent, 3.0);
+    let text_pos = egui::pos2(rect.left() + 18.0, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(text_pos, galley, colors.accent);
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new("browser-agent-activity"),
+            (label.to_owned(), rect),
+        );
+    });
 }
 
 pub(in crate::app) fn tab(

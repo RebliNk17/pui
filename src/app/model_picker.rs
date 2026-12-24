@@ -7,7 +7,12 @@ mod tests;
 
 pub(super) fn model_label(state: &State) -> String {
     if state.model.is_empty() && !state.model_hint.is_empty() {
-        return format!("{} · recent", state.model_hint);
+        // Hints cached by older versions start with the raw model ID.
+        let (name, rest) = state.model_hint.split_once(" · ").map_or(
+            (state.model_hint.as_str(), String::new()),
+            |(name, rest)| (name, format!(" · {rest}")),
+        );
+        return format!("{}{rest} · recent", crate::model_names::display(name, name));
     }
     let current = state
         .models
@@ -33,6 +38,11 @@ pub(super) fn model_label(state: &State) -> String {
         .collect::<std::collections::BTreeSet<_>>()
         .len()
         > 1;
+    let name = if state.model.is_empty() {
+        name.to_owned()
+    } else {
+        crate::model_names::display(name, &state.model)
+    };
     if ambiguous && !state.provider.is_empty() {
         // Several accounts offer the same model; name the account (`anthropic · Work`).
         format!(
@@ -40,7 +50,7 @@ pub(super) fn model_label(state: &State) -> String {
             crate::accounts::display_provider(&state.provider)
         )
     } else {
-        name.into()
+        name
     }
 }
 
@@ -192,14 +202,6 @@ fn menu_row(
     if selected || response.hovered() || response.has_focus() {
         ui.painter().rect_filled(response.rect, 5, colors.hover);
     }
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            response.rect.shrink(0.5),
-            5,
-            Stroke::new(1.0, colors.accent),
-            egui::StrokeKind::Inside,
-        );
-    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -213,6 +215,15 @@ fn menu_row(
     } else {
         egui::CursorIcon::NotAllowed
     })
+}
+
+/// A gateway has no logo of its own; the model's maker is more useful.
+pub(super) fn logo<'a>(provider: &'a str, model: &'a str) -> &'a str {
+    if model.is_empty() || icons::has_provider_logo(provider) || !icons::has_provider_logo(model) {
+        provider
+    } else {
+        model
+    }
 }
 
 fn price(value: f64) -> String {
@@ -335,17 +346,17 @@ pub(super) fn model_list(
     });
     notes(ui);
     let query = state.query.to_lowercase();
-    let filtered = list
+    let mut filtered = list
         .models
         .iter()
         .copied()
         .filter(|m| {
             (state.provider.is_empty() || m.provider == state.provider)
-                && format!("{} {} {}", m.id, m.name, m.provider)
-                    .to_lowercase()
-                    .contains(&query)
+                && crate::model_names::matches(m, &query)
         })
         .collect::<Vec<_>>();
+    // Pi 1.9.0+ ranked models: lower `rank` sorts first (unset = 0); stable sort preserves provider order on ties.
+    filtered.sort_by_key(|m| m.rank.unwrap_or(0));
     // The Automatic row is a real entry: searchable only when the query is empty.
     let automatic = list
         .automatic
@@ -443,17 +454,20 @@ pub(super) fn model_list(
             let model = filtered[index - offset];
             let selected = list.selected == Some((model.provider.as_str(), model.id.as_str()))
                 && !automatic.is_some_and(|(_, _, s)| s);
-            let name = if model.name.is_empty() {
-                &model.id
-            } else {
-                &model.name
-            };
+            let name = &crate::model_names::display(&model.name, &model.id);
             let prices = format!("{} / {}", price(model.input_cost), price(model.output_cost));
-            let metadata = format!(
-                "{} context · {}",
-                crate::context::number(model.context_window as f64),
-                crate::accounts::display_provider(&model.provider)
-            );
+            let metadata = match model.label.as_deref().filter(|l| !l.is_empty()) {
+                Some(label) => format!(
+                    "{} context · {} · {label}",
+                    crate::context::number(model.context_window as f64),
+                    crate::accounts::display_provider(&model.provider)
+                ),
+                None => format!(
+                    "{} context · {}",
+                    crate::context::number(model.context_window as f64),
+                    crate::accounts::display_provider(&model.provider)
+                ),
+            };
             let response = menu_row(
                 ui,
                 ids[index],
@@ -476,7 +490,7 @@ pub(super) fn model_list(
                     egui::pos2(rect.left() + 14.0, rect.center().y),
                     Vec2::splat(14.0),
                 ),
-                &model.provider,
+                logo(&model.provider, &model.id),
             );
             paint_text(
                 ui,
@@ -521,7 +535,8 @@ pub(super) fn model_list(
             }
             if response
                 .on_hover_text(format!(
-                    "{name}\n{metadata}\n{prices} input / output per 1 million tokens"
+                    "{name}\n{}\n{metadata}\n{prices} input / output per 1 million tokens",
+                    model.id
                 ))
                 .clicked()
                 && list.enabled
@@ -629,7 +644,39 @@ impl Pui {
                 return;
             }
         }
+        self.model_default_pending = Some((self.agents.active.clone(), record.clone()));
         self.send(record);
+    }
+
+    /// Pi's RPC `set_model`/`set_thinking_level` no longer persist defaults,
+    /// so a confirmed picker choice becomes the default for new chats here.
+    pub(super) fn remember_model_default(&mut self, command: &str, success: bool) {
+        let Some((agent, request)) = self.model_default_pending.take() else {
+            return;
+        };
+        if !success || agent != self.agents.active || request["type"] != command {
+            if request["type"] != command {
+                self.model_default_pending = Some((agent, request));
+            }
+            return;
+        }
+        if self.demo || cfg!(test) {
+            return;
+        }
+        let result = match command {
+            "set_model" if !self.state.provider.is_empty() && !self.state.model.is_empty() => {
+                catalog::write_defaults(Some((&self.state.provider, &self.state.model)), None)
+            }
+            "set_thinking_level" => match request["level"].as_str() {
+                Some(level) => catalog::write_defaults(None, Some(level)),
+                None => return,
+            },
+            _ => return,
+        };
+        match result {
+            Ok(()) => self.catalog.defaults = catalog::read_defaults(),
+            Err(error) => self.state.notice = Some(format!("Could not save default: {error}")),
+        }
     }
 
     pub(super) fn close_model_popovers(&mut self) {
@@ -674,19 +721,22 @@ impl Pui {
         open: bool,
     ) -> egui::Response {
         let colors = theme::palette(ui.ctx());
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
         let response = ui.interact(rect, composer_text::widget_id(ui.ctx(), id), Sense::click());
         if open || response.hovered() || response.has_focus() {
             ui.painter().rect_filled(rect, 5, colors.hover);
         }
-        let mut text = rect.shrink2(egui::vec2(4.0, 0.0));
+        let icon_center = if width <= super::composer_toolbar::ICON_CHIP {
+            rect.center()
+        } else {
+            rect.left_center() + egui::vec2(super::composer_toolbar::ICON_CENTER, 0.0)
+        };
+        let mut text = rect.shrink2(egui::vec2(6.0, 0.0));
         if let Some(icon) = icon {
-            icons::draw(
+            icons::draw_fitted(
                 ui,
-                egui::Rect::from_center_size(
-                    rect.left_center() + egui::vec2(10.0, 0.0),
-                    Vec2::splat(14.0),
-                ),
+                icon_center,
+                super::composer_toolbar::ICON,
                 icon,
                 if self.ultracode {
                     colors.accent
@@ -694,47 +744,34 @@ impl Pui {
                     colors.muted
                 },
             );
-            text.min.x += 18.0;
+            text.min.x = rect.left() + super::composer_toolbar::LABEL_START;
         } else {
-            let hint = if !self.state.provider.is_empty() {
-                self.state.provider.as_str()
-            } else {
-                self.state.model.as_str()
-            };
-            if icons::has_provider_logo(hint) {
+            let hint = self.model_logo();
+            if width <= super::composer_toolbar::ICON_CHIP || icons::has_provider_logo(hint) {
                 icons::draw_provider(
                     ui,
                     egui::Rect::from_center_size(
-                        rect.left_center() + egui::vec2(10.0, 0.0),
-                        Vec2::splat(14.0),
+                        icon_center,
+                        Vec2::splat(super::composer_toolbar::ICON),
                     ),
                     hint,
                 );
-                text.min.x += 18.0;
+                text.min.x = rect.left() + super::composer_toolbar::LABEL_START;
             }
         }
-        text.max.x -= 14.0;
         // Icon-only chips (narrow composer) keep the label for accessibility
         // and the tooltip, but have no room to paint it.
         if text.width() >= 8.0 {
-            paint_text(ui, label, text, 11.0, colors.muted);
-        }
-        icons::chevron(
-            ui,
-            egui::Rect::from_center_size(
-                rect.right_center() - egui::vec2(8.0, 0.0),
-                Vec2::splat(10.0),
-            ),
-            false,
-            colors.dim,
-        );
-        if response.has_focus() {
-            ui.painter().rect_stroke(
-                rect,
-                5,
-                Stroke::new(1.0, colors.accent),
-                egui::StrokeKind::Inside,
+            super::composer_toolbar::row_text(
+                ui,
+                label,
+                text,
+                FontId::proportional(super::composer_toolbar::TEXT),
+                colors.muted,
             );
+        }
+        if response.has_focus() {
+            ui.painter().rect_filled(rect, 5, colors.hover);
         }
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
@@ -755,9 +792,7 @@ impl Pui {
 
     #[cfg(test)]
     pub(super) fn model_button(&mut self, ui: &mut egui::Ui) {
-        let effort_width = self.effort_chip_width(ui);
-        let (natural, min) = self.model_chip_widths(ui);
-        let width = natural.min((ui.available_width() - effort_width - 170.0).max(min));
+        let width = self.model_chip_width(ui);
         self.model_button_sized(ui, width);
     }
 
@@ -803,7 +838,7 @@ impl Pui {
     pub(super) fn effort_button_sized(&mut self, ui: &mut egui::Ui, compact: bool) {
         let label = thinking_label(&self.state.thinking);
         let width = if compact {
-            super::composer_toolbar::EFFORT_COMPACT
+            super::composer_toolbar::ICON_CHIP
         } else {
             self.effort_chip_width(ui)
         };
@@ -1008,9 +1043,12 @@ impl Pui {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&self.state.model_name)
-                                        .size(10.0)
-                                        .color(colors.dim),
+                                    RichText::new(crate::model_names::display(
+                                        &self.state.model_name,
+                                        &self.state.model,
+                                    ))
+                                    .size(10.0)
+                                    .color(colors.dim),
                                 )
                                 .truncate(),
                             );

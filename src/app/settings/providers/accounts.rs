@@ -9,10 +9,13 @@ use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// Families offered by "Add account", with Pi provider IDs.
-pub(super) const SUBSCRIPTIONS: [(&str, &str); 3] = [
+pub(super) const SUBSCRIPTIONS: [(&str, &str); 6] = [
     ("anthropic", "Claude Pro/Max"),
     ("openai-codex", "ChatGPT Plus/Pro"),
+    ("google-ai-ultra", "Google AI Ultra"),
     ("antigravity", "Google Antigravity"),
+    ("radius", "Radius"),
+    ("github-copilot", "GitHub Copilot"),
 ];
 
 pub(super) fn family_name(base: &str) -> String {
@@ -343,7 +346,12 @@ impl ProvidersManager {
             self.open_vertex_modal();
         } else if auth_kind == Some("api_key") {
             self.open_api_key_modal(Some(target));
-        } else if auth_kind == Some("oauth") || matches!(base, "anthropic" | "openai-codex") {
+        } else if auth_kind == Some("oauth")
+            || matches!(
+                base,
+                "anthropic" | "openai-codex" | "google-ai-ultra" | "radius" | "github-copilot"
+            )
+        {
             self.accounts.login = Some(start_browser_login(ctx, target, base, None));
         } else {
             self.open_api_key_modal(Some(target));
@@ -452,6 +460,31 @@ impl ProvidersManager {
     }
 
     /// (id, title, detail) rows for every account of families with extra accounts or subscriptions.
+    /// (id, title) of every connected account and endpoint.
+    pub(in crate::app) fn search_rows(&mut self) -> Vec<(String, String)> {
+        let mut rows: Vec<_> = self
+            .account_rows()
+            .into_iter()
+            .map(|(id, title, _)| (id, title))
+            .collect();
+        for id in self
+            .custom_providers
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone()))
+            .chain(self.saved_auth.iter().map(|auth| {
+                (
+                    auth.provider.clone(),
+                    crate::accounts::display_provider(&auth.provider),
+                )
+            }))
+            .collect::<Vec<_>>()
+        {
+            if !rows.iter().any(|row| row.0 == id.0) {
+                rows.push(id);
+            }
+        }
+        rows
+    }
     pub(super) fn account_rows(&mut self) -> Vec<(String, String, String)> {
         let registry = self.registry().clone();
         let mut bases: Vec<String> = SUBSCRIPTIONS

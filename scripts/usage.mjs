@@ -261,7 +261,7 @@ async function litellm(runtime) {
   return { provider: "LiteLLM", spend: safeNumber(user.spend), max: typeof user.max_budget === "number" && user.max_budget > 0 ? user.max_budget : null,
     reset: typeof user.budget_reset_at === "string" ? user.budget_reset_at : null, duration: label(user.budget_duration || ""), month: start,
     month_spend: spend, requests, total: (info.keys || []).reduce((sum, k) => sum + safeNumber(k.spend), 0),
-    models: [...models].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([name, spend]) => ({ name, spend })),
+    models: [...models].sort((a, b) => b[1] - a[1]).slice(0, 100).map(([name, spend]) => ({ name, spend })),
     days: [...days.values()].sort((a, b) => b.date.localeCompare(a.date)), fetched: Date.now() };
 }
 
@@ -302,32 +302,35 @@ async function main() {
   const sdkPath = process.argv.at(-1);
   const sdk = await import(pathToFileURL(sdkPath).href);
   const runtime = await sdk.ModelRuntime.create({ allowModelNetwork: false, refreshOnCreate: false, signal: deadline });
-  const credentials = await Promise.resolve().then(() => runtime.listCredentials?.({ signal: deadline }) ?? []).catch(() => []);
-  const read = id => { try { return sdk.readStoredCredential?.(id); } catch { return undefined; } };
-  const labels = accountLabels();
-  await registerAliases(runtime, sdkPath, credentials.map(c => c.providerId));
-  const jobs = [], unsupported = [];
-  for (const { providerId, type } of credentials) {
-    const spec = SUBSCRIPTIONS[family(providerId)];
-    if (!spec || (spec.oauthOnly && type !== "oauth")) {
-      if (providerId !== (process.env.PUI_USAGE_PROVIDER || "litellm")) unsupported.push(`${accountTitle(label(runtime.getProvider?.(family(providerId))?.name || family(providerId)), providerId, labels)}${type === "api_key" ? " (API key)" : ""}`);
-      continue;
-    }
-    jobs.push((async () => {
-      const base = { id: providerId, name: accountTitle(spec.name, providerId, labels) };
-      try {
-        const stored = read(providerId);
-        const auth = spec.needsAuth === false ? null : await runtime.getAuth(providerId, { signal: deadline });
-        if (spec.needsAuth !== false && !auth?.auth?.apiKey) throw new UsageError(`${spec.name} credentials could not be resolved.`);
-        return { ...base, ...(await spec.fetch({ auth, stored })) };
-      } catch (error) {
-        return { ...base, windows: [], models: [], notes: [], error: safeError(error, `${spec.name} usage unavailable.`) };
+  try {
+    const credentials = await Promise.resolve().then(() => runtime.listCredentials?.({ signal: deadline }) ?? []).catch(() => []);
+    const read = id => { try { return sdk.readStoredCredential?.(id); } catch { return undefined; } };
+    const labels = accountLabels();
+    await registerAliases(runtime, sdkPath, credentials.map(c => c.providerId));
+    const jobs = [], unsupported = [];
+    for (const { providerId, type } of credentials) {
+      const spec = SUBSCRIPTIONS[family(providerId)];
+      if (!spec || (spec.oauthOnly && type !== "oauth")) {
+        if (providerId !== (process.env.PUI_USAGE_PROVIDER || "litellm")) unsupported.push(`${accountTitle(label(runtime.getProvider?.(family(providerId))?.name || family(providerId)), providerId, labels)}${type === "api_key" ? " (API key)" : ""}`);
+        continue;
       }
-    })());
+      jobs.push((async () => {
+        const base = { id: providerId, name: accountTitle(spec.name, providerId, labels) };
+        try {
+          const stored = read(providerId);
+          const auth = spec.needsAuth === false ? null : await runtime.getAuth(providerId, { signal: deadline });
+          if (spec.needsAuth !== false && !auth?.auth?.apiKey) throw new UsageError(`${spec.name} credentials could not be resolved.`);
+          return { ...base, ...(await spec.fetch({ auth, stored })) };
+        } catch (error) {
+          return { ...base, windows: [], models: [], notes: [], error: safeError(error, `${spec.name} usage unavailable.`) };
+        }
+      })());
+    }
+    const [providers, gateway] = await Promise.all([Promise.all(jobs), litellm(runtime).then(usage => ({ usage }), error => ({ error: safeError(error, "Usage unavailable. Check your Pi LiteLLM provider and permission to read /user/info and /user/daily/activity.") }))]);
+    return { providers, unsupported, litellm: gateway.usage ?? null, litellm_error: gateway.error ?? null, fetched: Date.now() };
+  } finally {
+    await (runtime.dispose?.() ?? runtime.settleCredentialWrites?.())?.catch?.(() => {});
   }
-  const [providers, gateway] = await Promise.all([Promise.all(jobs), litellm(runtime).then(usage => ({ usage }), error => ({ error: safeError(error, "Usage unavailable. Check your Pi LiteLLM provider and permission to read /user/info and /user/daily/activity.") }))]);
-  await runtime.settleCredentialWrites?.().catch(() => {});
-  return { providers, unsupported, litellm: gateway.usage ?? null, litellm_error: gateway.error ?? null, fetched: Date.now() };
 }
 
 if (!process.env.PUI_USAGE_TEST) {

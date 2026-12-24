@@ -139,6 +139,41 @@ fn session_origin_roundtrips_through_jsonl_entry() {
     assert_eq!(parsed.badge_tooltip(), "Started from Android (Pixel 9 Pro)");
 }
 
+#[test]
+fn slack_session_origin_roundtrips_and_formats_clean_tooltip() {
+    let dm_origin = SessionOrigin {
+        platform: OriginPlatform::Slack,
+        device: Some("Slack (DM)".into()),
+        client: Some("pui-slack-hub".into()),
+        created_at: Some(1_763_913_600_000),
+    };
+    assert!(dm_origin.platform.is_remote());
+    assert_eq!(dm_origin.badge_tooltip(), "Started from Slack (DM)");
+
+    let entry = dm_origin.custom_jsonl_entry();
+    let parsed = SessionOrigin::from_jsonl_entry(&entry).expect("parse slack origin");
+    assert_eq!(parsed, dm_origin);
+
+    let channel_origin = SessionOrigin {
+        platform: OriginPlatform::Slack,
+        device: Some("Slack (#C01ENG)".into()),
+        client: Some("pui-slack-hub".into()),
+        created_at: None,
+    };
+    assert_eq!(
+        channel_origin.badge_tooltip(),
+        "Started from Slack (#C01ENG)"
+    );
+
+    let bare_origin = SessionOrigin {
+        platform: OriginPlatform::Slack,
+        device: Some("Slack".into()),
+        client: None,
+        created_at: None,
+    };
+    assert_eq!(bare_origin.badge_tooltip(), "Started from Slack");
+}
+
 fn send_http(addr: SocketAddr, request: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect remote server");
     stream
@@ -541,4 +576,383 @@ fn notifications_fire_on_finish_approval_and_questions_without_duplicates() {
     assert!(n4.is_empty());
 
     server.stop_listener();
+}
+
+#[cfg(unix)]
+fn generate_test_tls_cert_and_key() -> (Vec<u8>, rustls_pki_types::PrivateKeyDer<'static>) {
+    use base64::Engine as _;
+    let dir = std::env::temp_dir().join(format!("pui-wss-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    let status = std::process::Command::new("/usr/bin/openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            key_path.to_str().unwrap(),
+            "-out",
+            cert_path.to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("invoke openssl for test cert");
+    assert!(status.success(), "openssl req failed");
+    let cert_pem = std::fs::read(&cert_path).unwrap();
+    let key_pem = std::fs::read_to_string(&key_path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut b64 = String::new();
+    let mut in_block = false;
+    let mut is_pkcs1 = false;
+    for line in key_pem.lines() {
+        let t = line.trim();
+        if t.starts_with("-----BEGIN ") && t.ends_with("PRIVATE KEY-----") {
+            in_block = true;
+            is_pkcs1 = t.contains("RSA PRIVATE KEY");
+        } else if t.starts_with("-----END ") && in_block {
+            break;
+        } else if in_block {
+            b64.push_str(t);
+        }
+    }
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(&b64)
+        .expect("decode private key");
+    let key = if is_pkcs1 {
+        rustls_pki_types::PrivateKeyDer::Pkcs1(der.into())
+    } else {
+        rustls_pki_types::PrivateKeyDer::Pkcs8(der.into())
+    };
+    (cert_pem, key)
+}
+
+#[cfg(unix)]
+#[test]
+fn cloud_ws_client_supports_wss_tls_handshake_frames_ping_pong_and_rejects_untrusted_cert() {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    let (cert_pem, key_der) = generate_test_tls_cert_and_key();
+    let certs = ws::parse_pem_certificates(&cert_pem);
+    assert_eq!(certs.len(), 1);
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key_der)
+            .unwrap(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg_clone = server_cfg.clone();
+
+    // Spawn a TLS WebSocket server handling 2 connections:
+    // 1) untrusted client (TLS handshake fails), 2) trusted client (full RPC roundtrip).
+    let srv = std::thread::spawn(move || {
+        // Conn 1: expect TLS rejection from client without extra CA.
+        if let Ok((mut s1, _)) = listener.accept() {
+            let mut conn1 = rustls::ServerConnection::new(cfg_clone.clone()).unwrap();
+            let mut tls1 = rustls::Stream::new(&mut conn1, &mut s1);
+            let mut tmp = [0u8; 64];
+            let _ = tls1.read(&mut tmp);
+        }
+
+        // Conn 2: trusted WSS client full-duplex WebSocket session.
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut conn = rustls::ServerConnection::new(cfg_clone).unwrap();
+        let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+
+        let mut req_buf = Vec::new();
+        let mut b = [0u8; 1];
+        while !req_buf.ends_with(b"\r\n\r\n") {
+            tls.read_exact(&mut b).unwrap();
+            req_buf.push(b[0]);
+        }
+        let req_str = String::from_utf8_lossy(&req_buf);
+        assert!(req_str.starts_with("GET /v1/rpc?path=test HTTP/1.1\r\n"));
+        assert!(req_str.contains("Authorization: Bearer wss-secret-token\r\n"));
+        let ws_key = req_str
+            .lines()
+            .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:").map(str::trim))
+            .expect("Sec-WebSocket-Key header");
+
+        // Send 101 + immediate hello frame in the same write to test leftover-byte handling!
+        let accept = ws::accept_key(ws_key);
+        let mut resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+        .into_bytes();
+        resp.extend_from_slice(&ws::encode_frame(0x1, br#"{"type":"hello","tls":true}"#));
+        tls.write_all(&resp).unwrap();
+        tls.flush().unwrap();
+
+        // Send Ping and expect automatic masked Pong from client.
+        tls.write_all(&ws::encode_frame(0x9, b"hb")).unwrap();
+        tls.flush().unwrap();
+        let pong = ws::read_message(&mut tls).unwrap();
+        assert_eq!(pong, ws::WsMessage::Pong(b"hb".to_vec()));
+
+        // Receive client Text frame and echo it back.
+        let msg = ws::read_message(&mut tls).unwrap();
+        assert_eq!(
+            msg,
+            ws::WsMessage::Text(r#"{"type":"prompt","text":"hi"}"#.into())
+        );
+        ws::write_text(&mut tls, r#"{"type":"echo","ok":true}"#).unwrap();
+
+        // Receive client Close frame on graceful shutdown.
+        let close = ws::read_message(&mut tls).unwrap();
+        assert_eq!(close, ws::WsMessage::Close);
+    });
+
+    // 1. Untrusted self-signed cert must be rejected when extra CA is not provided.
+    let untrusted = ws::connect_cloud_client(
+        "127.0.0.1",
+        port,
+        "/v1/rpc?path=test",
+        "wss-secret-token",
+        true,
+    );
+    assert!(
+        untrusted.is_err(),
+        "untrusted self-signed TLS cert must fail verification"
+    );
+
+    // 2. Trusted CA succeeds end-to-end over WSS.
+    let conn = ws::connect_cloud_client_with_ca(
+        "127.0.0.1",
+        port,
+        "/v1/rpc?path=test",
+        "wss-secret-token",
+        true,
+        Some(&cert_pem),
+    )
+    .expect("connect over WSS with trusted CA");
+    let (writer, incoming, handle) = conn.split();
+
+    let hello = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        hello,
+        ws::WsMessage::Text(r#"{"type":"hello","tls":true}"#.into())
+    );
+
+    writer
+        .send_text(r#"{"type":"prompt","text":"hi"}"#.into())
+        .unwrap();
+    let echo = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        echo,
+        ws::WsMessage::Text(r#"{"type":"echo","ok":true}"#.into())
+    );
+
+    handle.close_and_join();
+    srv.join().unwrap();
+}
+
+#[test]
+fn cloud_ws_client_supports_plain_ws_roundtrip() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut req_buf = Vec::new();
+        let mut b = [0u8; 1];
+        while !req_buf.ends_with(b"\r\n\r\n") {
+            tcp.read_exact(&mut b).unwrap();
+            req_buf.push(b[0]);
+        }
+        let req_str = String::from_utf8_lossy(&req_buf);
+        let ws_key = req_str
+            .lines()
+            .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:").map(str::trim))
+            .unwrap();
+        ws::write_handshake(&mut tcp, ws_key).unwrap();
+        let msg = ws::read_message(&mut tcp).unwrap();
+        assert_eq!(msg, ws::WsMessage::Text("ping-plain".into()));
+        ws::write_text(&mut tcp, "pong-plain").unwrap();
+        let _ = ws::read_message(&mut tcp);
+    });
+
+    let conn = ws::connect_cloud_client("127.0.0.1", port, "/v1/rpc?path=a", "tok", false)
+        .expect("connect plain WS");
+    let (writer, incoming, handle) = conn.split();
+    writer.send_text("ping-plain".into()).unwrap();
+    let reply = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(reply, ws::WsMessage::Text("pong-plain".into()));
+    handle.close_and_join();
+    srv.join().unwrap();
+}
+
+#[test]
+fn saved_session_pui_open_artifacts_outside_workspace_stay_readable_after_snapshot_refresh() {
+    let dir = std::env::temp_dir().join(format!("pui-remote-art-{}", uuid::Uuid::new_v4()));
+    let workspace = dir.join("repo");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let artifact_png = dir.join("pui-feat-workflow.png");
+    let inline_md_png = dir.join("pui-feat-inline-md.png");
+    // Minimal valid PNG header bytes.
+    std::fs::write(&artifact_png, b"\x89PNG\r\n\x1a\nfake-png-bytes").unwrap();
+    std::fs::write(&inline_md_png, b"\x89PNG\r\n\x1a\ninline-md-png-bytes").unwrap();
+
+    // Write a saved session JSONL containing both a pui_open tool call and an inline Markdown image.
+    let session_file = dir.join("saved-session.jsonl");
+    let session_lines = [
+        json!({
+            "type": "session",
+            "version": 3,
+            "id": "s-art-1",
+            "timestamp": "2026-11-26T09:00:00Z",
+            "cwd": workspace.to_string_lossy()
+        })
+        .to_string(),
+        json!({
+            "type": "message",
+            "id": "m1",
+            "timestamp": "2026-11-26T09:00:01Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": format!("Here is the screenshot:\n\n![Inline workflow]({})", inline_md_png.to_string_lossy())
+                    },
+                    {
+                        "type": "toolCall",
+                        "id": "tc-1",
+                        "name": "pui_open",
+                        "arguments": { "target": artifact_png.to_string_lossy() }
+                    }
+                ]
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "message",
+            "id": "m2",
+            "parentId": "m1",
+            "timestamp": "2026-11-26T09:00:02Z",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "tc-1",
+                "toolName": "pui_open",
+                "content": [{ "type": "text", "text": "Opened" }]
+            }
+        })
+        .to_string(),
+    ];
+    std::fs::write(&session_file, format!("{}\n", session_lines.join("\n"))).unwrap();
+
+    let mut cfg = RemoteConfig {
+        enabled: false,
+        bind_mode: BindMode::Localhost,
+        port: 0,
+        host_name: "TestMac".into(),
+        ..Default::default()
+    };
+    cfg.ensure_populated();
+    let token = cfg.token.clone();
+    let mut server = RemoteServer::new(cfg, || {});
+    server.config.enabled = true;
+    server.config.port = 0;
+    server.start_listener();
+    let addr = server.bound_addr.expect("server bound");
+
+    let make_snap = |rev: u64| RemoteSnapshot {
+        revision: rev,
+        host_name: "TestMac".into(),
+        tailscale_ip: Some("100.64.0.1".into()),
+        active_path: None,
+        projects: vec![workspace.clone()],
+        sessions: vec![SessionSummary {
+            path: session_file.to_string_lossy().into_owned(),
+            title: "Saved screenshot chat".into(),
+            project: workspace.to_string_lossy().into_owned(),
+            project_name: "repo".into(),
+            cwd: workspace.to_string_lossy().into_owned(),
+            status: "Saved".into(),
+            busy: false,
+            unread: false,
+            has_pending_dialog: false,
+            model: String::new(),
+            modified_ms: 1_700_000_000_000,
+            created_ms: Some(1_700_000_000_000),
+            origin: SessionOrigin::desktop(),
+            parent_session: None,
+            pinned: false,
+            is_active: false,
+        }],
+        details: BTreeMap::new(),
+        allowed_artifacts: BTreeSet::new(),
+        usage: Default::default(),
+    };
+    server.update_snapshot(make_snap(1));
+
+    let sess_q = http::percent_encode(&session_file.to_string_lossy());
+    let cwd_q = http::percent_encode(&workspace.to_string_lossy());
+    let art_q = http::percent_encode(&artifact_png.to_string_lossy());
+
+    // Loading the saved session detail hydrates its pui_open artifact paths.
+    let (code, detail_body) = send_http(
+        addr,
+        &format!(
+            "GET /v1/sessions/detail?path={sess_q} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+        ),
+    );
+    assert_eq!(code, 200);
+    assert!(detail_body.contains("pui-feat-workflow.png"));
+
+    // Even after a subsequent snapshot refresh with empty allowed_artifacts, the hydrated
+    // artifact remains readable via /v1/files/content and /v1/files/raw.
+    server.update_snapshot(make_snap(2));
+
+    let (code, content_body) = send_http(
+        addr,
+        &format!(
+            "GET /v1/files/content?cwd={cwd_q}&path={art_q} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+        ),
+    );
+    assert_eq!(code, 200, "body: {content_body}");
+    assert!(content_body.contains("\"is_image\":true"));
+
+    let (code, raw_body) = send_http(
+        addr,
+        &format!(
+            "GET /v1/files/raw?cwd={cwd_q}&path={art_q} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+        ),
+    );
+    assert_eq!(code, 200);
+    assert!(raw_body.contains("fake-png-bytes"));
+
+    // Inline Markdown image (`![Inline workflow](/tmp/...)`) is also authorized and served.
+    let md_art_q = http::percent_encode(&inline_md_png.to_string_lossy());
+    let (code, md_raw_body) = send_http(
+        addr,
+        &format!(
+            "GET /v1/files/raw?cwd={cwd_q}&path={md_art_q} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+        ),
+    );
+    assert_eq!(code, 200);
+    assert!(md_raw_body.contains("inline-md-png-bytes"));
+
+    server.stop_listener();
+    let _ = std::fs::remove_dir_all(&dir);
 }

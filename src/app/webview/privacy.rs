@@ -92,6 +92,8 @@ fn valid_name(name: &str) -> bool {
             !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
 }
+pub(super) const PERSISTENT_CONTEXT_ID: ContextId = 0;
+
 impl Privacy {
     fn next(&mut self) -> ContextId {
         self.next = self
@@ -104,7 +106,13 @@ impl Privacy {
         if let Some(session) = self.sessions.get(key) {
             return session.context;
         }
-        let context = self.next();
+        // Standard web tabs share Pui's persistent cookie/storage profile across restarts;
+        // explicit Private or Named groups allocate dedicated isolated context IDs (>= 1).
+        let context = if web_url(key) {
+            PERSISTENT_CONTEXT_ID
+        } else {
+            self.next()
+        };
         self.sessions.insert(
             key.into(),
             Session {
@@ -146,8 +154,10 @@ impl Privacy {
             self.pending = None;
         }
         let context = self.sessions.remove(key)?.context;
-        (self.name(context).is_none() && !self.sessions.values().any(|s| s.context == context))
-            .then_some(context)
+        (context != PERSISTENT_CONTEXT_ID
+            && self.name(context).is_none()
+            && !self.sessions.values().any(|s| s.context == context))
+        .then_some(context)
     }
     fn stage(&mut self, key: &str, change: Change) {
         let Some(context) = self.context(key) else {
@@ -205,7 +215,10 @@ impl Privacy {
                     },
                 );
                 effect.close.push(key.into());
-                if self.name(old).is_none() && !self.sessions.values().any(|s| s.context == old) {
+                if old != PERSISTENT_CONTEXT_ID
+                    && self.name(old).is_none()
+                    && !self.sessions.values().any(|s| s.context == old)
+                {
                     effect.dispose.push(old);
                 }
             }
@@ -258,6 +271,7 @@ impl BrowserView {
         #[cfg(target_os = "macos")]
         self.engine.clear_previews();
     }
+    #[cfg(test)]
     pub(in crate::app) fn restore_suspended(&mut self, keys: &[String]) {
         for key in keys.iter().filter(|key| web_url(key)) {
             self.privacy.ensure(key);

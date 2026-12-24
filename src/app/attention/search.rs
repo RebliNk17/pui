@@ -18,6 +18,21 @@ impl SearchEvent {
             Reverse(self.at),
         )
     }
+    pub(in crate::app) fn short_label(self) -> &'static str {
+        match self.kind {
+            Kind::NeedsInput => "Needs input",
+            Kind::Failed => "Failed",
+            Kind::Completed => "Finished",
+        }
+    }
+    pub(in crate::app) fn color(self, colors: &theme::Palette) -> Color32 {
+        match self.kind {
+            Kind::NeedsInput => colors.amber,
+            Kind::Failed => colors.red,
+            Kind::Completed => colors.green,
+        }
+    }
+    #[cfg(test)]
     pub(in crate::app) fn label(self) -> &'static str {
         match self.kind {
             Kind::NeedsInput => "Observed: needs input",

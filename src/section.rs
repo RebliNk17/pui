@@ -122,16 +122,8 @@ impl Section {
                         &self.title,
                     )
                 });
-                if response.hovered() {
+                if response.hovered() || response.has_focus() {
                     ui.painter().rect_filled(rect.shrink(1.0), 9, colors.hover);
-                }
-                if response.has_focus() {
-                    ui.painter().rect_stroke(
-                        rect.shrink(2.0),
-                        8,
-                        Stroke::new(1.5, colors.accent),
-                        egui::StrokeKind::Inside,
-                    );
                 }
                 let tile = Rect::from_center_size(
                     rect.left_center() + egui::vec2(26.0, 0.0),

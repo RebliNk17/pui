@@ -8,5 +8,6 @@
 /mobile/ios/
 /mobile/dist-apk/
 /daemon/node_modules/
+/hub/node_modules/
 __pycache__/
 .DS_Store

@@ -38,10 +38,23 @@ test('background previews report queued, not opened, and explain chat selection 
   assert.match(h.tool.description, /parent or child/);
   assert.match(h.tool.promptGuidelines[0], /do not claim it is already visible/);
 });
-test('absolute tmp reports, @paths, and localhost URLs are passed to the viewer', async () => {
+test('absolute tmp reports, @paths, real @-prefixed directories, and localhost URLs are passed to the viewer', async () => {
   const h = host();
   for (const [target, expected] of [['/tmp/review.md', '/tmp/review.md'], ['@src/main.rs', '/workspace/src/main.rs'], ['http://localhost:3000', 'http://localhost:3000/']]) {
     assert.equal((await h.run(target)).details.target, expected);
+  }
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'pui-open-at-'));
+  try {
+    mkdirSync(join(dir, '@types'));
+    const realAtFile = join(dir, '@types', 'global.d.ts');
+    writeFileSync(realAtFile, 'export {};\n');
+    h.ctx.cwd = dir;
+    assert.equal((await h.run('@types/global.d.ts')).details.target, realAtFile);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 test('invalid schemes and embedded URL credentials never reach the host', async () => {

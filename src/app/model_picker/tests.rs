@@ -21,6 +21,7 @@ fn short_model_results_reserve_a_taller_viewport_bounded_by_available_height() {
                     context_window: 1000,
                     input_cost: 1.0,
                     output_cost: 2.0,
+                    ..Default::default()
                 }];
                 app.model_picker_open = true;
                 let mut output = None;
@@ -190,6 +191,7 @@ fn busy_chat_selects_model_without_restarting_or_optimistically_changing_pi_stat
         context_window: 600000,
         input_cost: 2.0,
         output_cost: 10.0,
+        ..Default::default()
     }];
     app.state.model = "old".into();
     app.state.levels = vec!["low".into(), "high".into()];
@@ -448,6 +450,7 @@ fn provider_selection_keeps_model_picker_open_without_sending_a_model_change() {
                 context_window: 1000,
                 input_cost: 1.0,
                 output_cost: 2.0,
+                ..Default::default()
             })
             .collect();
         app.draft = "preserve draft".into();
@@ -499,6 +502,7 @@ fn provider_is_search_trailing_with_centered_chevron_and_price_aligned_heading()
                         context_window: 1000,
                         input_cost: 2.0,
                         output_cost: 10.0,
+                        ..Default::default()
                     })
                     .collect();
                 app.model_picker_open = true;
@@ -629,6 +633,7 @@ fn composer_controls_open_exclusively_and_have_independent_names() {
         context_window: 1000,
         input_cost: 1.0,
         output_cost: 2.0,
+        ..Default::default()
     };
     state.models = vec![model("one")];
     assert_eq!(model_label(&state), "Friendly model");
@@ -652,6 +657,7 @@ fn provider_filter_grows_when_more_providers_load() {
                 context_window: 1000,
                 input_cost: 1.0,
                 output_cost: 2.0,
+                ..Default::default()
             })
             .collect::<Vec<_>>()
     };
@@ -714,6 +720,7 @@ fn model_picker_shows_only_providers_configured_in_settings() {
         context_window: 1000,
         input_cost: 1.0,
         output_cost: 2.0,
+        ..Default::default()
     })
     .collect();
     app.settings_view
@@ -763,6 +770,7 @@ fn model_picker_shows_empty_configured_notice_when_only_env_var_models_exist() {
         context_window: 1000,
         input_cost: 1.0,
         output_cost: 2.0,
+        ..Default::default()
     }];
     app.settings_view
         .providers
@@ -821,6 +829,64 @@ fn idle_released_chat_can_change_models_instead_of_reporting_no_connection() {
 }
 
 #[test]
+fn ranked_and_labelled_models_sort_by_rank_and_match_label_in_search() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    live(&mut app);
+    app.settings_view
+        .providers
+        .set_configured_providers_for_test(&[], &["llama-cpp"]);
+    app.state.models = vec![
+        protocol::Model {
+            id: "qwen-cache".into(),
+            name: "Qwen 3.8 Cache".into(),
+            provider: "llama-cpp".into(),
+            context_window: 128_000,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            label: Some("hf cache".into()),
+            rank: Some(10),
+        },
+        protocol::Model {
+            id: "qwen-preset".into(),
+            name: "Qwen 3.8 Preset".into(),
+            provider: "llama-cpp".into(),
+            context_window: 128_000,
+            input_cost: 0.0,
+            output_cost: 0.0,
+            label: Some("preset".into()),
+            rank: Some(0),
+        },
+    ];
+    app.model_picker_open = true;
+    let output = settle(&ctx, &mut app);
+    let shown = texts(&output);
+    let preset_y = shown
+        .iter()
+        .find(|(t, _)| t == "Qwen 3.8 Preset")
+        .expect("preset rendered")
+        .1
+        .top();
+    let cache_y = shown
+        .iter()
+        .find(|(t, _)| t == "Qwen 3.8 Cache")
+        .expect("cache rendered")
+        .1
+        .top();
+    assert!(preset_y < cache_y, "lower rank sorts above higher rank");
+    assert!(
+        shown.iter().any(|(t, _)| t.contains("· preset")),
+        "label rendered in subtitle: {shown:?}"
+    );
+
+    app.model_query = "hf cache".into();
+    let output2 = settle(&ctx, &mut app);
+    let filtered = texts(&output2);
+    assert!(filtered.iter().any(|(t, _)| t == "Qwen 3.8 Cache"));
+    assert!(!filtered.iter().any(|(t, _)| t == "Qwen 3.8 Preset"));
+}
+
+#[test]
 fn provider_filter_list_stays_above_the_model_picker() {
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
@@ -835,6 +901,7 @@ fn provider_filter_list_stays_above_the_model_picker() {
                 context_window: 1000,
                 input_cost: 1.0,
                 output_cost: 2.0,
+                ..Default::default()
             })
         })
         .collect();
@@ -846,8 +913,6 @@ fn provider_filter_list_stays_above_the_model_picker() {
     click(&ctx, &mut app, control.center());
     settle(&ctx, &mut app);
     assert!(egui::Popup::is_any_open(&ctx), "provider list opens");
-    // Close the list, click inside the picker (which raises the picker's layer),
-    // then reopen the list: egui only raises *new* areas, so it used to reopen underneath.
     // Anything that raises the picker's layer (a press inside it, a frame where it was not
     // visible) used to leave the already-open provider list underneath it.
     let picker = ctx

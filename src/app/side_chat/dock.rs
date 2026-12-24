@@ -135,6 +135,9 @@ impl Pui {
         if dismiss {
             ui.ctx()
                 .data_mut(|data| data.remove::<egui::Id>(egui::Id::new("side-chat-paste-editor")));
+            if self.side_chat.pending_auto_send.as_deref() == Some(target) {
+                self.side_chat.pending_auto_send = None;
+            }
             self.side_chat.ui = Default::default();
             self.side_chat.pairs.retain(|(_, side)| side != target);
             ui.ctx().input_mut(|input| input.events.clear());
@@ -165,6 +168,19 @@ impl Pui {
         }
         self.swap_side_chat_ui();
         self.side_chat.rendering = true;
+        if self.side_chat.pending_auto_send.as_deref() == Some(target) {
+            if self.outgoing_text().trim().is_empty() && self.draft_images.is_empty() {
+                self.side_chat.pending_auto_send = None;
+            } else if !self.loading_chat
+                && self.connected
+                && self.ultracode_ready
+                && self.state.ready()
+            {
+                self.side_chat.pending_auto_send = None;
+                let ctx_clone = ui.ctx().clone();
+                self.submit(&ctx_clone);
+            }
+        }
         self.focus_composer = std::mem::take(&mut self.side_chat.focus);
         let ctx = ui.ctx().clone();
         let keyboard_rect = ui.max_rect();

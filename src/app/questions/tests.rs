@@ -17,7 +17,7 @@ fn compact_questions_keep_descriptions_and_drop_redundant_copy() {
                     .iter()
                     .any(|(t, _, _)| t.contains("continues automatically"))
             );
-            for label in ["How should users start a task?", "Skip", "Cancel"] {
+            for label in ["How should users start a task?", "Skip", "Next"] {
                 let (_, rect, clip) = output.iter().find(|(t, _, _)| t == label).expect(label);
                 assert!(clip.contains_rect(*rect), "{label} clipped at zoom {zoom}");
             }
@@ -30,7 +30,7 @@ fn compact_questions_keep_descriptions_and_drop_redundant_copy() {
             assert!(
                 output
                     .iter()
-                    .any(|(t, rect, clip)| t.starts_with("Share your preference")
+                    .any(|(t, rect, clip)| t.starts_with("Or type your own answer")
                         && clip.contains_rect(*rect))
             );
         }
@@ -69,11 +69,9 @@ fn waiting_card_keeps_status_and_rejects_keyboard_and_pointer_actions() {
     );
     assert_eq!(v.page, 0);
     assert!(v.answers.iter().all(Option::is_none));
-    let pos = output
-        .iter()
-        .find(|(t, _, _)| t == "Cancel")
-        .unwrap()
-        .1
+    let pos = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("question-cancel-rect")))
+        .expect("question cancel close icon")
         .center();
     for pressed in [true, false] {
         let _ = ctx.run(
@@ -309,7 +307,7 @@ fn every_normal_option_and_description_is_visible_and_clickable_in_both_themes()
                 "New task action",
                 "From ordinary chat",
                 "Support both",
-                "Something else",
+                "Or type your own answer",
                 "Skip",
             ] {
                 let (_, rect, clip) = output
@@ -334,7 +332,7 @@ fn every_normal_option_and_description_is_visible_and_clickable_in_both_themes()
                 1,
                 "multi-select never submits on click"
             );
-            click(&mut app, "Submit & continue", width, height);
+            click(&mut app, "Submit", width, height);
             assert!(app.state.dialogs.is_empty());
             assert!(
                 app.state.busy,
@@ -395,8 +393,10 @@ fn shortcut_badges_align_descriptions_and_numbers_never_submit_while_typing() {
         .unwrap();
     assert!((title.1.left() - description.1.left()).abs() < 0.5);
     assert!(
-        output.iter().any(|(t, _, _)| t == "4"),
-        "Something else has its own shortcut"
+        output
+            .iter()
+            .any(|(t, _, _)| t.starts_with("Or type your own answer")),
+        "Inline custom input is always visible"
     );
     frame(&mut app, 1000.0, 800.0, vec![key(egui::Key::Num4)]);
     frame(&mut app, 1000.0, 800.0, vec![]);
@@ -435,13 +435,10 @@ fn multi_select_footer_and_editor_stay_compact_across_frames_and_resizes() {
             let output = texts(frame(&mut app, width, height, vec![]));
             let last = output
                 .iter()
-                .find(|(t, _, _)| t == "Write your own answer")
+                .find(|(t, _, _)| t == "Visual checks")
                 .unwrap()
                 .1;
-            let submit = output
-                .iter()
-                .find(|(t, _, _)| t == "Submit & continue")
-                .unwrap();
+            let submit = output.iter().find(|(t, _, _)| t == "Submit").unwrap();
             assert!(
                 submit.2.contains_rect(submit.1),
                 "submit must remain visible"
@@ -466,7 +463,7 @@ fn multi_select_footer_and_editor_stay_compact_across_frames_and_resizes() {
     let output = texts(frame(&mut app, 1200.0, 800.0, vec![]));
     let hint = output
         .iter()
-        .find(|(t, _, _)| t.starts_with("Share your preference"))
+        .find(|(t, _, _)| t.starts_with("Or type your own answer"))
         .unwrap();
     assert!(
         hint.2.contains_rect(hint.1),
@@ -529,4 +526,45 @@ fn keyboard_answers_and_chat_switches_preserve_the_composer_and_question_state()
     assert!(app.state.dialogs.is_empty());
     assert_eq!(app.draft, "Keep my unsent message");
     assert!(app.deliveries.is_empty());
+}
+
+#[test]
+fn skip_submit_and_the_answer_field_share_one_row_and_height() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut rects = Vec::new();
+    for enabled in [true, false] {
+        for last in [true, false] {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    prompt_ui::style(ui);
+                    let mut draft = String::new();
+                    let top = ui.cursor().top();
+                    let field = ui.horizontal(|ui| {
+                        components::inline_custom_input(
+                            ui,
+                            &mut draft,
+                            egui::Id::new("field"),
+                            300.0,
+                            false,
+                            "Hint",
+                        );
+                        ui.min_rect()
+                    });
+                    assert_eq!(field.inner.height(), 32.0);
+                    assert_eq!(field.inner.top(), top);
+                    ui.horizontal(|ui| {
+                        rects.push(components::skip(ui).rect.size());
+                        rects.push(components::submit(ui, enabled, last).rect.size());
+                    });
+                });
+            });
+        }
+    }
+    assert!(
+        rects
+            .iter()
+            .all(|size| *size == Vec2::new(prompt_ui::ACTION_WIDTH, 32.0)),
+        "{rects:?}"
+    );
 }

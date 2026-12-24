@@ -5,6 +5,52 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-24
+
+### Added
+
+- **`/autocompact`:** set the token limit where chats auto-compact, from 100k to 10m. Pick 250k, 400k (recommended), 600k, 800k or your own value, then choose which models and chats it covers. Clear limits in Settings → General.
+- **Software Factory overhaul:** a dedicated New task page with Markdown editing, a single-list queue, icon actions, and decisions beside their notes. Share a signed-in page with a review worker, continue from evidence you accept, answer worker questions in place, and retry without losing work. See `docs/software-factory-overhaul.md`.
+- **Read-only worker browser inspection:** approve an exact page for a local worker, including an active Factory stage, to read. Sign in yourself if needed; the worker cannot interact with the page or read other tabs.
+- **Tag another chat:** type `@` and pick an open chat. This chat's agent can then see its status and message it, only because you tagged it.
+- **Send a chat to your cloud host:** when a host is connected, choose Remote in a running local chat to continue a copy there with its history, commit and uncommitted changes. You review what is sent first; the local chat stays as it is. The cloud host must be updated to this version.
+
+### Changed
+
+- **Retry** replaces **Continue** after a chat error. It sends the failed request again instead of adding a message you did not write.
+- **Fewer notices:** Pui no longer pops up a message for something already visible on screen, such as an edited prompt, a deleted chat or a started Factory task. Errors still appear.
+- **Settings search** has a magnifier and centered text.
+- Session details cards open with an icon instead of a "View" or "Open" button.
+- **Search (⌘K)** has a new, aligned layout with filters (Tab switches between them) and matching words highlighted. It now also finds every setting, app commands, slash commands and skills, models, providers, scheduled tasks and Software Factory tasks. Choosing a slash command puts it in the message box without sending it.
+- **Finding a setting** now scrolls to it and highlights it for a few seconds. The search box inside Settings lists matching settings too.
+- **Dialog buttons** are calmer: a violet or red tint with an outline instead of a solid fill, and matching widths. **Skip** and **Submit** on question cards line up with the answer field.
+- **Usage popup:** the LiteLLM budget now shows when it will run out at your recent pace, a suggested daily spend, a daily chart and your top models, with the rest one click away. Hover the chart for requests per day and the budget bar for the all-time total. It updates when opened, so the refresh button is gone; **Retry** appears if an update fails.
+- **Settings** moved from the bottom of the sidebar into the menu, and Software Factory is marked as beta.
+- **Pi 1.11.0** is bundled. `@` now inserts plain file paths, and editing a custom provider keeps its headers and its classifier and image models.
+- **Plan strip:** opens on the current step, folds finished steps into one line, shows one segment per step, and opens smoothly.
+- **Chat names:** new chats now get a short generated title instead of the opening words of the first message. Those words show for a moment while a small model from the chat's own provider writes the title in the background; renames always win.
+- **Composer:** the message box now has a **+** menu (files or photos, folder, slash commands, mentions), with dictation and Send beside the message. One settings row below shows the environment, Local/Remote, branch, parallel attempts and context on the left, and model, thinking effort and permission mode on the right. It stays on one row and turns labels into icons when space is tight.
+- **Model names** are readable (`claude-opus-5-6` is shown as **Opus 5.6**), and model search accepts either the name or the ID.
+- **Environment card:** the branch appears immediately when switching chats, and the duplicate Status row is gone.
+
+### Fixed
+
+- The provider list in the model picker no longer opens behind the picker.
+- A pull request no longer stays on "CI failed" after a failed check is run again and passes.
+- Typing your own answer to a design question no longer reads as approval: agents are told to show the updated design and wait before changing files.
+- The usage popup no longer scrolls when the window has room for all of it.
+- Finished background helpers and Factory workers no longer appear as chats after a restart, and leftover ones are removed.
+- Every saved chat has the same menu, with Rename, Move to project, Archive and keyboard shortcuts.
+- Queued messages are visible again when the queue is open.
+- Search no longer refreshes or changes size every few seconds while it is open.
+- Search results no longer show above, or open through, the section header while scrolling.
+- **Bypass** no longer blocks commands that look like a scan of your home folder. In other modes that check is no longer labelled Auto, and it no longer mistakes `~` inside `awk` programs for the home folder.
+- **Bypass** no longer asks before Agent Harbor uploads, shares or deletions. Other modes still ask.
+- **Pinned chats** no longer lose their pin to another Pui window, a settings reset, or Send to Software Factory. Settings that cannot be read are kept as a copy.
+- **Subagents** stay under their parent chat even when Pui's saved agent list is lost.
+- **Side panes** such as Session details and the Software Factory task list no longer grow wider on their own while the mouse moves.
+- Collapsed cards in Session details show their summary on the title row; Pin uses a pin icon; the account row has equal space above and below.
+
 ## [1.1.1] - 2026-11-24
 
 ### Changed

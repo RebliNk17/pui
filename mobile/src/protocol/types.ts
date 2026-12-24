@@ -1,6 +1,6 @@
 // TypeScript mirror of Pui's v1 Remote Protocol (`src/remote/mod.rs`).
 
-export type OriginPlatform = 'desktop' | 'android' | 'ios' | 'web' | 'cli';
+export type OriginPlatform = 'desktop' | 'android' | 'ios' | 'web' | 'slack' | 'cli';
 
 export interface SessionOrigin {
   platform: OriginPlatform;

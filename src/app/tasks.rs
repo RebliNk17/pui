@@ -235,22 +235,6 @@ impl Tasks {
             .map(|p| &p.state)
             .or_else(|| self.histories.get(run))
     }
-    pub(super) fn search_revision(&self) -> u64 {
-        self.processes
-            .iter()
-            .map(|p| {
-                p.state
-                    .transcript_revision
-                    .wrapping_add(p.state.prose_revision)
-                    .wrapping_add(p.state.messages.len() as u64)
-            })
-            .chain(self.histories.values().map(|s| {
-                s.transcript_revision
-                    .wrapping_add(s.prose_revision)
-                    .wrapping_add(s.messages.len() as u64)
-            }))
-            .fold(0, u64::wrapping_add)
-    }
     pub(super) fn search_jump(
         &mut self,
         task: &str,
@@ -446,6 +430,29 @@ impl Tasks {
             }
         }
     }
+    pub(super) fn update_restart_blocked(&self) -> bool {
+        !self.processes.is_empty()
+            || self.running()
+            || self.setup.is_some()
+            || self.dispatch.is_some()
+            || self.job.is_some()
+            || self.start.is_some()
+            || !self.requests.is_empty()
+            || !self.waits.is_empty()
+            || self.revalidate_claim.is_some()
+            || self.operations.busy()
+            || self.attachment_confirming()
+            || self.attachment.pending_id().is_some()
+            || self
+                .retiring
+                .iter()
+                .any(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)))
+            || self
+                .records
+                .iter()
+                .any(|task| task.phase.active() || task.phase == domain::Phase::AwaitingApproval)
+    }
+
     pub fn running(&self) -> bool {
         self.live_task().is_some_and(|t| t.phase.active())
     }
@@ -917,6 +924,7 @@ impl Pui {
             .unwrap_or_default()
     }
     pub(super) fn open_task_from_board(&mut self, task: String, run: Option<String>) {
+        self.factory.open = false;
         self.tasks.activity_target = None;
         self.task_retry_recovery_reconciliation(&task);
         self.tasks.updates.requested = true;

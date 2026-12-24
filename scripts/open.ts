@@ -1,4 +1,5 @@
 import { Type } from "typebox";
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { homedir } from "node:os";
 
@@ -23,8 +24,11 @@ export function installOpen(pi: any) {
         target = url.href;
       } else {
         if (/^[a-z][a-z\d+.-]*:/i.test(input) && !/^[a-z]:[\\/]/i.test(input)) throw new Error("Only local paths and HTTP/HTTPS URLs are supported");
-        const path = input.replace(/^@/, "");
-        target = resolve(ctx.cwd, path.startsWith("~/") ? resolve(homedir(), path.slice(2)) : path);
+        // Preserve existing literal `@`-prefixed paths (e.g. `@types/global.d.ts`, matching Pi 1.11.0);
+        // otherwise strip a leading `@` mention prefix for backward compatibility.
+        const expand = (p: string) => resolve(ctx.cwd, p.startsWith("~/") ? resolve(homedir(), p.slice(2)) : p);
+        const literal = expand(input);
+        target = input.startsWith("@") && !existsSync(literal) ? expand(input.slice(1)) : literal;
       }
       signal?.throwIfAborted();
       const value = await ctx.ui.input("Pui open", JSON.stringify({ version: 1, target }), { signal, timeout: 30000 });

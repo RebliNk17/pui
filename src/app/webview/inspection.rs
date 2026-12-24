@@ -51,13 +51,33 @@ pub(super) struct Facts {
     font_size: String,
     generated_selector: Option<String>,
     selector_note: String,
+    #[serde(default)]
+    pub(super) component_name: Option<String>,
+    #[serde(default)]
+    pub(super) source_location: Option<String>,
 }
 impl Facts {
     #[cfg(debug_assertions)]
     pub(in crate::app::webview) fn smoke_selector(&self) -> Option<&str> {
         self.generated_selector.as_deref()
     }
+    pub(super) fn component_summary(&self) -> Option<String> {
+        match (
+            self.component_name.as_deref(),
+            self.source_location.as_deref(),
+        ) {
+            (Some(name), Some(loc)) => Some(format!("{name} ({loc})")),
+            (Some(name), None) => Some(name.to_owned()),
+            (None, Some(loc)) => Some(loc.to_owned()),
+            (None, None) => None,
+        }
+    }
     fn valid(&self) -> bool {
+        let meta_valid = |value: &Option<String>| {
+            value.as_deref().is_none_or(|s| {
+                !s.is_empty() && s.chars().count() <= 128 && !s.chars().any(char::is_control)
+            })
+        };
         !self.tag.is_empty()
             && self.tag.len() <= 64
             && self
@@ -70,6 +90,8 @@ impl Facts {
                 .as_deref()
                 .is_none_or(selectors::generated_selector_valid)
             && self.selector_note.len() <= 160
+            && meta_valid(&self.component_name)
+            && meta_valid(&self.source_location)
             && [
                 &self.text_note,
                 &self.display,
@@ -374,6 +396,15 @@ pub(super) fn show(
             );
         }
         ui.add(egui::Label::new(theme::small(ui, &facts.selector_note)).wrap());
+        if let Some(component) = facts.component_summary() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Component: {}", visible_data(&component))).size(12.0),
+                )
+                .wrap()
+                .selectable(true),
+            );
+        }
         for (name, value) in [
             ("Target", query.clone()),
             ("Tag", facts.tag.clone()),

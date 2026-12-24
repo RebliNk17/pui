@@ -1,4 +1,5 @@
 //! CEF child views. Every tab owns its Browser; hidden tabs keep DOM/history.
+mod automation;
 mod inspection;
 mod mask;
 mod screenshot;
@@ -58,7 +59,16 @@ wrap_display_handler! {
         fn on_console_message(&self, _browser: Option<&mut Browser>, level: LogSeverity, message: Option<&CefString>, source: Option<&CefString>, line: i32) -> i32 {
             let message = message.map(ToString::to_string).unwrap_or_default();
             let source = source.map(ToString::to_string).unwrap_or_default();
-            self.events.update(|state| console::push(state, matches!(level, LogSeverity::ERROR | LogSeverity::FATAL), &message, &source, line));
+            self.events.update(|state| {
+                console::push_level(
+                    state,
+                    matches!(level, LogSeverity::ERROR | LogSeverity::FATAL),
+                    matches!(level, LogSeverity::WARNING),
+                    &message,
+                    &source,
+                    line,
+                )
+            });
             1 // Never persist page console messages to process stderr/logs.
         }
     }
@@ -285,6 +295,8 @@ struct Tab {
     history: history::Recorder,
     inspection_observer: Option<Registration>,
     screenshot_observer: Option<Registration>,
+    automation_observer: Option<Registration>,
+    automation_driver: automation::SharedDriver,
     _snapshot_observer: Option<Registration>,
     // CEF can resize its child during navigation. Its parent must be the pane,
     // never Pui's entire content view (which also contains chat and console).
@@ -332,6 +344,9 @@ impl Tab {
         }
     }
     fn close(&self) {
+        if let Ok(mut driver) = self.automation_driver.lock() {
+            driver.fail_all("Browser tab was closed while automation was in progress.");
+        }
         if let Ok(mut s) = self.state.lock() {
             s.screenshot.invalidate();
             s.preview_active = false;
@@ -566,6 +581,22 @@ impl Engine {
             Action::Forward => tab.browser.go_forward(),
             Action::Reload => tab.browser.reload(),
             Action::Stop => tab.browser.stop_load(),
+            Action::Edit(edit) => {
+                if let Some(frame) = tab
+                    .browser
+                    .focused_frame()
+                    .or_else(|| tab.browser.main_frame())
+                {
+                    match edit {
+                        super::EditAction::Undo => frame.undo(),
+                        super::EditAction::Redo => frame.redo(),
+                        super::EditAction::Cut => frame.cut(),
+                        super::EditAction::Copy => frame.copy(),
+                        super::EditAction::Paste => frame.paste(),
+                        super::EditAction::SelectAll => frame.select_all(),
+                    }
+                }
+            }
             Action::DevTools => {
                 if let Some(host) = tab.host() {
                     let events = Events {
@@ -643,6 +674,7 @@ impl Engine {
             self.close(key);
         }
         if !self.tabs.contains_key(key) {
+            crate::chromium::bundle_unchanged()?;
             let state = Arc::new(Mutex::new(PageState::default()));
             let recorder = history.recorder(context);
             let events = Events {
@@ -660,16 +692,23 @@ impl Engine {
                 javascript: State::DEFAULT,
                 ..Default::default()
             };
-            // Only explicit owner-scoped context identities may share storage.
-            // Never use CEF's global context or a cache/profile path.
-            let mut request_context = self.contexts.get_or_create(context, || {
-                let mut handler = crate::chromium::context_handler();
-                cef::request_context_create_context(
-                    Some(&crate::chromium::context_settings()),
-                    Some(&mut handler),
-                )
-                .ok_or_else(|| "Cannot create private browser context".into())
-            })?;
+            // Standard HTTP/HTTPS web tabs use Pui's persistent browser profile
+            // (`browser-profile-v1`, cookies & storage survive restarts); local HTML previews
+            // and explicit Private/Named groups get isolated ephemeral contexts.
+            let mut request_context =
+                if url.is_some() && context == super::privacy::PERSISTENT_CONTEXT_ID {
+                    cef::request_context_get_global_context()
+                        .ok_or_else(|| "Cannot access persistent browser context".to_owned())?
+                } else {
+                    self.contexts.get_or_create(context, || {
+                        let mut handler = crate::chromium::context_handler();
+                        cef::request_context_create_context(
+                            Some(&crate::chromium::context_settings()),
+                            Some(&mut handler),
+                        )
+                        .ok_or_else(|| "Cannot create private browser context".into())
+                    })?
+                };
             let mtm = MainThreadMarker::new().ok_or("Browser must run on the main thread")?;
             let container = mask::Container::new(
                 mtm,
@@ -724,6 +763,8 @@ impl Engine {
                     history: recorder,
                     inspection_observer: None,
                     screenshot_observer: None,
+                    automation_observer: None,
+                    automation_driver: Arc::default(),
                     _snapshot_observer: snapshot_observer,
                     container,
                     #[cfg(debug_assertions)]

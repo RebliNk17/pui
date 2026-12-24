@@ -8,6 +8,7 @@ pub(crate) mod branches;
 pub(crate) mod clone;
 pub(crate) mod commit;
 pub(crate) mod conflict;
+pub(crate) mod factory_candidate;
 pub(crate) mod fast_forward;
 pub(crate) mod fetch;
 pub(crate) mod history;

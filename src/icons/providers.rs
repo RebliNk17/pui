@@ -8,6 +8,7 @@ enum Brand {
     Gemini,
     OpenAi,
     OpenRouter,
+    Radius,
     DeepSeek,
     Xai,
     Custom,
@@ -39,6 +40,8 @@ impl Brand {
             Self::OpenAi
         } else if base.contains("openrouter") {
             Self::OpenRouter
+        } else if base == "radius" || base.starts_with("radius-") || base.starts_with("radius_") {
+            Self::Radius
         } else if base.contains("deepseek") {
             Self::DeepSeek
         } else if base.contains("xai") || base.contains("grok") {
@@ -85,6 +88,16 @@ impl Brand {
             Self::OpenRouter => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
 <path fill="none" stroke="#8B7CF6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M3 12h4l4-6h9M17 3l3 3-3 3M7 12l4 6h9M17 15l3 3-3 3"/>
+</svg>"##
+            }
+            // Official Radius four-band palette (#4d9abf, #83ccd2, #f1be57, #f09082)
+            Self::Radius => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+<path fill="none" stroke="#4D9ABF" stroke-width="2.6" stroke-linecap="round" d="M12 3.2A8.8 8.8 0 0 1 20.8 12"/>
+<path fill="none" stroke="#83CCD2" stroke-width="2.6" stroke-linecap="round" d="M20.8 12A8.8 8.8 0 0 1 12 20.8"/>
+<path fill="none" stroke="#F1BE57" stroke-width="2.6" stroke-linecap="round" d="M12 20.8A8.8 8.8 0 0 1 3.2 12"/>
+<path fill="none" stroke="#F09082" stroke-width="2.6" stroke-linecap="round" d="M3.2 12A8.8 8.8 0 0 1 12 3.2"/>
+<circle cx="12" cy="12" r="3.1" fill="#83CCD2"/>
 </svg>"##
             }
             Self::DeepSeek => {
@@ -145,7 +158,8 @@ fn texture(ctx: &egui::Context, brand: Brand, dark: bool) -> Option<TextureHandl
     let tex = ctx.load_texture(
         format!("provider-logo-{brand:?}-{dark}"),
         image,
-        TextureOptions::LINEAR,
+        // Logos are drawn far below 64 px; without mipmaps they look jagged.
+        TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
     );
     ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
     Some(tex)

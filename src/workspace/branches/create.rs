@@ -44,14 +44,14 @@ pub(crate) fn inspect_action(
     let target = if switch {
         let deadline = Instant::now() + DEADLINE;
         read_only::checkout_filters_disabled(root, cancel, deadline)?;
-        // Refuse all local data, including untracked/ignored files: no implicit loss/merge.
+        // Refuse uncommitted tracked or untracked data; ignored build dirs (target/, node_modules/)
+        // are safe so long as `git switch --no-overwrite-ignore` succeeds.
         let (out, status) = read_only::run(
             read_only::command(root).args([
                 "status",
                 "--porcelain=v1",
                 "-z",
                 "--untracked-files=all",
-                "--ignored",
                 "--ignore-submodules=none",
             ]),
             cancel,
@@ -61,7 +61,7 @@ pub(crate) fn inspect_action(
             "Status exceeds limit",
         )?;
         if !status.success() || !out.is_empty() {
-            return Err("Branch switching requires a clean index/worktree with no untracked or ignored files. Nothing switched.".into());
+            return Err("Commit or stash uncommitted/untracked changes before switching branches (or use Run in isolated worktree).".into());
         }
         let (out, status) = read_only::run(
             read_only::command(root).args([
@@ -254,6 +254,52 @@ pub(crate) fn apply(review: Review, cancel: &AtomicBool) -> Result<(), String> {
     )?;
     if !status.success() {
         return Err("Cannot create branch; another writer may have created it. Inspect branches before retrying.".into());
+    }
+    Ok(())
+}
+
+/// Immediate 1-click branch switch (runs `inspect_action` + `apply` atomically).
+pub(crate) fn quick_switch(root: &Path, name: &str, cancel: &AtomicBool) -> Result<(), String> {
+    let review = inspect_action(root, name, true, cancel)?;
+    apply(review, cancel)
+}
+
+/// Create a new local branch from `HEAD` and switch to it (`git switch -c`), preserving
+/// uncommitted working-tree changes just like `git checkout -b`.
+pub(crate) fn create_and_switch(
+    root: &Path,
+    name: &str,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let trimmed = name.trim();
+    if !valid_name(trimmed) {
+        return Err("Invalid branch name.".into());
+    }
+    let deadline = Instant::now() + DEADLINE;
+    read_only::checkout_filters_disabled(root, cancel, deadline)?;
+    let snapshot = super::read(root, cancel)?;
+    if snapshot.local.iter().any(|n| n == trimmed) {
+        return Err(format!("Branch \"{trimmed}\" already exists."));
+    }
+    let (_, status) = read_only::run(
+        read_only::command(root)
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "switch",
+                "--no-guess",
+                "-c",
+                trimmed,
+            ]),
+        cancel,
+        Instant::now() + DEADLINE,
+        1024,
+        "Create and switch branch",
+        "Switch output exceeds limit",
+    )?;
+    if !status.success() {
+        return Err(format!("Could not create and switch to \"{trimmed}\"."));
     }
     Ok(())
 }

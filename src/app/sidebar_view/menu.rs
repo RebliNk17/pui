@@ -285,6 +285,7 @@ fn row(
     selected: bool,
     enabled: bool,
     branch: bool,
+    check_gutter: bool,
 ) -> egui::Response {
     let colors = theme::palette(ui.ctx());
     let mut job = egui::text::LayoutJob::default();
@@ -317,14 +318,6 @@ fn row(
             if response.hovered() || response.has_focus() {
                 ui.painter().rect_filled(rect, 5, colors.hover);
             }
-            if response.has_focus() {
-                ui.painter().rect_stroke(
-                    rect,
-                    5,
-                    Stroke::new(1.0, colors.accent),
-                    egui::StrokeKind::Inside,
-                );
-            }
             if selected {
                 let center = rect.left_center() + egui::vec2(12.0, 0.0);
                 ui.painter().add(egui::Shape::line(
@@ -339,7 +332,7 @@ fn row(
             let galley = ui.fonts(|fonts| fonts.layout_job(job));
             ui.painter().galley(
                 egui::pos2(
-                    rect.left() + if branch { 8.0 } else { 26.0 },
+                    rect.left() + if check_gutter { 26.0 } else { 8.0 },
                     rect.center().y - galley.size().y / 2.0,
                 ),
                 galley,
@@ -458,7 +451,7 @@ fn content(app: &mut Pui, ui: &mut egui::Ui, state: &mut State, page: Page) {
                 ][index],
             ),
         };
-        let response = row(ui, label, "", selected, true, false);
+        let response = row(ui, label, "", selected, true, false, true);
         track(ui, state, &response, true, index);
         if response.clicked() {
             apply(app, ui.ctx(), state, Some(page), index);
@@ -499,12 +492,9 @@ pub(super) fn show(app: &mut Pui, ui: &mut egui::Ui) -> egui::Response {
         state.child = true;
         state.focus = true;
     }
-    ui.painter().rect_stroke(
-        view.rect,
-        6,
-        Stroke::new(1.0, theme::palette(&ctx).accent),
-        egui::StrokeKind::Inside,
-    );
+    ui.painter()
+        .rect_filled(view.rect, 6, theme::palette(&ctx).hover);
+    icons::draw(ui, view.rect, Icon::Sliders, theme::palette(&ctx).text);
     let mut anchor = None;
     let previous_child = ctx.memory(|memory| memory.area_rect(id().with("child")));
     let moving_to_child = state.page.is_some()
@@ -532,7 +522,8 @@ pub(super) fn show(app: &mut Pui, ui: &mut egui::Ui) -> egui::Response {
                     if place.compact
                         && let Some(page) = state.page
                     {
-                        if row(ui, "Back to view options", "", false, true, false).clicked() {
+                        if row(ui, "Back to view options", "", false, true, false, false).clicked()
+                        {
                             state.page = None;
                             state.child = false;
                             state.focus = true;
@@ -558,7 +549,7 @@ pub(super) fn show(app: &mut Pui, ui: &mut egui::Ui) -> egui::Response {
                                 _ => "",
                             };
                             let enabled = index != 3 || app.prefs.sidebar_view.sections.len() < 64;
-                            let response = row(ui, label, value, false, enabled, index < 3);
+                            let response = row(ui, label, value, false, enabled, index < 3, false);
                             track(ui, &mut state, &response, false, index);
                             let hover = !place.compact
                                 && response.hovered()

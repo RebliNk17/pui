@@ -20,8 +20,10 @@ pub enum Icon {
     ArrowDown,
     ArrowLeft,
     ArrowRight,
+    Return,
     Globe,
     Cloud,
+    Slack,
     Desktop,
     Tablet,
     Phone,
@@ -49,10 +51,44 @@ pub enum Icon {
     Mic,
     Play,
     Quote,
+    Pin,
+    Message,
+    More,
+    Agents,
+    Trash,
+    Box,
+    Slash,
+    At,
+    Eye,
+    List,
 }
 
 pub fn draw(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
     draw_scaled(ui, rect, icon, color, 1.0);
+}
+
+/// Draws `icon` so its longest side is exactly `size`, optically centered.
+/// Icons have different natural extents; use this where several share a row.
+pub fn draw_fitted(ui: &Ui, center: Pos2, size: f32, icon: Icon, color: Color32) {
+    // Drawn extents: left, top, right, bottom.
+    let (l, t, r, b) = match icon {
+        Icon::Box => (-5.8, -6.5, 5.8, 6.5),
+        Icon::Desktop => (-7.0, -6.0, 7.0, 7.0),
+        Icon::Cloud => (-6.5, -5.0, 7.0, 4.5),
+        Icon::Branch => (-6.0, -7.0, 7.0, 7.0),
+        Icon::Sliders => (-6.0, -6.3, 6.0, 5.3),
+        Icon::Shield => (-6.0, -7.0, 6.0, 7.0),
+        _ => (-7.0, -7.0, 7.0, 7.0),
+    };
+    let scale = size / f32::max(r - l, b - t);
+    let center = center - Vec2::new(l + r, t + b) * 0.5 * scale;
+    draw_scaled(
+        ui,
+        Rect::from_center_size(center, Vec2::splat(size)),
+        icon,
+        color,
+        scale,
+    );
 }
 
 fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
@@ -73,6 +109,29 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
         );
     };
     match icon {
+        Icon::Eye => {
+            // Two mirrored arcs around a pupil.
+            let lid = |sign: f32| {
+                (0..=24)
+                    .map(|i| {
+                        let t = i as f32 / 24.0;
+                        pt(
+                            -7.0 + 14.0 * t,
+                            sign * 4.6 * (std::f32::consts::PI * t).sin(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            p.add(egui::Shape::line(lid(-1.0), s));
+            p.add(egui::Shape::line(lid(1.0), s));
+            p.circle_stroke(c, 2.0 * scale, s);
+        }
+        Icon::List => {
+            for y in [-4.5, 0.0, 4.5] {
+                p.circle_filled(pt(-5.5, y), 1.1 * scale, color);
+                line((-2.0, y), (6.5, y));
+            }
+        }
         Icon::Check => {
             line((-5.0, 0.0), (-1.0, 4.0));
             line((-1.0, 4.0), (6.0, -4.0));
@@ -80,6 +139,40 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
         Icon::Plus => {
             line((-5.0, 0.0), (5.0, 0.0));
             line((0.0, -5.0), (0.0, 5.0));
+        }
+        Icon::Box => {
+            let hexagon = [
+                (0.0, -6.5),
+                (5.8, -3.2),
+                (5.8, 3.2),
+                (0.0, 6.5),
+                (-5.8, 3.2),
+                (-5.8, -3.2),
+            ];
+            p.add(egui::Shape::closed_line(
+                hexagon.iter().map(|(x, y)| pt(*x, *y)).collect(),
+                s,
+            ));
+            line((-5.8, -3.2), (0.0, 0.0));
+            line((5.8, -3.2), (0.0, 0.0));
+            line((0.0, 0.0), (0.0, 6.5));
+        }
+        Icon::Slash => {
+            outline(-6.0, -6.0, 12.0, 12.0, 3);
+            line((1.7, -3.2), (-1.7, 3.2));
+        }
+        Icon::At => {
+            p.circle_stroke(c, 2.5 * scale, s);
+            let mut path = vec![pt(2.5, -2.5), pt(2.5, 1.2)];
+            path.extend((0..=6).map(|step| {
+                let angle = std::f32::consts::PI * (1.0 - step as f32 / 6.0);
+                pt(4.35 + 1.85 * angle.cos(), 1.2 + 1.85 * angle.sin())
+            }));
+            path.extend((0..=32).map(|step| {
+                let angle = -(step as f32) / 32.0 * 1.68 * std::f32::consts::PI;
+                pt(6.2 * angle.cos(), 6.2 * angle.sin())
+            }));
+            p.add(egui::Shape::line(path, s));
         }
         Icon::Search => {
             p.circle_stroke(pt(-1.0, -1.0), 4.5 * scale, s);
@@ -139,6 +232,16 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
                 s,
             ));
         }
+        Icon::Pin => {
+            // Upright pushpin: cap, tapered body, wide collar and needle.
+            line((-3.5, -6.5), (3.5, -6.5));
+            line((-2.0, -6.5), (-2.5, -1.5));
+            line((2.0, -6.5), (2.5, -1.5));
+            line((-2.5, -1.5), (-5.0, 1.5));
+            line((2.5, -1.5), (5.0, 1.5));
+            line((-5.0, 1.5), (5.0, 1.5));
+            line((0.0, 1.5), (0.0, 7.0));
+        }
         Icon::ArrowUp => {
             line((0.0, 6.0), (0.0, -6.0));
             line((0.0, -6.0), (-4.0, -2.0));
@@ -158,6 +261,12 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
             line((-6.0, 0.0), (6.0, 0.0));
             line((6.0, 0.0), (2.0, -4.0));
             line((6.0, 0.0), (2.0, 4.0));
+        }
+        Icon::Return => {
+            line((6.0, -5.0), (6.0, 1.5));
+            line((6.0, 1.5), (-6.0, 1.5));
+            line((-6.0, 1.5), (-2.5, -2.0));
+            line((-6.0, 1.5), (-2.5, 5.0));
         }
         Icon::Globe => {
             p.circle_stroke(c, 6.5 * scale, s);
@@ -182,6 +291,13 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
                 ],
                 s,
             ));
+        }
+        Icon::Slack => {
+            // Crisp tilted hash mark recognizable at 12–16px.
+            line((-1.8, -5.5), (-3.0, 5.5));
+            line((3.0, -5.5), (1.8, 5.5));
+            line((-5.5, -2.0), (5.5, -2.0));
+            line((-5.5, 2.2), (5.5, 2.2));
         }
         Icon::Desktop => {
             outline(-7.0, -6.0, 14.0, 10.0, 2);
@@ -402,6 +518,26 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
             line((3.0, -5.0), (7.0, 0.0));
             line((7.0, 0.0), (3.0, 5.0));
         }
+        Icon::Message => {
+            let points = [
+                (-6., -5.),
+                (6., -5.),
+                (6., 3.),
+                (0., 3.),
+                (-4., 6.),
+                (-4., 3.),
+                (-6., 3.),
+                (-6., -5.),
+            ];
+            for edge in points.windows(2) {
+                line(edge[0], edge[1]);
+            }
+        }
+        Icon::More => {
+            for x in [-4., 0., 4.] {
+                p.circle_filled(pt(x, 0.), 0.95 * scale, color);
+            }
+        }
         Icon::Quote => {
             // Two filled quotation marks: a round head with a short curved tail.
             for dx in [-3.6_f32, 3.6] {
@@ -423,6 +559,24 @@ fn draw_scaled(ui: &Ui, rect: Rect, icon: Icon, color: Color32, scale: f32) {
                 Color32::TRANSPARENT,
                 Stroke::new(s.width, color),
             ));
+        }
+        Icon::Agents => {
+            // Overlapping diamonds (background tasks / subagents), matching quiet line weight.
+            p.add(egui::Shape::closed_line(
+                vec![pt(-2.0, -5.0), pt(2.5, 0.0), pt(-2.0, 5.0), pt(-6.5, 0.0)],
+                s,
+            ));
+            line((1.5, -4.5), (6.0, 0.0));
+            line((6.0, 0.0), (1.5, 4.5));
+        }
+        Icon::Trash => {
+            line((-5.5, -4.0), (5.5, -4.0));
+            line((-2.0, -6.0), (2.0, -6.0));
+            line((-2.0, -6.0), (-2.0, -4.0));
+            line((2.0, -6.0), (2.0, -4.0));
+            outline(-4.5, -4.0, 9.0, 10.0, 1);
+            line((-1.5, -1.5), (-1.5, 3.5));
+            line((1.5, -1.5), (1.5, 3.5));
         }
         Icon::Mic => {
             // Microphone capsule
@@ -467,25 +621,66 @@ pub fn chevron(ui: &Ui, rect: Rect, open: bool, color: Color32) {
 }
 
 pub fn button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
+    toolbar_control(ui, icon, tip, None)
+}
+
+pub fn toggle_button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool) -> Response {
+    toolbar_control(ui, icon, tip, Some(selected))
+}
+
+fn toolbar_control(ui: &mut Ui, icon: Icon, tip: &str, selection: Option<bool>) -> Response {
     let colors = crate::theme::palette(ui.ctx());
     let (rect, response) =
         ui.allocate_exact_size(Vec2::splat(ui.spacing().interact_size.y), Sense::click());
-    if response.hovered() {
-        ui.painter().rect_filled(rect, 6, colors.hover);
+    let selected = selection == Some(true);
+    let hot = ui.is_enabled() && (response.hovered() || response.has_focus());
+    if selected || hot {
+        ui.painter().rect_filled(
+            rect.shrink(1.0),
+            6,
+            if selected {
+                colors.accent_bg
+            } else {
+                colors.hover
+            },
+        );
     }
+    if response.has_focus() && ui.is_enabled() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            6,
+            Stroke::new(1.0, colors.muted),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let enabled = ui.is_enabled();
     draw(
         ui,
         rect,
         icon,
-        if response.hovered() {
+        if !enabled {
+            colors.dim.gamma_multiply(0.45)
+        } else if selected {
+            colors.accent
+        } else if hot {
             colors.text
         } else {
             colors.muted
         },
     );
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
+    response.widget_info(|| match selection {
+        Some(active) => {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, active, tip)
+        }
+        None => egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tip),
+    });
+    if enabled {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip)
+    } else {
+        response
+    }
 }
 
 /// Compact icon + label action with one hit target and no font-symbol fallback.

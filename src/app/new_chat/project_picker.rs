@@ -1,6 +1,7 @@
 //! Search only known project paths. Linked-worktree detection runs off the UI thread.
 use super::*;
 
+#[allow(dead_code)]
 #[derive(Default)]
 pub(in crate::app) struct Picker {
     owner: String,
@@ -18,10 +19,12 @@ fn cloud_popup_id() -> egui::Id {
     egui::Id::new("new-chat-cloud-repo-popup")
 }
 
+#[allow(dead_code)]
 fn popup_id() -> egui::Id {
     egui::Id::new("new-chat-project-popup")
 }
 
+#[allow(dead_code)]
 fn linked_worktree(path: &std::path::Path) -> bool {
     for ancestor in path.ancestors() {
         let git = ancestor.join(".git");
@@ -40,6 +43,7 @@ fn linked_worktree(path: &std::path::Path) -> bool {
     false
 }
 
+#[allow(dead_code)]
 fn display_path(path: &std::path::Path) -> String {
     if let Some(home) = dirs::home_dir()
         && let Ok(relative) = path.strip_prefix(home)
@@ -49,6 +53,7 @@ fn display_path(path: &std::path::Path) -> String {
     path.display().to_string()
 }
 
+#[allow(dead_code)]
 fn matches(path: &std::path::Path, query: &str) -> bool {
     let path = path.to_string_lossy().to_lowercase();
     query.split_whitespace().all(|word| path.contains(word))
@@ -75,6 +80,7 @@ pub(in crate::app) fn paint_text(
 }
 
 impl Picker {
+    #[allow(dead_code)]
     pub(in crate::app) fn show(
         &mut self,
         ui: &mut egui::Ui,

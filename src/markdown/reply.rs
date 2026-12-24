@@ -15,9 +15,14 @@ impl Item {
         }
         let marker_len = self.marker.len();
         let mut marked = LayoutJob::default();
-        let mut marker_format = format(ui.ctx(), false, false, false, false, false);
+        let ordered = self
+            .marker
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit());
+        let mut marker_format = format(ui.ctx(), ordered, false, false, false, false);
         marker_format.line_height = Some(21.0);
-        marker_format.color = theme::palette(ui.ctx()).muted;
+        marker_format.color = theme::palette(ui.ctx()).accent.gamma_multiply(0.92);
         marked.append(&self.marker, 0.0, marker_format);
         marked.text.push_str(&job.text);
         marked
@@ -35,7 +40,7 @@ impl Item {
         marked.align_baseline = true;
         *job = LayoutJob::default();
         let active = highlight_job(ui, &mut marked);
-        let mut galley = ui.fonts(|fonts| fonts.layout_job(marked));
+        let mut galley = pr_capsule::layout(ui, marked, links);
         // Keep marker and body in ONE selectable label. Only move placed rows:
         // bytes, sections, bidi cursors and baseline boxes survive unchanged.
         let galley_mut = Arc::make_mut(&mut galley);
@@ -165,15 +170,13 @@ pub(super) fn list(ui: &mut Ui, events: &[Event<'static>], top_level: bool) {
             Event::Start(Tag::Item) => {
                 let list_depth = lists.len();
                 let list = lists.last_mut().unwrap();
-                if top_level && list_depth == 1 && list.number.is_some() && list.siblings > 0 {
-                    ui.add_space(4.0);
-                    let y = ui.cursor().top();
-                    ui.painter().hline(
-                        ui.max_rect().x_range(),
-                        y,
-                        egui::Stroke::new(1.0, theme::palette(ui.ctx()).border.gamma_multiply(0.5)),
-                    );
-                    ui.add_space(9.0);
+                if list.siblings > 0 {
+                    // Clean Claude-style breathing room between items without full-width <hr> rules.
+                    ui.add_space(if top_level && list_depth == 1 && list.number.is_some() {
+                        8.0
+                    } else {
+                        1.5
+                    });
                 }
                 let marker = list
                     .number

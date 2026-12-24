@@ -74,6 +74,30 @@ test('authenticated model group metadata takes precedence without public hub pro
   assert.equal(body.data[0].supports_vision,true);
   assert.equal(calls.length,2);
 });
+test('published prices enrich only matching model IDs and do not replace explicit rates', async () => {
+  const {body} = await discover({data:[
+    {id:'sol',mode:'chat',max_input_tokens:1000000,input_cost_per_token:0.000002,
+      model_info:{output_cost_per_token:0.000010}},
+    {id:'opus',mode:'chat',max_input_tokens:200000},
+    {id:'unknown',mode:'chat',max_input_tokens:200000},
+  ]}, [
+    {model_group:'sol',input_cost_per_token:0.000020,output_cost_per_token:0.000030,
+      cache_read_input_token_cost:0.0000002,cache_creation_input_token_cost:null},
+    {model_group:'opus',input_cost_per_token:0.000004,output_cost_per_token:0.000020,
+      cache_read_input_token_cost:-1,cache_creation_input_token_cost:'0.000005'},
+  ]);
+  const [sol, opus, unknown] = body.data;
+  assert.equal(sol.input_cost_per_token,0.000002);
+  assert.equal(sol.output_cost_per_token,undefined);
+  assert.equal(sol.model_info.output_cost_per_token,0.000010);
+  assert.equal(sol.cache_read_input_token_cost,0.0000002);
+  assert.equal(sol.cache_creation_input_token_cost,undefined);
+  assert.equal(opus.input_cost_per_token,0.000004);
+  assert.equal(opus.output_cost_per_token,0.000020);
+  assert.equal(opus.cache_read_input_token_cost,undefined);
+  assert.equal(opus.cache_creation_input_token_cost,undefined);
+  assert.equal(unknown.input_cost_per_token,undefined);
+});
 test('missing or malformed hub leaves original discovery usable', async () => {
   const models = {data:[{id:'alias',mode:'chat',max_input_tokens:1000000}]};
   for(const [hub, options] of [[null,{hubFails:true}], [{error:'unsupported'},{}], [[{model_group:'alias',supports_reasoning:null,supports_vision:'unknown'}],{}]]) {

@@ -136,6 +136,9 @@ fn stamp(app: &Pui) -> u64 {
     hash_state(&app.state, &mut h);
     app.agents.nodes.len().hash(&mut h);
     for node in app.agents.nodes.values() {
+        if node.background {
+            continue;
+        }
         node.id.hash(&mut h);
         node.parent.hash(&mut h);
         node.name.hash(&mut h);
@@ -182,6 +185,7 @@ fn stamp(app: &Pui) -> u64 {
         }
     }
     app.tasks.parents.hash(&mut h);
+    sessions::parents_revision().hash(&mut h);
     h.finish()
 }
 /// Pull pinned descendants into a dedicated section and expose hidden descendants
@@ -219,9 +223,19 @@ fn session_key(path: &std::path::Path) -> String {
 }
 fn agent_key(app: &Pui, id: &str) -> Option<String> {
     let node = app.agents.nodes.get(id)?;
+    let state_path = if id == app.agents.active {
+        app.state.session_file.as_deref()
+    } else {
+        app.agents
+            .parked
+            .get(id)
+            .and_then(|chat| chat.state.session_file.as_deref())
+    }
+    .map(std::path::Path::new);
     Some(
         node.path
             .as_deref()
+            .or(state_path)
             .map(session_key)
             .unwrap_or_else(|| format!("agent:{id}")),
     )
@@ -308,8 +322,11 @@ pub(super) fn forest(app: &Pui) -> Vec<Branch> {
         }
         order.push(key.clone());
         rows.insert(key.clone(), row);
-        if let Some(parent_path) = meta.and_then(|meta| meta.parent_session.as_ref()) {
-            let parent_key = session_key(parent_path);
+        if let Some(parent_path) = meta
+            .and_then(|meta| meta.parent_session.clone())
+            .or_else(|| sessions::parent_for(&s.path))
+        {
+            let parent_key = session_key(&parent_path);
             if parent_key != key {
                 parents.insert(key, parent_key);
             }
@@ -318,12 +335,38 @@ pub(super) fn forest(app: &Pui) -> Vec<Branch> {
     // Reuse discovered session rows for known agents rather than duplicating a
     // second "agent workflows" list. Unsaved/queued workers still get a row.
     for node in app.agents.nodes.values() {
+        if node.background {
+            continue;
+        }
+        let state = if node.id == app.agents.active {
+            Some(&app.state)
+        } else {
+            app.agents.parked.get(&node.id).map(|chat| &chat.state)
+        };
+        let resolved_path = node
+            .path
+            .clone()
+            .or_else(|| state.and_then(|s| s.session_file.as_ref().map(PathBuf::from)));
         let key = agent_key(app, &node.id).unwrap();
+        let existing_key = if rows.contains_key(&key) {
+            Some(key.clone())
+        } else {
+            resolved_path.as_deref().and_then(|p| {
+                rows.iter()
+                    .find(|(_, row)| {
+                        row.path
+                            .as_deref()
+                            .is_some_and(|existing| same_path(existing, p))
+                    })
+                    .map(|(k, _)| k.clone())
+            })
+        };
+        let key = existing_key.unwrap_or(key);
         if !rows.contains_key(&key) {
             let mut row = empty(
                 key.clone(),
                 Target::Agent(node.id.clone()),
-                node.path.clone(),
+                resolved_path.clone(),
                 node.name.clone(),
                 node.cwd.clone(),
                 node.cwd.clone(),
@@ -334,11 +377,6 @@ pub(super) fn forest(app: &Pui) -> Vec<Branch> {
         }
         let row = rows.get_mut(&key).unwrap();
         row.status = node.status.clone();
-        let state = if node.id == app.agents.active {
-            Some(&app.state)
-        } else {
-            app.agents.parked.get(&node.id).map(|chat| &chat.state)
-        };
         // History is already loaded; inspecting its last message is O(1), not
         // a transcript scan or file read. Events supply fresh tool/stream time.
         let message_time = state

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdtemp,mkdir,symlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {stripTypeScriptTypes} from 'node:module';
 const source=stripTypeScriptTypes(await readFile(new URL('../scripts/rewind.ts',import.meta.url),'utf8'));
 const {installRewind,restoreCheckpoints,workspacePath,navigateKeepingFiles}=await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
@@ -61,7 +61,7 @@ test('native Pi SessionManager fork includes selected assistant response and pre
  const source=manager.getSessionFile();const before=await readFile(source,'utf8');const entries=manager.getEntries();
  h.ctx.sessionManager={getSessionFile:()=>source,getSessionDir:()=>sessions,getBranch:()=>manager.getBranch(),getEntries:()=>entries};
  const previous=process.env.PUI_PI_SDK;process.env.PUI_PI_SDK=root;
- try{const r=await h.command('fork','messages',response);assert.equal(r.success,true);assert.notEqual(r.path,source);assert.equal(await readFile(source,'utf8'),before);const fork=SessionManager.open(r.path);assert.ok(fork.getBranch().some(e=>e.id===first));assert.ok(fork.getBranch().some(e=>e.id===response),'Fork includes the selected response');assert.ok(!fork.getBranch().some(e=>e.id===second));
+ try{const r=await h.command('fork','messages',response);assert.equal(r.success,true);assert.notEqual(r.path,source);assert.equal(dirname(r.path),sessions,'Fork stays in the opened session folder under Pi 1.8+ SessionManager.open(path, sessionDir)');assert.equal(await readFile(source,'utf8'),before);const fork=SessionManager.open(r.path,sessions);assert.ok(fork.getBranch().some(e=>e.id===first));assert.ok(fork.getBranch().some(e=>e.id===response),'Fork includes the selected response');assert.ok(!fork.getBranch().some(e=>e.id===second));
  const invalid=await h.command('fork','messages',first);assert.equal(invalid.success,false);assert.match(invalid.error,/completed assistant response/);}
  finally{if(previous===undefined)delete process.env.PUI_PI_SDK;else process.env.PUI_PI_SDK=previous;}
 });

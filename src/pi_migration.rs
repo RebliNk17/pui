@@ -283,7 +283,10 @@ pub fn rewrite_stores(moved: &Moved) {
     let Some(data) = dirs::data_local_dir().map(|dir| dir.join("pui")) else {
         return;
     };
-    let mut files = vec![data.join("automation-v1/jobs.json")];
+    let mut files = vec![
+        data.join("automation-v1/jobs.json"),
+        data.join("chat-pins-v1/pins.json"),
+    ];
     if let Ok(tasks) = fs::read_dir(data.join("tasks-v1")) {
         files.extend(
             tasks

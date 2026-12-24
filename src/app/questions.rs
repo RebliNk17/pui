@@ -3,7 +3,7 @@ use super::*;
 
 const TITLE: &str = "Pui questions";
 
-mod components;
+pub(super) mod components;
 pub(super) mod designs;
 
 #[derive(Clone, Deserialize)]
@@ -85,6 +85,7 @@ enum Action {
     Skip,
     Back,
     Next,
+    Jump(usize),
     Cancel,
 }
 impl View {
@@ -114,20 +115,21 @@ impl View {
                 self.go((self.page + 1).min(request.questions.len() - 1), request);
                 return None;
             }
+            Action::Jump(page) => {
+                self.go(page.min(request.questions.len() - 1), request);
+                return None;
+            }
             Action::Custom => {
                 self.answers[self.page] = None;
-                self.custom_enabled[self.page] = !q.multi_select || !self.custom_enabled[self.page];
-                self.editing = self.custom_enabled[self.page];
+                self.custom_enabled[self.page] = true;
+                self.editing = true;
                 self.focus = true;
                 return None;
             }
             Action::SubmitCustom => {
-                let custom = self.custom_enabled[self.page] || q.options.is_empty();
-                let text = if custom {
-                    self.drafts[self.page].trim()
-                } else {
-                    ""
-                };
+                let text = self.drafts[self.page].trim();
+                let custom =
+                    !text.is_empty() || self.custom_enabled[self.page] || q.options.is_empty();
                 if (custom && text.is_empty()) || text.chars().count() > 4000 {
                     return None;
                 }
@@ -139,14 +141,15 @@ impl View {
                     .map(|(_, o)| o.label.clone())
                     .collect();
                 if !custom && selections.is_empty() {
-                    return None;
-                }
-                Answer {
-                    id: q.id.clone(),
-                    answer: text.into(),
-                    selections,
-                    custom,
-                    skipped: false,
+                    self.answers[self.page].clone()?
+                } else {
+                    Answer {
+                        id: q.id.clone(),
+                        answer: if custom { text.into() } else { String::new() },
+                        selections,
+                        custom,
+                        skipped: false,
+                    }
                 }
             }
             Action::Choose(index) => {
@@ -308,144 +311,206 @@ impl View {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.set_width(ui.available_width());
             ui.add_enabled_ui(!waiting, |ui| {
+                // Header: bold question title on left · color-coded clickable progress dots + clean × on right.
                 ui.horizontal(|ui| {
-                    icons::inline(ui, Icon::Details, colors.accent);
-                    ui.label(theme::small(ui, "A few quick questions"));
+                    let controls_w = if request.questions.len() > 1 {
+                        (request.questions.len() as f32 * 14.0 + 52.0).min(180.0)
+                    } else {
+                        32.0
+                    };
+                    let title_w = (ui.available_width() - controls_w).max(80.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(title_w, 24.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&q.question).size(14.5).strong())
+                                    .wrap(),
+                            );
+                        },
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Cancel").clicked() {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let cancel = icons::button(ui, Icon::Close, "Cancel questions (Esc)");
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new("question-cancel-rect"), cancel.rect);
+                        });
+                        if cancel.clicked() {
                             action = Some(Action::Cancel);
                         }
-                        if navigation_arrow(ui, true, self.page + 1 < request.questions.len())
-                            .clicked()
-                        {
-                            action = Some(Action::Next);
-                        }
-                        ui.label(theme::small(
-                            ui,
-                            format!("{} of {}", self.page + 1, request.questions.len()),
-                        ));
-                        if navigation_arrow(ui, false, self.page > 0).clicked() {
-                            action = Some(Action::Back);
+                        if request.questions.len() > 1 {
+                            let n = request.questions.len();
+                            let inner_w = 18.0 + (n - 1) as f32 * 8.0 + (n - 1) as f32 * 5.0;
+                            let pill_w = inner_w + 16.0;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(pill_w, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    egui::Frame::new()
+                                        .fill(prompt_ui::subtle(ui.ctx()))
+                                        .stroke(Stroke::new(1.0, colors.border))
+                                        .corner_radius(99)
+                                        .inner_margin(egui::Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            for idx in 0..n {
+                                                let is_cur = idx == self.page;
+                                                let ans = self.answers[idx].as_ref();
+                                                let (dot_color, status_text) = match ans {
+                                                    Some(a) if a.skipped => {
+                                                        (colors.amber, "Skipped".to_owned())
+                                                    }
+                                                    Some(a) => {
+                                                        let summary = if !a.answer.is_empty() {
+                                                            a.answer.clone()
+                                                        } else {
+                                                            a.selections.join(", ")
+                                                        };
+                                                        (
+                                                            colors.green,
+                                                            format!("Answered: {summary}"),
+                                                        )
+                                                    }
+                                                    None if is_cur => (
+                                                        colors.accent,
+                                                        "Current question".to_owned(),
+                                                    ),
+                                                    None => (colors.dim, "Unanswered".to_owned()),
+                                                };
+                                                let w = if is_cur { 18.0 } else { 8.0 };
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    Vec2::new(w, 8.0),
+                                                    Sense::click(),
+                                                );
+                                                ui.painter().rect_filled(rect, 99, dot_color);
+                                                let tip = format!(
+                                                    "Question {} of {} · {status_text}",
+                                                    idx + 1,
+                                                    n
+                                                );
+                                                let resp = resp
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(tip);
+                                                if resp.clicked() && !is_cur {
+                                                    action = Some(Action::Jump(idx));
+                                                }
+                                            }
+                                        });
+                                },
+                            );
                         }
                     });
                 });
+                if q.multi_select {
+                    ui.label(theme::small(ui, "Select all that apply"));
+                }
+                ui.add_space(2.0);
+                // Borderless hover-highlighted options list inside a bounded scroll viewport.
+                if !q.options.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("question-options", id, self.page))
+                        .min_scrolled_height(body_height)
+                        .max_height(body_height)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for (index, option) in q.options.iter().enumerate() {
+                                let selected = !self.editing && self.selected == index;
+                                let answer = self.answers[self.page].as_ref().is_some_and(|a| {
+                                    !a.custom && !a.skipped && a.answer == option.label
+                                });
+                                let checked = self.checked[self.page].contains(&index);
+                                let row = components::choice(
+                                    ui,
+                                    index + 1,
+                                    &option.label,
+                                    &option.description,
+                                    if q.multi_select { checked } else { answer },
+                                    selected,
+                                );
+                                if selected && moved {
+                                    row.scroll_to_me(Some(Align::Center));
+                                }
+                                if row.clicked() {
+                                    action = Some(Action::Choose(index));
+                                }
+                                ui.add_space(2.0);
+                            }
+                        });
+                }
+                // Always-ready inline custom answer bar + Skip + Next / Submit (Submit only on last question).
                 ui.add_space(4.0);
-                // Everything that can grow scrolls; navigation and submission
-                // stay visible even in the minimum supported window size.
-                egui::ScrollArea::vertical()
-                    .id_salt(("question-options", id, self.page))
-                    .min_scrolled_height(body_height)
-                    .max_height(body_height)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(
-                            egui::Label::new(RichText::new(&q.question).size(14.5).strong()).wrap(),
-                        );
-                        if q.multi_select {
-                            ui.label(theme::small(ui, "Select all that apply"));
-                        }
-                        ui.add_space(6.0);
-                        for (index, option) in q.options.iter().enumerate() {
-                            let selected = !self.editing && self.selected == index;
-                            let answer = self.answers[self.page].as_ref().is_some_and(|a| {
-                                !a.custom && !a.skipped && a.answer == option.label
-                            });
-                            let checked = self.checked[self.page].contains(&index);
-                            let row = components::choice(
-                                ui,
-                                index + 1,
-                                &option.label,
-                                &option.description,
-                                if q.multi_select { checked } else { answer },
-                                selected,
-                            );
-                            if selected && moved {
-                                row.scroll_to_me(Some(Align::Center));
-                            }
-                            if row.clicked() {
-                                action = Some(Action::Choose(index));
-                            }
-                            ui.add_space(2.0);
-                        }
-                        if !q.options.is_empty() {
-                            let row = components::choice(
-                                ui,
-                                q.options.len() + 1,
-                                "Something else",
-                                "Write your own answer",
-                                self.custom_enabled[self.page],
-                                !self.editing && self.selected == q.options.len(),
-                            );
-                            if self.selected == q.options.len() && moved {
-                                row.scroll_to_me(Some(Align::Center));
-                            }
-                            if row.clicked() {
-                                action = Some(Action::Custom);
-                            }
-                        }
-                        if self.editing {
-                            ui.add_space(8.0);
-                            let edit = components::editor(
-                                ui,
-                                &mut self.drafts[self.page],
-                                edit_id,
-                                self.focus && keyboard,
-                            );
-                            if edit.changed() {
-                                self.answers[self.page] = None;
-                            }
-                            if self.focus && keyboard {
-                                edit.request_focus();
-                                self.focus = false;
-                            }
-                            if keyboard
-                                && edit.has_focus()
-                                && ui.input_mut(|i| {
-                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                                })
+                let sep_y = ui.cursor().top();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(ui.cursor().left(), sep_y),
+                        egui::pos2(ui.cursor().left() + ui.available_width(), sep_y),
+                    ],
+                    Stroke::new(1.0, colors.border),
+                );
+                ui.add_space(8.0);
+                let is_last = self.page + 1 == request.questions.len();
+                let has_text = !self.drafts[self.page].trim().is_empty();
+                let can_primary = has_text
+                    || !self.checked[self.page].is_empty()
+                    || (!is_last)
+                    || self.answers[self.page].is_some();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let right_reserve = 2.0 * (prompt_ui::ACTION_WIDTH + 8.0);
+                    let input_w = (ui.available_width() - right_reserve).max(120.0);
+                    let edit = components::inline_custom_input(
+                        ui,
+                        &mut self.drafts[self.page],
+                        edit_id,
+                        input_w,
+                        self.editing && self.focus && keyboard,
+                        "Or type your own answer and press Enter…",
+                    );
+                    if edit.gained_focus() {
+                        self.editing = true;
+                        self.custom_enabled[self.page] = true;
+                    }
+                    if edit.lost_focus()
+                        && self.drafts[self.page].trim().is_empty()
+                        && !q.options.is_empty()
+                    {
+                        self.editing = false;
+                        self.custom_enabled[self.page] = false;
+                    }
+                    if edit.changed() {
+                        self.answers[self.page] = None;
+                        self.custom_enabled[self.page] = !self.drafts[self.page].trim().is_empty();
+                    }
+                    if self.editing && self.focus && keyboard {
+                        edit.request_focus();
+                        self.focus = false;
+                    }
+                    if keyboard
+                        && (edit.lost_focus() || edit.has_focus())
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                    {
+                        action = Some(Action::SubmitCustom);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if components::submit(ui, can_primary, is_last).clicked() {
+                            if has_text
+                                || !self.checked[self.page].is_empty()
+                                || self.answers[self.page].is_some()
                             {
                                 action = Some(Action::SubmitCustom);
+                            } else if !is_last {
+                                action = Some(Action::Next);
                             }
                         }
-                    });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Skip")
-                        .on_hover_text("Leave this question unanswered")
-                        .clicked()
-                    {
-                        action = Some(Action::Skip);
-                    }
-                    components::right_aligned(ui, |ui| {
-                        let can_submit = if self.editing {
-                            !self.drafts[self.page].trim().is_empty()
-                        } else {
-                            !self.checked[self.page].is_empty()
-                        };
-                        if (self.editing || q.multi_select)
-                            && components::submit(
-                                ui,
-                                can_submit,
-                                self.page + 1 == request.questions.len(),
-                            )
+                        if components::skip(ui)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Leave this question unanswered")
                             .clicked()
                         {
-                            action = Some(Action::SubmitCustom);
+                            action = Some(Action::Skip);
                         }
-                        ui.add(
-                            egui::Label::new(theme::small(
-                                ui,
-                                if self.editing {
-                                    "Enter: answer · Shift+Enter: new line"
-                                } else if q.multi_select {
-                                    "1–9 / Space: toggle · Enter: confirm"
-                                } else {
-                                    "1–9: choose · ↑↓ navigate · Enter: select"
-                                },
-                            ))
-                            .wrap(),
-                        );
                     });
                 });
             });
@@ -500,21 +565,10 @@ fn navigation_arrow(ui: &mut egui::Ui, next: bool, enabled: bool) -> egui::Respo
     })
 }
 
-fn content_height(ui: &egui::Ui, question: &Question, editing: bool) -> f32 {
-    // The bottom composer panel starts with its previous height. A ScrollArea
-    // sized from that remaining space can never grow beyond its first 64 px.
-    // Measure the wrapped rows instead, so ordinary sets show every choice.
+fn content_height(ui: &egui::Ui, question: &Question, _editing: bool) -> f32 {
+    // Measure only the option rows inside the scroll area; header + inline
+    // custom answer bar render cleanly outside the scroll viewport.
     let width = (ui.available_width() - 26.0).max(100.0);
-    let heading = ui
-        .painter()
-        .layout(
-            question.question.clone(),
-            FontId::proportional(14.5),
-            theme::palette(ui.ctx()).text,
-            width,
-        )
-        .size()
-        .y;
     let options = question
         .options
         .iter()
@@ -524,16 +578,11 @@ fn content_height(ui: &egui::Ui, question: &Question, editing: bool) -> f32 {
                 + 2.0
         })
         .sum::<f32>();
-    heading
-        + 16.0
-        + if question.multi_select { 20.0 } else { 0.0 }
-        + options
-        + if question.options.is_empty() {
-            0.0
-        } else {
-            components::row_height(ui, "Something else", "Write your own answer", width) + 8.0
-        }
-        + if editing { 72.0 } else { 0.0 }
+    options.max(if question.options.is_empty() {
+        0.0
+    } else {
+        44.0
+    })
 }
 
 #[cfg(test)]

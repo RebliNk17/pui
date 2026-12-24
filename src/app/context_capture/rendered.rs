@@ -20,12 +20,17 @@ pub(crate) fn offer(response: &egui::Response, label: &str, text: &str) {
             .unwrap_or(false);
     source::menu(response, source::Kind::Rendered, demo, |range| {
         let range = if demo { Some(9..21) } else { range };
-        (
-            range
-                .and_then(|range| selected(text, range, label))
-                .map(Arc::new),
-            None,
-        )
+        let selected = range
+            .and_then(|range| selected(text, range, label))
+            .map(Arc::new);
+        let excerpt = (!text.trim().is_empty()).then(|| {
+            Arc::new(Snippet {
+                label: format!("{label} · rendered block (not Markdown source)"),
+                text: source::bounded(text),
+                ask: None,
+            })
+        });
+        (selected, excerpt)
     });
 }
 fn selected(text: &str, range: Range<usize>, label: &str) -> Option<Snippet> {

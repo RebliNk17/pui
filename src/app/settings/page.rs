@@ -1,12 +1,13 @@
 //! Full-window settings, independent of the conversation and its agent lifecycle.
-use super::*;
+use super::{search_index::SearchEntry, *};
+use crate::app::reveal;
 
 #[cfg(test)]
 #[path = "design_tests.rs"]
 mod design_tests;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Hash)]
-enum Page {
+pub(super) enum Page {
     #[default]
     General,
     Appearance,
@@ -16,50 +17,90 @@ enum Page {
     Models,
     Providers,
     Resources,
+    Marketplace,
+    Hooks,
+    Memory,
+    Personas,
+    Insights,
     Remote,
 }
 impl Page {
-    const ALL: [Self; 9] = [
-        Self::General,
-        Self::Appearance,
-        Self::Notifications,
-        Self::Shortcuts,
-        Self::Remote,
-        Self::Permissions,
-        Self::Providers,
-        Self::Models,
-        Self::Resources,
+    const GROUPS: [(&'static str, &'static [Self]); 3] = [
+        (
+            "Workspace",
+            &[
+                Self::General,
+                Self::Appearance,
+                Self::Notifications,
+                Self::Shortcuts,
+            ],
+        ),
+        (
+            "Agent behavior",
+            &[
+                Self::Permissions,
+                Self::Hooks,
+                Self::Memory,
+                Self::Personas,
+                Self::Insights,
+            ],
+        ),
+        (
+            "Connections & tools",
+            &[
+                Self::Providers,
+                Self::Models,
+                Self::Resources,
+                Self::Marketplace,
+                Self::Remote,
+            ],
+        ),
     ];
-    fn title(self) -> &'static str {
+    pub(super) fn all() -> impl Iterator<Item = Self> {
+        Self::GROUPS
+            .into_iter()
+            .flat_map(|(_, pages)| pages.iter().copied())
+    }
+    pub(super) fn title(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Notifications => "Notifications",
             Self::Shortcuts => "Keyboard shortcuts",
             Self::Permissions => "Permissions",
+            Self::Hooks => "Hooks",
+            Self::Memory => "Memory",
+            Self::Personas => "Personas",
+            Self::Insights => "Insights",
             Self::Models => "Models",
             Self::Providers => "Providers",
             Self::Resources => "Resources",
+            Self::Marketplace => "Marketplace",
             Self::Remote => "Remote & Mobile",
         }
     }
     fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "Messages, context and agent runtime defaults.",
-            Self::Appearance => "Choose a theme, workspace layout and interface scale.",
-            Self::Notifications => "Choose how agents let you know their work is finished.",
-            Self::Shortcuts => "Shortcuts available across Pui.",
+            Self::General => "Manage messages, context, agent defaults and updates.",
+            Self::Appearance => "Choose your theme, layout and interface scale.",
+            Self::Notifications => "Choose how Pui notifies you when work is complete.",
+            Self::Shortcuts => "Keyboard commands across Pui.",
             Self::Permissions => "Choose what your agent can do without asking.",
-            Self::Models => "Defaults for new chats and the models Pi provides.",
-            Self::Providers => "Connected model providers, managed by Pi.",
+            Self::Hooks => "Run shell commands when agent events occur.",
+            Self::Memory => "Keep preferences and project conventions across chats.",
+            Self::Personas => "Manage reusable profiles for subagents.",
+            Self::Insights => "Review spending, cache usage and tool failures.",
+            Self::Models => "Manage available models and defaults for new chats.",
+            Self::Providers => "Connect and manage model providers.",
             Self::Resources => "Manage skills, MCP servers, extensions and Pi packages.",
-            Self::Remote => "Connect Pui Mobile on Android (and iOS) to this host over Tailscale.",
+            Self::Marketplace => "Browse MCP servers, skills, hook packs and personas.",
+            Self::Remote => "Connect Pui Mobile to this computer over Tailscale.",
         }
     }
-    fn keywords(self) -> &'static str {
+    pub(super) fn keywords(self) -> &'static str {
         match self {
             Self::General => {
-                "steer queue messages enter context compact tokens worker concurrency updates auto check download install"
+                "steer queue messages enter autocomplete ghost text suggestions context compact tokens worker concurrency worktrees stale cleanup updates auto check download install auto archive inactive chats days 30"
             }
             Self::Appearance => {
                 "layout sidebar inspector scale zoom reset dark light theme color styles midnight ivory forest sage plum rose classic neutral"
@@ -68,7 +109,19 @@ impl Page {
                 "sound completion alerts desktop macos permission notification test"
             }
             Self::Shortcuts => "keyboard shortcuts keys command control enter escape",
-            Self::Permissions => "manual auto accept edits plan dont ask classifier safety tools",
+            Self::Permissions => {
+                "manual auto accept edits plan dont ask classifier safety tools sandbox seatbelt local strict network rules allow deny fallback approval"
+            }
+            Self::Hooks => {
+                "hooks pretooluse posttooluse stop sessionstart userpromptsubmit rustfmt prettier automation guard"
+            }
+            Self::Memory => "memory auto remember preferences gotchas agents.md learned pin export",
+            Self::Personas => {
+                "personas subagents profiles claude agents security auditor reviewer test writer"
+            }
+            Self::Insights => {
+                "insights analytics friction spend tokens cache hit rate tool failures dashboard"
+            }
             Self::Models => "model reasoning effort thinking pricing context provider",
             Self::Providers => {
                 "provider authentication login credentials catalog claude code subscription anthropic openai compatible endpoint local ollama lm studio vllm discover models"
@@ -76,8 +129,11 @@ impl Page {
             Self::Resources => {
                 "skills mcp servers extensions packages install remove prompts templates themes plugins"
             }
+            Self::Marketplace => {
+                "marketplace catalog install mcp atlassian linear sentry playwright skills hooks personas"
+            }
             Self::Remote => {
-                "remote mobile android ios phone tailscale qr pairing token websocket server cloud"
+                "remote mobile android ios phone tailscale qr pairing token websocket server cloud teleport"
             }
         }
     }
@@ -88,140 +144,35 @@ impl Page {
             Self::Notifications => Icon::Bell,
             Self::Shortcuts => Icon::Command,
             Self::Permissions => Icon::Shield,
+            Self::Hooks => Icon::Terminal,
+            Self::Memory => Icon::Details,
+            Self::Personas => Icon::Agents,
+            Self::Insights => Icon::Inspect,
             Self::Models => Icon::Code,
             Self::Providers => Icon::Branch,
             Self::Resources => Icon::Code,
+            Self::Marketplace => Icon::Globe,
             Self::Remote => Icon::Phone,
         }
     }
     fn matches(self, query: &str) -> bool {
-        format!("{} {}", self.title(), self.keywords())
-            .to_lowercase()
-            .contains(query)
+        query.is_empty()
+            || format!("{} {}", self.title(), self.keywords())
+                .to_lowercase()
+                .contains(query)
+            || matching_settings(self, query).next().is_some()
     }
 }
-pub(in crate::app) struct SearchEntry {
-    pub title: &'static str,
-    pub page: &'static str,
-    pub keywords: &'static str,
-}
-
-/// Curated setting labels and aliases only; never search credentials/config values.
-pub(in crate::app) fn search_entries() -> Vec<SearchEntry> {
-    let mut entries: Vec<_> = Page::ALL
-        .into_iter()
-        .map(|page| SearchEntry {
-            title: page.title(),
-            page: page.title(),
-            keywords: page.keywords(),
-        })
-        .collect();
-    for (title, page, keywords) in [
-        (
-            "Messages while working",
-            "General",
-            "steer queue delivery enter",
-        ),
-        (
-            "Model context window",
-            "Models",
-            "context window max tokens limit override vision reasoning fallback pricing edit model",
-        ),
-        (
-            "Default model for new chats",
-            "Models",
-            "default model thinking effort new chat pi settings",
-        ),
-        (
-            "Auto compact at",
-            "General",
-            "context summarizing tokens threshold percentage compaction",
-        ),
-        (
-            "Keep recent context",
-            "General",
-            "tokens summarize retention",
-        ),
-        (
-            "Worker concurrency ceiling",
-            "General",
-            "agents subagents parallel limit",
-        ),
-        (
-            "Automatically check for updates",
-            "General",
-            "updates github release download install version",
-        ),
-        (
-            "Pi version",
-            "General",
-            "pi runtime harness agent version bundled",
-        ),
-        (
-            "Theme mode and colors",
-            "Appearance",
-            "dark light styles midnight ivory forest sage plum rose classic",
-        ),
-        ("Session sidebar", "Appearance", "layout show hide panel"),
-        (
-            "Inspector layout",
-            "Appearance",
-            "detail cards reset workspace",
-        ),
-        ("Interface scale", "Appearance", "zoom font text size"),
-        (
-            "Completion sound",
-            "Notifications",
-            "audio alerts finished deleted chat",
-        ),
-        (
-            "OS notification",
-            "Notifications",
-            "desktop banner macos access permission",
-        ),
-        (
-            "Permission mode",
-            "Permissions",
-            "manual auto accept edits plan dont ask bypass classifier safety approval tools",
-        ),
-        (
-            "Bypass confirmation",
-            "Permissions",
-            "dont ask again reset remember bypass warning confirmation",
-        ),
-        (
-            "Models and thinking levels",
-            "Models",
-            "reasoning effort pricing context",
-        ),
-        (
-            "Provider authentication",
-            "Providers",
-            "login credentials connected model catalog claude code subscription anthropic",
-        ),
-        (
-            "OpenAI-compatible endpoint & auto model discovery",
-            "Providers",
-            "local openai ollama lm studio vllm llamacpp models.json discover",
-        ),
-        (
-            "Skills and extensions",
-            "Resources",
-            "install packages prompts templates plugins themes",
-        ),
-        (
-            "MCP servers",
-            "Resources",
-            "tools http stdio connections configuration",
-        ),
-    ] {
-        entries.push(SearchEntry {
-            title,
-            page,
-            keywords,
-        });
-    }
-    entries
+/// Settings on `page` that match the sidebar's search; the page's own name does not count.
+fn matching_settings(page: Page, query: &str) -> impl Iterator<Item = SearchEntry> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_owned).collect();
+    search_entries().filter(move |entry| {
+        let text = format!("{} {} {}", entry.title, entry.section, entry.keywords).to_lowercase();
+        !words.is_empty()
+            && !entry.is_page()
+            && entry.page == page.title()
+            && words.iter().all(|word| text.contains(word))
+    })
 }
 
 #[derive(Default)]
@@ -241,6 +192,9 @@ pub(in crate::app) struct View {
     default_open: bool,
     default_list: crate::app::model_picker::ListState,
     defaults_error: Option<String>,
+    auto_allow_text: String,
+    auto_deny_text: String,
+    auto_rules_synced: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl View {
@@ -263,20 +217,200 @@ impl View {
             self.search.clear();
             return;
         }
-        if let Some(page) = Page::ALL
-            .into_iter()
-            .find(|p| p.title().eq_ignore_ascii_case(name))
-        {
+        if let Some(page) = Page::all().find(|p| p.title().eq_ignore_ascii_case(name)) {
             self.page = page;
             self.search.clear();
         }
     }
+
+    /// Opens a setting: its page, scrolled to the row, which is marked briefly.
+    pub(in crate::app) fn reveal(&mut self, ctx: &egui::Context, entry: &SearchEntry) {
+        self.select(entry.page);
+        if entry.is_page() {
+            reveal::clear(ctx);
+            return;
+        }
+        if self.page == Page::Resources {
+            self.resources.select_category(entry.anchor);
+        }
+        reveal::request(ctx, entry.anchor, entry.fallback);
+    }
+    pub(in crate::app) fn reveal_model(&mut self, ctx: &egui::Context, provider: &str, id: &str) {
+        self.select(Page::Models.title());
+        self.models_search.clear();
+        reveal::request(
+            ctx,
+            &format!("model:{provider}/{id}"),
+            Some("Available models"),
+        );
+    }
+    pub(in crate::app) fn reveal_provider(&mut self, ctx: &egui::Context, id: &str) {
+        self.select(Page::Providers.title());
+        reveal::request(ctx, &format!("provider:{id}"), Some("Accounts"));
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::palette(ui.ctx());
+        let search_id = ui.make_persistent_id("settings-search");
+        let focused = ui.memory(|m| m.has_focus(search_id));
+        let search = egui::Frame::new()
+            .fill(colors.bg)
+            .stroke(Stroke::new(
+                1.0,
+                if focused {
+                    colors.accent
+                } else {
+                    colors.border
+                },
+            ))
+            .corner_radius(7)
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    // The frame's 1px border adds the rest.
+                    Vec2::new(ui.available_width(), theme::CONTROL_HEIGHT - 2.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(ui.available_width());
+                        // Icon and text line up with the page rows below.
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(7.5);
+                        let (icon, click) =
+                            ui.allocate_exact_size(Vec2::splat(13.0), Sense::click());
+                        icons::draw(ui, icon, Icon::Search, colors.muted);
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new("settings-search-icon"), icon)
+                        });
+                        ui.add_space(12.5);
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .id(search_id)
+                                .frame(false)
+                                .hint_text(RichText::new("Search settings").color(colors.dim))
+                                .font(FontId::proportional(12.0))
+                                .margin(egui::Margin::ZERO)
+                                .desired_width((ui.available_width() - 8.0).max(24.0)),
+                        );
+                        if click.clicked() {
+                            edit.request_focus();
+                        }
+                        edit
+                    },
+                )
+                .inner
+            })
+            .inner;
+        let query = self.search.trim().to_lowercase();
+        if !self.page.matches(&query)
+            && let Some(page) = Page::all().find(|p| p.matches(&query))
+        {
+            self.page = page;
+        }
+        let mut chosen = None;
+        if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            chosen = matching_settings(self.page, &query)
+                .next()
+                .or_else(|| Page::all().find_map(|p| matching_settings(p, &query).next()));
+        }
+
+        ui.add_space(6.0);
+        let mut list = egui::ScrollArea::vertical()
+            .id_salt("settings-pages")
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false]);
+        if search.changed() {
+            list = list.vertical_scroll_offset(0.0);
+        }
+        list.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let mut any = false;
+            for (group, pages) in Page::GROUPS {
+                let mut matches = pages
+                    .iter()
+                    .copied()
+                    .filter(|p| p.matches(&query))
+                    .peekable();
+                if matches.peek().is_none() {
+                    continue;
+                }
+                if any {
+                    ui.add_space(12.0);
+                }
+                any = true;
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(7, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(group).size(11.0).strong().color(colors.muted));
+                    });
+                for page in matches {
+                    if navigation(ui, page, self.page == page).clicked() {
+                        self.page = page;
+                    }
+                    for entry in matching_settings(page, &query) {
+                        if setting_link(ui, &entry).clicked() {
+                            chosen = Some(entry);
+                        }
+                    }
+                }
+            }
+            if !any {
+                ui.label(theme::small(ui, "No matching settings"));
+                ui.add_space(4.0);
+                if prompt_ui::button(ui, "Clear search", prompt_ui::Button::Secondary, true)
+                    .clicked()
+                {
+                    self.search.clear();
+                    search.request_focus();
+                }
+            }
+        });
+        if let Some(entry) = chosen {
+            // Keep the query, so the other matches stay one click away.
+            let search = std::mem::take(&mut self.search);
+            self.reveal(ui.ctx(), &entry);
+            self.search = search;
+        }
+    }
+}
+
+fn setting_link(ui: &mut egui::Ui, entry: &SearchEntry) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 6, colors.surface);
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        entry.title.into(),
+        FontId::proportional(11.5),
+        if response.hovered() {
+            colors.text
+        } else {
+            colors.muted
+        },
+    );
+    job.wrap.max_width = rect.width() - 42.0;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        rect.left_center() + egui::vec2(34.0, -galley.size().y / 2.0),
+        galley,
+        colors.muted,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), entry.title)
+    });
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(entry.context())
 }
 
 pub(in crate::app) fn section(ui: &mut egui::Ui, title: &str, description: &str) {
     let colors = crate::theme::palette(ui.ctx());
     ui.add_space(24.0);
-    ui.label(RichText::new(title).size(13.0).strong().color(colors.text));
+    let heading = ui.label(RichText::new(title).size(13.0).strong().color(colors.text));
+    reveal::mark(ui, title, heading.rect.expand(7.0), true);
     if !description.is_empty() {
         ui.add(egui::Label::new(RichText::new(description).size(12.0).color(colors.muted)).wrap());
     }
@@ -296,15 +430,18 @@ pub(in crate::app) fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) 
         });
 }
 pub(super) fn note(ui: &mut egui::Ui, title: &str, description: &str) {
-    let colors = theme::palette(ui.ctx());
-    card(ui, |ui| {
-        egui::Frame::new().inner_margin(18).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
-            ui.label(RichText::new(title).size(13.0).strong().color(colors.text));
-            ui.add(
-                egui::Label::new(RichText::new(description).size(12.0).color(colors.muted)).wrap(),
-            );
+    reveal::around(ui, title, |ui| {
+        let colors = theme::palette(ui.ctx());
+        card(ui, |ui| {
+            egui::Frame::new().inner_margin(18).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(RichText::new(title).size(13.0).strong().color(colors.text));
+                ui.add(
+                    egui::Label::new(RichText::new(description).size(12.0).color(colors.muted))
+                        .wrap(),
+                );
+            });
         });
     });
 }
@@ -325,57 +462,61 @@ pub(super) fn provider_row(
     description: &str,
     body: impl FnOnce(&mut egui::Ui),
 ) {
-    let colors = crate::theme::palette(ui.ctx());
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(18, 14))
-        .show(ui, |ui| {
-            let width = ui.available_width();
-            let controls = (width * 0.46).clamp(190.0, 340.0);
-            let origin = ui.cursor().min;
-            let icon_w = 24.0;
-            let label_width = (width - controls - icon_w - 18.0).max(80.0);
-            let mut labels = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt((provider, title, "label"))
-                    .max_rect(egui::Rect::from_min_size(
-                        origin + Vec2::new(icon_w, 0.0),
-                        Vec2::new(label_width, 30.0),
-                    ))
-                    .layout(Layout::top_down(Align::LEFT)),
-            );
-            labels.set_width(label_width);
-            labels.spacing_mut().item_spacing.y = 3.0;
-            labels.add(egui::Label::new(RichText::new(title).size(13.0).color(colors.text)).wrap());
-            if !description.is_empty() {
-                labels.add(
-                    egui::Label::new(RichText::new(description).size(11.5).color(colors.muted))
-                        .wrap(),
+    reveal::around(ui, &format!("provider:{provider}"), |ui| {
+        let colors = crate::theme::palette(ui.ctx());
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                let width = ui.available_width();
+                let controls = (width * 0.46).clamp(190.0, 340.0);
+                let origin = ui.cursor().min;
+                let icon_w = 24.0;
+                let label_width = (width - controls - icon_w - 18.0).max(80.0);
+                let mut labels = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt((provider, title, "label"))
+                        .max_rect(egui::Rect::from_min_size(
+                            origin + Vec2::new(icon_w, 0.0),
+                            Vec2::new(label_width, 30.0),
+                        ))
+                        .layout(Layout::top_down(Align::LEFT)),
                 );
-            }
-            let height = labels.min_rect().height().max(theme::CONTROL_HEIGHT);
-            crate::icons::draw_provider(
-                ui,
-                egui::Rect::from_center_size(
-                    egui::pos2(origin.x + 8.0, origin.y + height * 0.5),
-                    Vec2::splat(16.0),
-                ),
-                provider,
-            );
-            let mut right = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt((provider, title, "control"))
-                    .max_rect(egui::Rect::from_min_size(
-                        egui::pos2(origin.x + width - controls, origin.y),
-                        Vec2::new(controls, height),
-                    ))
-                    .layout(Layout::right_to_left(Align::Center)),
-            );
-            right.set_width(controls);
-            right.set_height(height);
-            right.spacing_mut().item_spacing.x = 8.0;
-            body(&mut right);
-            ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-        });
+                labels.set_width(label_width);
+                labels.spacing_mut().item_spacing.y = 3.0;
+                labels.add(
+                    egui::Label::new(RichText::new(title).size(13.0).color(colors.text)).wrap(),
+                );
+                if !description.is_empty() {
+                    labels.add(
+                        egui::Label::new(RichText::new(description).size(11.5).color(colors.muted))
+                            .wrap(),
+                    );
+                }
+                let height = labels.min_rect().height().max(theme::CONTROL_HEIGHT);
+                crate::icons::draw_provider(
+                    ui,
+                    egui::Rect::from_center_size(
+                        egui::pos2(origin.x + 8.0, origin.y + height * 0.5),
+                        Vec2::splat(16.0),
+                    ),
+                    provider,
+                );
+                let mut right = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt((provider, title, "control"))
+                        .max_rect(egui::Rect::from_min_size(
+                            egui::pos2(origin.x + width - controls, origin.y),
+                            Vec2::new(controls, height),
+                        ))
+                        .layout(Layout::right_to_left(Align::Center)),
+                );
+                right.set_width(controls);
+                right.set_height(height);
+                right.spacing_mut().item_spacing.x = 8.0;
+                body(&mut right);
+                ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+            });
+    });
 }
 
 pub(in crate::app) fn row(
@@ -384,12 +525,44 @@ pub(in crate::app) fn row(
     description: &str,
     body: impl FnOnce(&mut egui::Ui),
 ) {
-    let colors = crate::theme::palette(ui.ctx());
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(18, 16))
-        .show(ui, |ui| {
+    settings_row(
+        ui,
+        title,
+        description,
+        egui::Margin::symmetric(18, 16),
+        None,
+        body,
+    );
+}
+
+pub(in crate::app) fn compact_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    settings_row(
+        ui,
+        title,
+        "",
+        egui::Margin::symmetric(0, 4),
+        Some(40.),
+        body,
+    );
+}
+
+fn settings_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    padding: egui::Margin,
+    control_width: Option<f32>,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    reveal::around(ui, title, |ui| {
+        let colors = crate::theme::palette(ui.ctx());
+        egui::Frame::new().inner_margin(padding).show(ui, |ui| {
             let width = ui.available_width();
-            let controls = (width * 0.40).clamp(180.0, 260.0);
+            let controls = control_width.unwrap_or_else(|| (width * 0.40).clamp(180.0, 260.0));
             // Pin both columns to the card's edges. A horizontal auto-sized
             // child shrinks to its label and makes the control drift per row.
             let origin = ui.cursor().min;
@@ -405,6 +578,19 @@ pub(in crate::app) fn row(
             );
             labels.set_width(label_width);
             labels.spacing_mut().item_spacing.y = 4.0;
+            if control_width.is_some() && description.is_empty() {
+                // A lone title sits on the control's center line.
+                let text = labels.fonts(|f| {
+                    f.layout(
+                        title.to_owned(),
+                        egui::FontId::proportional(13.0),
+                        colors.text,
+                        label_width,
+                    )
+                });
+                let slack = theme::CONTROL_HEIGHT - text.size().y;
+                labels.add_space((slack * 0.5).max(0.0));
+            }
             labels.add(egui::Label::new(RichText::new(title).size(13.0).color(colors.text)).wrap());
             if !description.is_empty() {
                 labels.add(
@@ -431,6 +617,7 @@ pub(in crate::app) fn row(
                 Sense::hover(),
             );
         });
+    });
 }
 pub(in crate::app) fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) {
     let colors = theme::palette(ui.ctx());
@@ -444,6 +631,13 @@ pub(in crate::app) fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) {
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, title)
+    });
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(("settings-toggle-rect", title)),
+            (target, ui.is_enabled()),
+        );
     });
     let fill = if *value {
         colors.switch_on
@@ -482,10 +676,15 @@ fn keycaps(ui: &mut egui::Ui, keys: &[&str]) {
 }
 fn navigation(ui: &mut egui::Ui, page: Page, selected: bool) -> egui::Response {
     let colors = crate::theme::palette(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), theme::CONTROL_HEIGHT),
+    let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), theme::CONTROL_HEIGHT));
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("settings-page", page)),
         Sense::click(),
     );
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     if selected || response.hovered() {
         ui.painter().rect_filled(
             rect,
@@ -495,6 +694,14 @@ fn navigation(ui: &mut egui::Ui, page: Page, selected: bool) -> egui::Response {
             } else {
                 colors.surface
             },
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            8,
+            Stroke::new(1.0, colors.accent),
+            egui::StrokeKind::Inside,
         );
     }
     icons::draw(
@@ -543,11 +750,7 @@ pub(super) struct Dropdown<'a> {
 fn model_label(model: &protocol::Model) -> String {
     format!(
         "{} · {}",
-        if model.name.is_empty() {
-            &model.id
-        } else {
-            &model.name
-        },
+        crate::model_names::display(&model.name, &model.id),
         crate::accounts::display_provider(&model.provider)
     )
 }
@@ -707,7 +910,8 @@ impl Pui {
         let alerts_before = self.prefs.notifications;
         let theme_before = (self.prefs.theme, self.prefs.color_styles);
 
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        if !self.worktree_cleanup.any_dialog_open()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             && (self.settings_view.page != Page::Resources
                 || !self.settings_view.resources.escape())
             && !self.settings_view.providers.escape()
@@ -717,12 +921,6 @@ impl Pui {
         {
             self.settings_open = false;
             self.focus_composer = true;
-        }
-        let query = self.settings_view.search.trim().to_lowercase();
-        if !query.is_empty() && !self.settings_view.page.matches(&query) {
-            if let Some(page) = Page::ALL.into_iter().find(|p| p.matches(&query)) {
-                self.settings_view.page = page;
-            }
         }
         self.settings_navigation_header(ctx);
         egui::SidePanel::left("settings-navigation")
@@ -734,43 +932,19 @@ impl Pui {
                     .fill(colors.settings_nav)
                     .inner_margin(12),
             )
-            .show(ctx, |ui| {
-                ui.add_space(8.0);
-                ui.add(
-                    theme::text_field(&mut self.settings_view.search, "Search settings")
-                        .id_salt("settings-search")
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(13.0);
-                for (group, pages) in [("App", &Page::ALL[..5]), ("Agent", &Page::ALL[5..])] {
-                    let visible: Vec<_> = pages
-                        .iter()
-                        .copied()
-                        .filter(|p| p.matches(&query))
-                        .collect();
-                    if visible.is_empty() {
-                        continue;
-                    }
-                    ui.label(RichText::new(group).size(11.0).color(colors.dim));
-                    ui.add_space(3.0);
-                    for page in visible {
-                        if navigation(ui, page, self.settings_view.page == page).clicked() {
-                            self.settings_view.page = page;
-                        }
-                    }
-                    ui.add_space(18.0);
-                }
-                if !query.is_empty() && !Page::ALL.iter().any(|p| p.matches(&query)) {
-                    ui.label(theme::small(ui, "No matching settings"));
-                }
-            });
+            .show(ctx, |ui| self.settings_view.sidebar(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(colors.settings_bg))
             .show(ctx, |ui| {
-                // Keep native titlebar dragging available in the blank top margin.
+                // Keep native titlebar dragging within the page's blank top margin.
+                let top_margin = if self.settings_view.page == Page::Resources {
+                    42.0
+                } else {
+                    20.0
+                };
                 let drag = egui::Rect::from_min_size(
                     ui.max_rect().min,
-                    Vec2::new(ui.available_width(), 42.0),
+                    Vec2::new(ui.available_width(), top_margin),
                 );
                 if ui
                     .interact(drag, ui.id().with("settings-titlebar"), Sense::drag())
@@ -798,30 +972,30 @@ impl Pui {
                             ui.add_space(padding);
                             ui.vertical(|ui| {
                                 ui.set_width(width);
-                                ui.add_space(72.0);
+                                ui.add_space(top_margin);
                                 let page = self.settings_view.page;
-                                ui.label(
-                                    RichText::new(page.title())
-                                        .size(26.0)
-                                        .strong()
-                                        .color(colors.text),
-                                );
-                                ui.add_space(1.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(page.subtitle())
-                                            .size(12.5)
-                                            .color(colors.muted),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    theme::workspace_heading(ui, page.icon(), page.title());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(page.subtitle())
+                                                .size(12.5)
+                                                .color(colors.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                                 match page {
                                     Page::General => self.settings_general(ui),
                                     Page::Appearance => self.settings_appearance(ui),
                                     Page::Notifications => self.settings_notifications(ui, ctx),
                                     Page::Shortcuts => self.settings_shortcuts(ui),
                                     Page::Permissions => self.settings_permissions(ui),
+                                    Page::Hooks => self.settings_hooks(ui),
+                                    Page::Memory => self.settings_memory(ui),
+                                    Page::Personas => self.settings_personas(ui),
+                                    Page::Insights => self.settings_insights(ui),
                                     Page::Models => self.settings_models(ui),
                                     Page::Providers => self.settings_providers(ui),
                                     Page::Resources => self.settings_view.resources.show(
@@ -829,6 +1003,7 @@ impl Pui {
                                         &self.prefs.cwd,
                                         self.demo,
                                     ),
+                                    Page::Marketplace => self.settings_marketplace(ui),
                                     Page::Remote => self.settings_remote(ui),
                                 }
                                 ui.add_space(45.0);
@@ -836,6 +1011,7 @@ impl Pui {
                         });
                     });
             });
+        reveal::settle(ctx);
         self.propagate_notifications(ctx, alerts_before);
         if theme_before != (self.prefs.theme, self.prefs.color_styles) {
             self.prefs.color_styles.apply(ctx, self.prefs.theme);
@@ -844,6 +1020,7 @@ impl Pui {
         self.propagate_settings(&before);
         self.settings_view.providers.show_modals(ctx);
         self.show_model_editor_dialog(ctx);
+        self.show_worktree_cleanup_dialog(ctx);
     }
 
     fn escape_model_editor(&mut self) -> bool {
@@ -999,6 +1176,19 @@ impl Pui {
                     ));
                 },
             );
+            separator(ui);
+            row(
+                ui,
+                "Inline text auto-complete",
+                "Show ghost-text prompt continuations in the composer (Tab or Right Arrow to accept, Option+Right for next word, Escape to dismiss).",
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut self.prefs.settings.text_autocomplete,
+                        "Inline text auto-complete",
+                    );
+                },
+            );
         });
         section(
             ui,
@@ -1026,6 +1216,8 @@ impl Pui {
                     },
                 );
                 separator(ui);
+                self.autocompact_limits_row(ui);
+                separator(ui);
                 row(
                     ui,
                     "Keep recent context",
@@ -1045,8 +1237,55 @@ impl Pui {
             ui.add_space(8.0);
             ui.label(RichText::new(error).size(11.0).color(colors.red));
         }
-        section(ui, "Ultracode", "");
+        section(ui, "Sessions", "");
         card(ui, |ui| {
+            let current_days = self.prefs.auto_archive_after_days();
+            let mut enabled = current_days > 0;
+            let mut days = if current_days > 0 {
+                current_days
+            } else {
+                DEFAULT_AUTO_ARCHIVE_DAYS
+            };
+            row(
+                ui,
+                "Auto-archive inactive chats",
+                "Automatically archive inactive chats after this many days. Pinned, open, and manually unarchived chats are kept.",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let was_enabled = enabled;
+                        toggle(ui, &mut enabled, "Auto-archive inactive chats");
+                        let toggled = enabled != was_enabled;
+                        if enabled {
+                            let drag = ui.add(
+                                egui::DragValue::new(&mut days)
+                                    .range(1..=365)
+                                    .suffix(" days"),
+                            );
+                            if drag.changed() || toggled {
+                                self.prefs.auto_archive_days = Some(days.clamp(1, 365));
+                                self.apply_auto_archive_stale_chats();
+                            }
+                        } else if toggled {
+                            self.prefs.auto_archive_days = Some(0);
+                        }
+                    });
+                },
+            );
+        });
+        section(ui, "Ultracode & Workflows", "");
+        card(ui, |ui| {
+            let mut dynamic_enabled = !self.prefs.dynamic_workflows_disabled;
+            row(
+                ui,
+                "Dynamic workflows",
+                "Let agents run phased multi-agent workflows in parallel inside Background tasks. Workflows can use your usage limit quickly.",
+                |ui| {
+                    toggle(ui, &mut dynamic_enabled, "Dynamic workflows");
+                    self.prefs.dynamic_workflows_disabled = !dynamic_enabled;
+                },
+            );
+            separator(ui);
             row(
                 ui,
                 "Worker concurrency ceiling",
@@ -1054,15 +1293,91 @@ impl Pui {
                 |ui| {
                     ui.add(egui::DragValue::new(&mut self.prefs.agent_concurrency).range(1..=16));
                 },
-            )
+            );
+            separator(ui);
+            row(
+                ui,
+                "Isolated Git worktrees",
+                "Inspect disk usage and safely prune clean, inactive Pui worktrees.",
+                |ui| {
+                    if prompt_ui::button(
+                        ui,
+                        "Manage Worktrees…",
+                        prompt_ui::Button::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.open_worktree_cleanup();
+                    }
+                },
+            );
+            separator(ui);
+            row(
+                ui,
+                "Environments & Git accounts",
+                "Group multiple workspace folders under one pinned Git account (author, SSH key, and gh/glab login).",
+                |ui| {
+                    let ctx = ui.ctx().clone();
+                    ui.horizontal(|ui| {
+                        if prompt_ui::button(
+                            ui,
+                            "Git Accounts…",
+                            prompt_ui::Button::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.open_git_accounts_dialog(&ctx);
+                        }
+                        if prompt_ui::button(
+                            ui,
+                            "New Environment…",
+                            prompt_ui::Button::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.open_new_environment_dialog(&ctx);
+                        }
+                    });
+                },
+            );
         });
-        self.settings_pi_folder(ui);
-        section(ui, "Updates", "");
+        section(
+            ui,
+            "Composer status rail",
+            "Optional shell command run with a 2s timeout on workspace and turn settle; shows the first line above the composer.",
+        );
         card(ui, |ui| {
             row(
                 ui,
+                "Status line command",
+                "Leave blank to disable. Runs in the active workspace folder.",
+                |ui| {
+                    let width = 220.0_f32.min(ui.available_width().max(80.0));
+                    ui.add_sized(
+                        [width, theme::CONTROL_HEIGHT],
+                        theme::text_field(
+                            &mut self.prefs.settings.status_line_command,
+                            "Off (optional command)",
+                        ),
+                    );
+                },
+            );
+        });
+        self.settings_pi_folder(ui);
+        section(
+            ui,
+            "Updates",
+            "Keep Pui up to date with SHA-256 and codesign-verified releases.",
+        );
+        card(ui, |ui| {
+            self.prefs.settings.normalize_update_preferences();
+            row(
+                ui,
                 "Automatically check for updates",
-                "Periodically check GitHub Releases in the background. Updates never install or restart automatically without your confirmation.",
+                "Periodically check GitHub Releases for new stable versions.",
                 |ui| {
                     toggle(
                         ui,
@@ -1072,6 +1387,37 @@ impl Pui {
                 },
             );
             separator(ui);
+            row(
+                ui,
+                "Automatically download updates",
+                "Download and verify new releases with SHA-256 and codesign in the background.",
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut self.prefs.settings.auto_download_updates,
+                        "Automatically download updates",
+                    );
+                },
+            );
+            self.prefs.settings.normalize_update_preferences();
+            separator(ui);
+            ui.add_enabled_ui(self.prefs.settings.auto_download_updates, |ui| {
+                row(
+                    ui,
+                    "Automatically install updates",
+                    "Relaunch only when all agents are sleeping and you’ve been inactive for 10 minutes.",
+                    |ui| {
+                        toggle(
+                            ui,
+                            &mut self.prefs.settings.auto_install_updates,
+                            "Automatically install updates",
+                        );
+                    },
+                );
+            });
+            self.updates
+                .apply_download_preference(&mut self.prefs.settings);
+            separator(ui);
             let status_desc = if self.updates.ready_to_install() {
                 "An update is downloaded, verified and ready to install.".to_owned()
             } else if let Some(version) = self.updates.available_version() {
@@ -1080,7 +1426,9 @@ impl Pui {
                 format!("Installed version {}", env!("CARGO_PKG_VERSION"))
             };
             row(ui, "Software updates", &status_desc, |ui| {
-                if ui.button("Check for Updates…").clicked() {
+                if prompt_ui::button(ui, "Check for Updates…", prompt_ui::Button::Secondary, true)
+                    .clicked()
+                {
                     self.updates.start(ui.ctx());
                 }
             });
@@ -1248,6 +1596,7 @@ impl Pui {
             for (index, (title, keys)) in [
                 ("Open settings", vec![cmd, ","]),
                 ("Search chats, messages and settings", vec![cmd, "K"]),
+                ("Quick Entry launcher", vec![cmd, "Shift", "K"]),
                 ("Quick Open workspace file (:line)", vec![cmd, "P"]),
                 ("Toggle sidebar", vec![cmd, "B"]),
                 ("Toggle inspector", vec![cmd, "I"]),
@@ -1265,8 +1614,9 @@ impl Pui {
         });
         section(ui, "Composer", "");
         card(ui, |ui| {
-            for (index, (title, keys)) in [
+            for (index, (anchor, title, keys)) in [
                 (
+                    "Send while working",
                     format!(
                         "Send / {} while working",
                         self.prefs.settings.delivery.label()
@@ -1274,15 +1624,20 @@ impl Pui {
                     vec!["Enter"],
                 ),
                 (
+                    "Send the other way while working",
                     format!(
                         "{} while working",
                         self.prefs.settings.delivery.opposite().label()
                     ),
                     vec![cmd, "Enter"],
                 ),
-                ("Recall sent messages in this chat".into(), vec!["↑", "↓"]),
-                ("New line".into(), vec!["Shift", "Enter"]),
-                ("Stop agent (chat focus)".into(), vec!["Esc"]),
+                (
+                    "",
+                    "Recall sent messages in this chat".into(),
+                    vec!["↑", "↓"],
+                ),
+                ("", "New line".into(), vec!["Shift", "Enter"]),
+                ("", "Stop agent (chat focus)".into(), vec!["Esc"]),
             ]
             .into_iter()
             .enumerate()
@@ -1290,7 +1645,9 @@ impl Pui {
                 if index > 0 {
                     separator(ui);
                 }
-                row(ui, &title, "", |ui| keycaps(ui, &keys));
+                reveal::around(ui, anchor, |ui| {
+                    row(ui, &title, "", |ui| keycaps(ui, &keys))
+                });
             }
         });
         section(
@@ -1376,7 +1733,7 @@ impl Pui {
         section(
             ui,
             "Auto classifier",
-            "Used by chats in Auto mode. Blocked calls return to the agent, not an approval prompt. The agent continues safe work and reports blocked attempts.",
+            "Used by chats in Auto mode. Denied calls return to the agent to continue safe work; uncertain, unavailable, oversized, or repeated blocks can fall back to interactive approval.",
         );
         card(ui, |ui| {
             row(
@@ -1396,6 +1753,50 @@ impl Pui {
                 },
             );
         });
+        let sandbox_supported = crate::sandbox::is_supported();
+        self.prefs.settings.normalize_sandbox_preferences();
+        section(
+            ui,
+            "Sandbox",
+            if sandbox_supported {
+                "OS-level kernel restrictions for shell commands executed by agents."
+            } else {
+                "OS-level sandboxing requires macOS Seatbelt and is unavailable on this platform."
+            },
+        );
+        card(ui, |ui| {
+            ui.add_enabled_ui(sandbox_supported, |ui| {
+                row(
+                    ui,
+                    "Local sandbox",
+                    "Restrict shell writes to the session workspace and block reads of credential directories using macOS Seatbelt.",
+                    |ui| {
+                        toggle(ui, &mut self.prefs.settings.local_sandbox, "Local sandbox");
+                    },
+                );
+                self.prefs.settings.normalize_sandbox_preferences();
+                separator(ui);
+                ui.add_enabled_ui(self.prefs.settings.local_sandbox, |ui| {
+                    row(
+                        ui,
+                        "Strict sandbox mode",
+                        "Also block outbound external network access from sandboxed shell commands.",
+                        |ui| {
+                            toggle(
+                                ui,
+                                &mut self.prefs.settings.strict_sandbox,
+                                "Strict sandbox mode",
+                            );
+                        },
+                    );
+                });
+            });
+        });
+        if !sandbox_supported {
+            ui.add_space(6.0);
+            ui.label(theme::small(ui, "OS-level sandboxing requires macOS."));
+        }
+        self.settings_auto_rules(ui);
         section(ui, "Confirmations", "");
         card(ui, |ui| {
             row(
@@ -1425,6 +1826,141 @@ impl Pui {
             "Trusted extensions",
             "Extensions can run their own code. Bypass skips Pui approvals, not OS permissions or read-only worker restrictions. These are tool-level controls, not a security sandbox.",
         );
+    }
+    fn settings_auto_rules(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::palette(ui.ctx());
+        let current = (
+            normalized_auto_rules(&self.prefs.settings.auto_allow_rules),
+            normalized_auto_rules(&self.prefs.settings.auto_deny_rules),
+        );
+        if self.settings_view.auto_rules_synced.as_ref() != Some(&current) {
+            self.settings_view.auto_allow_text = current.0.join("\n");
+            self.settings_view.auto_deny_text = current.1.join("\n");
+            self.settings_view.auto_rules_synced = Some(current);
+        }
+        section(
+            ui,
+            "Auto mode rules",
+            "Match tool names or command prefixes/globs (one per line, e.g. cargo test*, bash:npm test*, git push*). Deny rules take precedence and never weaken unmanaged-agent or credential protections.",
+        );
+        let allow_count = self.prefs.settings.auto_allow_rules.len();
+        let deny_count = self.prefs.settings.auto_deny_rules.len();
+        let mut changed = false;
+        card(ui, |ui| {
+            let mut rule_editor = |ui: &mut egui::Ui,
+                                   id_salt: &'static str,
+                                   title: &'static str,
+                                   description: &'static str,
+                                   hint: &'static str,
+                                   count: usize,
+                                   text: &mut String| {
+                reveal::around(ui, title, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(18, 16))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(title).size(13.0).color(colors.text));
+                                if count > 0 {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{count} / 32"))
+                                                .size(11.0)
+                                                .color(colors.dim),
+                                        );
+                                    });
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(description).size(11.5).color(colors.muted),
+                                )
+                                .wrap(),
+                            );
+                            let response = egui::Frame::new()
+                                .fill(colors.surface)
+                                .stroke(Stroke::new(1.0_f32, colors.border))
+                                .corner_radius(7)
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::TextEdit::multiline(text)
+                                            .id_salt(id_salt)
+                                            .hint_text(hint)
+                                            .font(FontId::monospace(11.5))
+                                            .desired_rows(3)
+                                            .desired_width(f32::INFINITY)
+                                            .frame(false),
+                                    )
+                                })
+                                .inner;
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::new(("settings-rule-editor", title)),
+                                    response.rect,
+                                );
+                            });
+                            if response.changed() {
+                                changed = true;
+                            }
+                        });
+                });
+            };
+            rule_editor(
+                ui,
+                "settings-auto-allow-rules",
+                "Allow rules",
+                "Skip the classifier for matching non-risky actions (one per line, e.g. cargo test*, npm test*).",
+                "cargo test*\nnpm test*",
+                allow_count,
+                &mut self.settings_view.auto_allow_text,
+            );
+            separator(ui);
+            rule_editor(
+                ui,
+                "settings-auto-deny-rules",
+                "Deny rules",
+                "Always block matching actions in Auto mode before classification (one per line, e.g. git push*, docker*).",
+                "git push*\ndocker*",
+                deny_count,
+                &mut self.settings_view.auto_deny_text,
+            );
+            separator(ui);
+            row(
+                ui,
+                "Interactive approval fallback",
+                "Ask for approval when Auto is uncertain, the classifier is unavailable, an action is oversized, or three consecutive non-risky calls are blocked. Built-in safety rules and deny rules still block without prompting.",
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut self.prefs.settings.auto_fallback_prompt,
+                        "Interactive approval fallback",
+                    );
+                },
+            );
+        });
+        if changed {
+            self.prefs.settings.auto_allow_rules = self
+                .settings_view
+                .auto_allow_text
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            self.prefs.settings.auto_deny_rules = self
+                .settings_view
+                .auto_deny_text
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            self.prefs.settings.normalize_auto_rules();
+            self.settings_view.auto_rules_synced = Some((
+                self.prefs.settings.auto_allow_rules.clone(),
+                self.prefs.settings.auto_deny_rules.clone(),
+            ));
+        }
     }
     /// Classifier choices from the app catalog (picker scope, Auto's
     /// eligibility rules); before the first catalog load, the chat's report.
@@ -1492,7 +2028,7 @@ impl Pui {
     }
     /// Models from configured providers (hidden ones included, so they can be
     /// shown again). App-level: never the selected chat's process.
-    fn configured_models(&self) -> Vec<protocol::Model> {
+    pub(in crate::app) fn configured_models(&self) -> Vec<protocol::Model> {
         let providers = &self.settings_view.providers;
         if self.catalog.loaded {
             self.catalog
@@ -1752,13 +2288,8 @@ impl Pui {
         let mut by_provider: std::collections::BTreeMap<String, Vec<protocol::Model>> =
             std::collections::BTreeMap::new();
         for model in &models {
-            if !query.is_empty() {
-                let display = crate::accounts::display_provider(&model.provider);
-                let hay = format!("{} {} {} {}", model.name, model.id, model.provider, display)
-                    .to_ascii_lowercase();
-                if !hay.contains(&query) {
-                    continue;
-                }
+            if !crate::model_names::matches(model, &query) {
+                continue;
             }
             by_provider
                 .entry(model.provider.clone())
@@ -1845,14 +2376,16 @@ impl Pui {
                     let is_selected = self.settings_view.models_selected.contains(&sel_key);
                     let mut selected = is_selected;
                     let select_mode = self.settings_view.models_select_mode;
-                    let edit_clicked = model_settings_row(
-                        ui,
-                        &target,
-                        &display,
-                        select_mode,
-                        &mut selected,
-                        &mut visible,
-                    );
+                    let edit_clicked = reveal::around(ui, &format!("model:{hidden_key}"), |ui| {
+                        model_settings_row(
+                            ui,
+                            &target,
+                            &display,
+                            select_mode,
+                            &mut selected,
+                            &mut visible,
+                        )
+                    });
                     if selected != is_selected {
                         if selected {
                             self.settings_view.models_selected.insert(sel_key);
@@ -2031,7 +2564,11 @@ fn model_settings_row(
             labels.spacing_mut().item_spacing.y = 3.0;
             labels.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
-                ui.label(RichText::new(&target.name).size(13.0).color(colors.text));
+                ui.label(
+                    RichText::new(crate::model_names::display(&target.name, &target.id))
+                        .size(13.0)
+                        .color(colors.text),
+                );
                 if target.has_customizations {
                     row_pill(ui, "Customized", colors.accent_bg, colors.accent);
                 }
@@ -2204,6 +2741,7 @@ mod tests {
                     context_window: 32000,
                     input_cost: 0.1,
                     output_cost: 0.4,
+                    ..Default::default()
                 }];
                 let frame = |app: &mut Pui, events| {
                     ctx.run(
@@ -2386,7 +2924,8 @@ mod tests {
             text
         };
         let models = render(&mut app, |app, ui| app.settings_models(ui));
-        assert!(models.iter().any(|t| t == "glm5"), "{models:?}");
+        assert!(models.iter().any(|t| t == "GLM5"), "{models:?}");
+        assert!(models.iter().any(|t| t == "Nvidia · glm5"), "{models:?}");
         assert!(models.iter().any(|t| t == "Default model"));
         assert!(!models.iter().any(|t| t.contains("Connect to Pi")));
         let permissions = render(&mut app, |app, ui| app.settings_permissions(ui));

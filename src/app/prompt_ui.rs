@@ -87,12 +87,7 @@ pub(super) fn compact_toggle_row(
     ui.painter()
         .circle_filled(egui::pos2(x, rect.center().y), 6.5, colors.text);
     if response.has_focus() {
-        ui.painter().rect_stroke(
-            target,
-            5,
-            Stroke::new(1.0, colors.accent),
-            egui::StrokeKind::Inside,
-        );
+        ui.painter().rect_filled(target, 5, colors.hover);
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, title)
@@ -126,16 +121,39 @@ pub(super) fn style(ui: &mut egui::Ui) {
         .insert(egui::TextStyle::Body, FontId::proportional(13.0));
 }
 
+pub(super) const PALETTE_MARGIN: f32 = 18.0;
+
+/// Edge-to-edge command palette: the content owns its vertical spacing.
+pub(super) fn palette<R>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    width: f32,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let frame = surface(ctx).inner_margin(egui::Margin::symmetric(PALETTE_MARGIN as i8, 0));
+    framed_modal(ctx, id, width, frame, content)
+}
+
 pub(super) fn modal<R>(
     ctx: &egui::Context,
     id: egui::Id,
     width: f32,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::ModalResponse<R> {
+    framed_modal(ctx, id, width, surface(ctx), content)
+}
+
+fn framed_modal<R>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    width: f32,
+    frame: egui::Frame,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::ModalResponse<R> {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("prompt-rendered-this-pass"), pass));
     egui::Modal::new(id)
-        .frame(surface(ctx))
+        .frame(frame)
         .backdrop_color(Color32::from_black_alpha(
             if ctx.theme() == egui::Theme::Light {
                 28
@@ -214,30 +232,117 @@ pub(super) enum Button {
     Danger,
 }
 
+/// Equal width for the paired actions that close a prompt.
+pub(super) const ACTION_WIDTH: f32 = 84.0;
+
+/// Fill, text and outline. Tinted, never solid: the label keeps full contrast.
+pub(super) fn button_colors(
+    ctx: &egui::Context,
+    kind: Button,
+    hovered: bool,
+) -> (Color32, Color32, Color32) {
+    let colors = theme::palette(ctx);
+    let tint = |fill: Color32, tone: Color32| {
+        (
+            if hovered {
+                fill.lerp_to_gamma(tone, 0.12)
+            } else {
+                fill
+            },
+            tone.lerp_to_gamma(colors.text, 0.5),
+            fill.lerp_to_gamma(tone, 0.5),
+        )
+    };
+    match kind {
+        Button::Secondary => (
+            if hovered {
+                colors.hover
+            } else {
+                colors.surface
+            },
+            colors.text,
+            colors.border,
+        ),
+        Button::Primary => tint(colors.accent_bg, colors.accent),
+        Button::Danger => tint(colors.error_bg, colors.red),
+    }
+}
+
 pub(super) fn button(
     ui: &mut egui::Ui,
     label: &str,
     kind: Button,
     enabled: bool,
 ) -> egui::Response {
+    sized_button(ui, label, kind, enabled, 0.0, false)
+}
+
+/// `enter` adds the Return glyph; use it only where Enter triggers this button.
+pub(super) fn sized_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    kind: Button,
+    enabled: bool,
+    min_width: f32,
+    enter: bool,
+) -> egui::Response {
     let colors = theme::palette(ui.ctx());
-    let (fill, text, stroke) = if !enabled {
-        (subtle(ui.ctx()), colors.muted, border(ui.ctx()))
+    let states = if enabled {
+        [false, true].map(|hovered| button_colors(ui.ctx(), kind, hovered))
     } else {
-        match kind {
-            Button::Secondary => (background(ui.ctx()), colors.text, border(ui.ctx())),
-            Button::Primary => (colors.accent, colors.bg, colors.accent),
-            Button::Danger => (colors.red, colors.bg, colors.red),
-        }
+        [(subtle(ui.ctx()), colors.muted, border(ui.ctx())); 2]
     };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(label).size(12.0).color(text))
-            .fill(fill)
-            .stroke(Stroke::new(1.0, stroke))
+    let text = states[0].1;
+    let wrap_mode =
+        if ui.layout().main_dir() == egui::Direction::LeftToRight && ui.layout().main_wrap() {
+            let pad_x = ui.spacing().button_padding.x * 2.0 + 8.0;
+            let single_line_w = ui
+                .fonts(|f| f.layout_no_wrap(label.to_owned(), FontId::proportional(12.0), text))
+                .size()
+                .x
+                + pad_x;
+            let row_max_w = ui.max_rect().width().max(80.0);
+            if single_line_w > ui.available_width() && ui.available_width() + 4.0 < row_max_w {
+                ui.end_row();
+            }
+            if single_line_w <= row_max_w {
+                egui::TextWrapMode::Extend
+            } else {
+                egui::TextWrapMode::Wrap
+            }
+        } else {
+            ui.style().wrap_mode.unwrap_or(egui::TextWrapMode::Extend)
+        };
+    let glyph = egui::Id::new("prompt-button-return");
+    let mut content = egui::Atoms::new(RichText::new(label).size(12.0).color(text));
+    if enter {
+        content.push_right(egui::Atom::custom(glyph, Vec2::splat(12.0)));
+    }
+    ui.add_enabled(enabled, |ui: &mut egui::Ui| {
+        // Interaction states come from the widget itself, so hover, press and
+        // keyboard focus all lift the tint without predicting widget ids.
+        let saved = ui.visuals().widgets.clone();
+        let widgets = &mut ui.visuals_mut().widgets;
+        for (state, (fill, _, stroke)) in [
+            (&mut widgets.noninteractive, states[0]),
+            (&mut widgets.inactive, states[0]),
+            (&mut widgets.hovered, states[1]),
+            (&mut widgets.active, states[1]),
+        ] {
+            state.weak_bg_fill = fill;
+            state.bg_stroke = Stroke::new(1.0, stroke);
+        }
+        let button = egui::Button::new(content)
             .corner_radius(7)
-            .min_size(egui::vec2(0.0, 32.0)),
-    )
+            .wrap_mode(wrap_mode)
+            .min_size(egui::vec2(min_width, 32.0))
+            .atom_ui(ui);
+        ui.visuals_mut().widgets = saved;
+        if let Some(rect) = button.rect(glyph) {
+            icons::draw_fitted(ui, rect.center(), 11.0, Icon::Return, text);
+        }
+        button.response
+    })
 }
 
 /// Compact, named icon action for dense popovers and inline footers.
@@ -251,16 +356,8 @@ pub(super) fn icon_action(
         ui.add_enabled_ui(enabled, |ui| {
             let colors = theme::palette(ui.ctx());
             let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-            if response.hovered() && ui.is_enabled() {
+            if (response.hovered() || response.has_focus()) && ui.is_enabled() {
                 ui.painter().rect_filled(rect, 5, colors.hover);
-            }
-            if response.has_focus() {
-                ui.painter().rect_stroke(
-                    rect.shrink(0.5),
-                    5,
-                    Stroke::new(1.0, colors.accent),
-                    egui::StrokeKind::Inside,
-                );
             }
             icons::draw(
                 ui,
@@ -368,26 +465,42 @@ pub(super) fn option(
     let colors = theme::palette(ui.ctx());
     let response = egui::Frame::new()
         .fill(if selected {
-            colors.accent_bg
+            colors.accent_bg.gamma_multiply(0.72)
         } else {
             background(ui.ctx())
         })
         .stroke(Stroke::new(
             1.0,
             if selected {
-                colors.accent
+                colors.accent.gamma_multiply(0.55)
             } else {
                 border(ui.ctx())
             },
         ))
-        .corner_radius(7)
-        .inner_margin(10)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(title).size(12.5).color(colors.text)).wrap());
-            if !description.is_empty() {
-                ui.add(egui::Label::new(theme::small(ui, description)).wrap());
-            }
+            let full_w = ui.available_width();
+            ui.set_width(full_w);
+            ui.horizontal(|ui| {
+                let text_w = (full_w - if selected { 24.0 } else { 0.0 }).max(40.0);
+                ui.vertical(|ui| {
+                    ui.set_width(text_w);
+                    ui.set_max_width(text_w);
+                    ui.add(
+                        egui::Label::new(RichText::new(title).size(12.5).color(colors.text)).wrap(),
+                    );
+                    if !description.is_empty() {
+                        ui.add_space(2.0);
+                        ui.add(egui::Label::new(theme::small(ui, description)).wrap());
+                    }
+                });
+                if selected {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        icons::inline(ui, Icon::Check, colors.accent);
+                    });
+                }
+            });
         })
         .response;
     let response = ui.interact(response.rect, response.id.with("option"), Sense::click());

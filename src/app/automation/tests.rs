@@ -300,6 +300,46 @@ fn busy_creator_coalesces_cron_and_quitting_keeps_jobs_enabled() {
     assert!(a.automation.jobs[0].enabled);
 }
 #[test]
+fn scheduled_factory_callback_uses_the_firing_transport_never_its_replacement() {
+    use crate::factory::intent::IntentStatus;
+    for kind in ["cron", "monitor"] {
+        let mut a = app(&egui::Context::default());
+        a.factory = Default::default();
+        a.state.provider = "fixture".into();
+        a.state.model = "chosen".into();
+        let id = create(&mut a, kind);
+        a.factory.store.triggers.scheduled_rules.push(serde_json::from_value(json!({
+            "id":"fixture", "enabled":true,"job_id":id,"blueprint_id":"feature-delivery","auto_launch":true
+        })).unwrap());
+        a.automation.jobs[0].next_run = now() - 1;
+        a.poll_automation();
+        assert!(a.automation.jobs[0].factory_origin.is_some());
+        let saved = serde_json::to_value(&a.automation.jobs[0]).unwrap();
+        assert!(saved.get("factory_origin").is_none());
+        a.client = Some(rpc::Client::stub());
+        if kind == "cron" {
+            a.poll_automation();
+            let key = a.automation.mail.keys().next().unwrap().clone();
+            a.automation_response(&key, &json!({"success":true}));
+        } else {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while a.automation.running.contains_key(&id) {
+                assert!(std::time::Instant::now() < deadline);
+                a.poll_automation();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(
+            a.factory.store.intents[0].status,
+            IntentStatus::Draft,
+            "{kind}"
+        );
+        a.poll_factory();
+        assert!(a.factory.store.runs.is_empty());
+    }
+}
+
+#[test]
 fn background_delivery_never_navigates_or_sends_to_visible_chat() {
     let mut a = app(&egui::Context::default());
     create(&mut a, "cron");
@@ -502,7 +542,7 @@ fn delete_job_uses_the_shared_bounded_destructive_confirmation() {
                 );
                 assert!(text.iter().any(|(label, _)| label
                     == "The creator chat and any already delivered messages are kept."));
-                let danger = theme::palette(&ctx).red;
+                let danger = prompt_ui::button_colors(&ctx, prompt_ui::Button::Danger, false).0;
                 assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Rect(button) if button.fill == danger && button.rect.contains_rect(confirm)
                 )), "Destructive action must use the shared danger button");

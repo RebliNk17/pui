@@ -3,7 +3,7 @@ use super::super::webview::chrome;
 use super::*;
 
 impl Browser {
-    pub(super) fn chrome(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn chrome_with_changes(&mut self, ui: &mut egui::Ui, changes_count: usize) {
         let colors = theme::palette(ui.ctx());
         let ctx = ui.ctx().clone();
         let mut select = None;
@@ -21,65 +21,80 @@ impl Browser {
             .show_inside(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if (self.browser_mode && self.urls.is_empty())
-                        || (!self.browser_mode && self.tabs.iter().all(|tab| !self.file_tab(tab)))
-                    {
-                        ui.label(
-                            RichText::new(if self.browser_mode {
-                                "Browser"
+                    if !self.browser_mode {
+                        if let Some(changes) = chrome::segmented_toggle(
+                            ui,
+                            self.pane_mode == PaneMode::Changes,
+                            changes_count,
+                        ) {
+                            self.pane_mode = if changes {
+                                PaneMode::Changes
                             } else {
-                                "Files"
-                            })
-                            .size(12.0)
-                            .color(colors.muted),
-                        );
+                                PaneMode::Files
+                            };
+                        }
+                        if self.pane_mode == PaneMode::Files
+                            && self.tabs.iter().any(|tab| self.file_tab(tab))
+                        {
+                            let tabs_width = (ui.available_width() - 140.0).max(52.0);
+                            egui::ScrollArea::horizontal()
+                                .id_salt("viewer-tabs-scroll")
+                                .max_width(tabs_width)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let count = self
+                                            .tabs
+                                            .iter()
+                                            .filter(|tab| self.file_tab(tab))
+                                            .count();
+                                        let width = ((tabs_width - 8.0) / count.max(1) as f32)
+                                            .clamp(80.0, 180.0);
+                                        for (index, file) in self
+                                            .tabs
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, file)| self.file_tab(file))
+                                        {
+                                            let title = file
+                                                .path
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy();
+                                            let colors = theme::palette(ui.ctx());
+                                            let (selected, closed) = chrome::tab(
+                                                ui,
+                                                ("file", &file.path),
+                                                &title,
+                                                &file.path.display().to_string(),
+                                                super::syntax::file_icon(&file.path, colors).0,
+                                                self.selected.as_ref() == Some(&file.path),
+                                                width,
+                                            );
+                                            if selected {
+                                                select = Some(file.path.clone());
+                                            }
+                                            if closed {
+                                                close_file = Some(index);
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                    } else if self.urls.is_empty() {
+                        ui.label(RichText::new("Browser").size(12.0).color(colors.muted));
                     } else {
-                        let tabs_width = (ui.available_width()
-                            - if self.browser_mode { 96.0 } else { 128.0 })
-                        .max(90.0);
+                        let tabs_width = (ui.available_width() - 96.0).max(90.0);
                         egui::ScrollArea::horizontal()
                             .id_salt("viewer-tabs-scroll")
                             .max_width(tabs_width)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    let count = if self.browser_mode {
-                                        self.urls.len()
-                                    } else {
-                                        self.tabs.iter().filter(|tab| self.file_tab(tab)).count()
-                                    };
+                                    let count = self.urls.len();
                                     let width = ((tabs_width - 36.0) / count.max(1) as f32)
                                         .clamp(120.0, 200.0);
-                                    for (index, file) in
-                                        self.tabs.iter().enumerate().filter(|(_, file)| {
-                                            !self.browser_mode && self.file_tab(file)
-                                        })
-                                    {
-                                        let title = file
-                                            .path
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy();
-                                        let colors = theme::palette(ui.ctx());
-                                        let (selected, closed) = chrome::tab(
-                                            ui,
-                                            ("file", &file.path),
-                                            &title,
-                                            &file.path.display().to_string(),
-                                            super::syntax::file_icon(&file.path, colors).0,
-                                            self.selected.as_ref() == Some(&file.path),
-                                            width,
-                                        );
-                                        if selected {
-                                            select = Some(file.path.clone());
-                                        }
-                                        if closed {
-                                            close_file = Some(index);
-                                        }
-                                    }
-                                    for (index, url) in
-                                        self.urls.iter().enumerate().filter(|_| self.browser_mode)
-                                    {
+                                    for (index, url) in self.urls.iter().enumerate() {
                                         let title = self.web.tab_title(url);
                                         let (selected, closed) = chrome::tab(
                                             ui,
@@ -97,15 +112,13 @@ impl Browser {
                                             close_url = Some(index);
                                         }
                                     }
-                                    if self.browser_mode {
-                                        new_tab = chrome::icon_button(
-                                            ui,
-                                            Icon::Plus,
-                                            "Open another page",
-                                            false,
-                                        )
-                                        .clicked();
-                                    }
+                                    new_tab = chrome::icon_button(
+                                        ui,
+                                        Icon::Plus,
+                                        "Open another page",
+                                        false,
+                                    )
+                                    .clicked();
                                 });
                             });
                     }
@@ -131,10 +144,10 @@ impl Browser {
                         {
                             self.expanded = !self.expanded;
                         }
-                        if !self.browser_mode {
+                        if !self.browser_mode && self.pane_mode == PaneMode::Files {
                             if chrome::icon_button(
                                 ui,
-                                Icon::Folder,
+                                Icon::Sidebar,
                                 "Toggle file explorer",
                                 self.tree_open,
                             )
@@ -167,6 +180,7 @@ impl Browser {
             self.address = path.display().to_string();
             self.selected = Some(path);
             self.browser_mode = false;
+            self.pane_mode = PaneMode::Files;
         }
         if let Some(url) = select_url {
             self.selected_url = Some(url);
@@ -186,12 +200,14 @@ impl Browser {
             self.address.clear();
         }
         let focus = new_tab || std::mem::take(&mut self.focus_address);
-        let page = if self.browser_mode {
-            self.selected_url.clone()
-        } else {
-            None
-        };
+        let page = self.selected_url.clone();
+        let html_source_active = page.as_ref().is_some_and(|key| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.path == Path::new(key) && is_html(&tab.path) && tab.source)
+        });
         let mut open = false;
+        let mut dev_err = None;
         egui::TopBottomPanel::top("viewer-navigation")
             .exact_height(36.0)
             .frame(
@@ -221,13 +237,11 @@ impl Browser {
                     {
                         self.refresh(&ctx);
                     }
-                    let tools = page.as_ref().filter(|key| {
-                        !self
-                            .tabs
-                            .iter()
-                            .any(|tab| tab.path == Path::new(key) && tab.source)
-                    });
-                    let trailing = if tools.is_some() { 64.0 } else { 0.0 };
+                    let trailing = self.web.nav_tools_width(
+                        page.as_deref(),
+                        html_source_active,
+                        ui.available_width(),
+                    );
                     ui.allocate_ui_with_layout(
                         Vec2::new((ui.available_width() - trailing).max(50.0), 28.0),
                         Layout::left_to_right(Align::Center),
@@ -235,9 +249,13 @@ impl Browser {
                             open = chrome::address(ui, &mut self.address, self.browser_mode, focus);
                         },
                     );
-                    if let Some(key) = tools {
-                        self.web.tools(ui, key);
-                    }
+                    let html_source_mut = page.as_ref().and_then(|key| {
+                        self.tabs
+                            .iter_mut()
+                            .find(|tab| tab.path == Path::new(key) && is_html(&tab.path))
+                            .map(|tab| &mut tab.source)
+                    });
+                    dev_err = self.web.nav_tools(ui, page.as_deref(), html_source_mut);
                 });
             });
         if open {
@@ -246,6 +264,9 @@ impl Browser {
             if let Err(error) = self.open_target(&ctx, &root, &target) {
                 self.address_error = Some(error);
             }
+        }
+        if let Some(error) = dev_err {
+            self.address_error = Some(error);
         }
         if let Some(error) = &self.address_error {
             egui::TopBottomPanel::top("viewer-address-error")
@@ -259,19 +280,19 @@ impl Browser {
     }
 
     pub(super) fn preview_toolbar(&mut self, ui: &mut egui::Ui) {
-        let path = if self.browser_mode {
-            self.selected_url.as_ref().map(PathBuf::from)
-        } else {
-            self.selected.clone()
+        if self.browser_mode || self.pane_mode == PaneMode::Changes {
+            return;
+        }
+        let Some(path) = self.selected.clone() else {
+            return;
         };
-        let Some(path) = path else { return };
         let key = path.display().to_string();
         let source = self
             .tabs
             .iter_mut()
             .find(|tab| tab.path == path && is_html(&tab.path))
             .map(|tab| &mut tab.source);
-        if source.is_none() && !(self.browser_mode && super::super::webview::web_url(&key)) {
+        if source.is_none() {
             return;
         }
         let colors = theme::palette(ui.ctx());

@@ -36,3 +36,39 @@ test('aborted turns never compact and invalid settings are rejected',{skip:!exis
   assert.throws(()=>h.control.update({compactPercent:100,keepRecentTokens:1000},h.ctx),/Invalid/);
   assert.throws(()=>h.control.update({compactPercent:80,keepRecentTokens:-1},h.ctx),/Invalid/);
 });
+const M=1_000_000;
+function limited(limits,{window=M,id='s1',created='2026-01-01T00:00:00Z',tokens=0}={}) {
+  const events=new Map(),statuses=[];
+  const ctx={model:{id:'big',provider:'local',contextWindow:window},getContextUsage:()=>({tokens,contextWindow:window}),sessionManager:{getSessionId:()=>id,getHeader:()=>({timestamp:created})},ui:{setStatus:(_k,v)=>statuses.push(JSON.parse(v))}};
+  const control=installCompaction({on:(n,f)=>events.set(n,f)},{});
+  control.update({compactPercent:85,keepRecentTokens:1000,compactLimits:limits},ctx);
+  return {ctx,events,statuses,control,limit:()=>statuses.at(-1).limitTokens};
+}
+test('token limits apply by model window, model, chat and creation time; newest match wins',()=>{
+  const all={tokens:600000};
+  assert.equal(limited([all]).limit(),600000);
+  assert.equal(limited([all],{window:600000}).limit(),null);
+  assert.equal(limited([all],{window:200000}).limit(),null);
+  assert.equal(limited([{tokens:980000}]).limit(),950000);
+  assert.equal(limited([{tokens:400000,model:'local/other'}]).limit(),null);
+  assert.equal(limited([{tokens:400000,model:'local/big'}]).limit(),400000);
+  assert.equal(limited([all,{tokens:250000,session:'s1'}]).limit(),250000);
+  assert.equal(limited([all,{tokens:250000,session:'s2'}]).limit(),600000);
+  const future={tokens:400000,session:'s1',since:Date.parse('2026-06-01T00:00:00Z')};
+  assert.equal(limited([future]).limit(),400000);
+  assert.equal(limited([future],{id:'old'}).limit(),null);
+  assert.equal(limited([future],{id:'new',created:'2026-07-01T00:00:00Z'}).limit(),400000);
+  assert.equal(limited([all,{tokens:800000}],{window:700000}).limit(),600000);
+});
+test('token limits replace the percentage trigger and follow model changes',{skip:!existsSync(sdk)},async()=>{
+  process.env.PUI_PI_SDK=sdk;
+  const before=h=>h.events.get('session_before_compact')({reason:'threshold',branchEntries:[]},h.ctx);
+  assert.deepEqual(await before(limited([{tokens:900000}],{tokens:880000})),{cancel:true});
+  assert.notDeepEqual(await before(limited([{tokens:250000}],{tokens:260000})),{cancel:true});
+  const h=limited([{tokens:600000}]);
+  h.events.get('model_select')({model:{id:'small',provider:'local',contextWindow:200000}},h.ctx);
+  assert.equal(h.limit(),null);
+});
+test('invalid token limits are rejected',()=>{
+  for(const bad of [{tokens:99999},{tokens:10000001},{tokens:'600k'},{tokens:600000,model:1}]) assert.throws(()=>limited([bad]),/Invalid auto-compact/);
+});

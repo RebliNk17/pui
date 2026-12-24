@@ -41,6 +41,46 @@ pub fn remember_origin(path: &Path, origin: crate::remote::SessionOrigin) {
         .insert(path.to_path_buf(), origin);
 }
 
+static PARENTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+static PARENTS_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Parent session recorded in the child's own file (worker launch or fork).
+pub fn parent_for(path: &Path) -> Option<PathBuf> {
+    PARENTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(path)
+        .cloned()
+}
+/// Changes whenever a new parent link is read, so cached trees can refresh.
+pub fn parents_revision() -> u64 {
+    PARENTS_REVISION.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn remember_parent(path: &Path, parent: PathBuf) {
+    let mut parents = PARENTS.lock().unwrap_or_else(|p| p.into_inner());
+    if parents.get(path) != Some(&parent) {
+        parents.insert(path.to_path_buf(), parent);
+        PARENTS_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+fn stored_parent(entry: &Value) -> Option<PathBuf> {
+    let value = if entry["type"] == "session" {
+        &entry["parentSession"]
+    } else if entry["type"] == "custom"
+        && entry["customType"] == "pui.parent-session.v1"
+        && entry["data"]["version"] == 1
+    {
+        &entry["data"]["parentSession"]
+    } else {
+        return None;
+    };
+    value
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
 pub fn session_root() -> Option<PathBuf> {
     if let Some(dir) = crate::runtime::managed_agent_dir() {
         return Some(dir.join("sessions"));
@@ -105,9 +145,10 @@ fn discover_in(root: &Path, retained: &[PathBuf]) -> Vec<Session> {
     if cache.len() > 512 {
         cache.retain(|path, _| seen.contains(&crate::runtime::session_path_key(path)));
     }
-    files
-        .into_iter()
-        .filter_map(|(path, modified, len)| {
+    let mut files = std::collections::VecDeque::from(files);
+    let mut sessions = Vec::with_capacity(files.len());
+    while let Some((path, modified, len)) = files.pop_front() {
+        let session = (|| {
             let mut session = match cache.get(&path) {
                 Some((cached_modified, cached_len, cached))
                     if *cached_modified == modified && *cached_len == len =>
@@ -116,7 +157,7 @@ fn discover_in(root: &Path, retained: &[PathBuf]) -> Vec<Session> {
                 }
                 _ => {
                     let parsed = read_session(&path, modified)?;
-                    cache.insert(path, (modified, len, parsed.clone()));
+                    cache.insert(path.clone(), (modified, len, parsed.clone()));
                     parsed
                 }
             };
@@ -125,8 +166,23 @@ fn discover_in(root: &Path, retained: &[PathBuf]) -> Vec<Session> {
                 .or_insert_with(|| repository_folder(&session.cwd))
                 .clone();
             Some(session)
-        })
-        .collect()
+        })();
+        let Some(session) = session else { continue };
+        // An older parent must be listed too, or its subagent would look like a top-level chat.
+        if let Some(parent) = parent_for(&session.path)
+            && seen.insert(crate::runtime::session_path_key(&parent))
+            && let Ok(meta) = fs::metadata(&parent)
+            && meta.is_file()
+        {
+            files.push_back((
+                parent,
+                meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                meta.len(),
+            ));
+        }
+        sessions.push(session);
+    }
+    sessions
 }
 
 fn collect(root: &Path, files: &mut Vec<(PathBuf, SystemTime, u64)>) {
@@ -160,6 +216,7 @@ fn read_session(path: &Path, modified: SystemTime) -> Option<Session> {
     let mut name = None;
     let mut initial_title = None;
     let mut origin = None;
+    let mut parent = None;
     for line in reader.lines().map_while(Result::ok) {
         prefix_bytes += line.len() + 1;
         let Ok(entry) = serde_json::from_str::<Value>(&line) else {
@@ -186,8 +243,12 @@ fn read_session(path: &Path, modified: SystemTime) -> Option<Session> {
                 })
             });
         }
-        if initial_title.is_none() {
-            initial_title = stored_initial_title(&entry);
+        // The generated title follows its placeholder in the same file.
+        if initial_title.is_none() || entry["data"]["generated"] == true {
+            initial_title = stored_initial_title(&entry).or(initial_title);
+        }
+        if parent.is_none() {
+            parent = stored_parent(&entry);
         }
         if origin.is_none() {
             origin = crate::remote::SessionOrigin::from_jsonl_entry(&entry);
@@ -224,6 +285,9 @@ fn read_session(path: &Path, modified: SystemTime) -> Option<Session> {
                 }
             }
         }
+    }
+    if let Some(parent) = parent.filter(|p| p != path) {
+        remember_parent(path, parent);
     }
     if let Some(origin) = origin {
         remember_origin(path, origin);
@@ -729,6 +793,33 @@ mod tests {
         assert_eq!(fixture(&[]).title, "New conversation");
     }
     #[test]
+    fn worker_parent_is_read_from_its_own_file_and_old_parents_stay_listed() {
+        let root = std::env::temp_dir().join(format!("pui-parent-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let header =
+            |id: &str| format!("{{\"type\":\"session\",\"id\":\"{id}\",\"cwd\":\"/tmp\"}}\n");
+        let parent = root.join("parent.jsonl");
+        fs::write(&parent, header("p")).unwrap();
+        fs::File::open(&parent)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        for i in 0..150 {
+            fs::write(root.join(format!("other-{i}.jsonl")), header("o")).unwrap();
+        }
+        let child = root.join("child.jsonl");
+        let link = serde_json::json!({"type":"custom","customType":"pui.parent-session.v1","data":{"version":1,"parentSession":parent}});
+        fs::write(&child, format!("{}{link}\n", header("c"))).unwrap();
+        fs::File::open(&child)
+            .unwrap()
+            .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        let found = discover_in(&root, &[]);
+        assert_eq!(parent_for(&child), Some(parent.clone()));
+        assert!(found.iter().any(|s| s.path == parent));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn prompt_titles_are_normalized_bounded_and_unicode_safe() {
         assert_eq!(prompt_title(" \n \t "), None);
         assert_eq!(
@@ -815,6 +906,17 @@ mod tests {
             serde_json::json!({"type":"session_info","name":"Wrong generated name"}),
         ]);
         assert_eq!(session.title, "Fix Hebrew sidebar");
+    }
+    #[test]
+    fn stored_generated_title_replaces_its_placeholder() {
+        let marker = |title: &str, generated: bool| serde_json::json!({"type":"custom","customType":"pui.initial-title.v1","data":{"version":1,"title":title,"sessionId":"first","initialRequest":"a".repeat(64),"generated":generated}});
+        let session = fixture(&[
+            marker("The session naming is not working", false),
+            serde_json::json!({"type":"message","message":{"role":"user","content":"The session naming is not working well"}}),
+            marker("Session naming quality", true),
+            marker("Later placeholder", false),
+        ]);
+        assert_eq!(session.title, "Session naming quality");
     }
     #[test]
     fn project_subfolders_resolve_to_repository_folder() {

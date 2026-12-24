@@ -109,7 +109,8 @@ fn tokens_are_cursor_aware_unicode_safe_and_ignore_email_and_prose_slashes() {
             start: 3,
             end: 14,
             query: "src/".into(),
-            file: true
+            file: true,
+            value: false
         })
     );
     assert_eq!(token("/mod", 4).unwrap().query, "mod");
@@ -267,6 +268,7 @@ fn popup_is_compact_and_full_width_in_both_themes_at_narrow_sizes_and_zoom() {
                                 label: format!("src/nested/directory_{i}/a_very_long_filename.rs"),
                                 description: "Workspace file reference".into(),
                                 insert: format!("@/fixture/file_{i} "),
+                                agent: false,
                             })
                             .collect();
                         app.completions.limited = true;
@@ -481,7 +483,7 @@ fn file_mentions_find_names_without_reading_and_insert_quoted_absolute_paths() {
     assert_eq!(app.completions.choices.len(), 1);
     frame(&ctx, &mut app, vec![key(egui::Key::Tab)]);
     let expected = format!(
-        "Inspect @{} ",
+        "Inspect {} ",
         serde_json::to_string(&root.join("data/report file.csv").to_string_lossy()).unwrap()
     );
     assert_eq!(app.draft, expected);
@@ -490,4 +492,33 @@ fn file_mentions_find_names_without_reading_and_insert_quoted_absolute_paths() {
         "mentions reference files, they do not read or copy them"
     );
     assert!(app.deliveries.is_empty());
+}
+
+#[test]
+fn ultrareview_completes_in_popup_and_dispatches_with_optional_focus_args() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    focus(&ctx, &mut app, "/ultra");
+    assert_eq!(app.completions.choices.len(), 1);
+    assert_eq!(app.completions.choices[0].label, "/ultrareview");
+    assert_eq!(
+        app.completions.choices[0].description,
+        "Launch parallel multi-agent deep code review of current branch/changes"
+    );
+    frame(&ctx, &mut app, vec![key(egui::Key::Tab)]);
+    assert_eq!(app.draft, "/ultrareview ");
+    assert!(app.deliveries.is_empty());
+
+    // Submit with optional focus arguments.
+    app.draft = "/ultrareview rewind safety".into();
+    frame(&ctx, &mut app, vec![key(egui::Key::Enter)]);
+    assert!(app.draft.is_empty());
+    assert_eq!(app.deliveries.len(), 1);
+    assert!(app.deliveries[0].message.text.contains("rewind safety"));
+    assert!(
+        app.deliveries[0]
+            .message
+            .text
+            .contains("pui_background_agent")
+    );
 }

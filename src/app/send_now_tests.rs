@@ -253,21 +253,11 @@ fn clicking_send_now_requests_interruption_and_idle_send_skips_cancellation() {
             )
         };
         render(&mut app, vec![]);
-        let output = render(&mut app, vec![]);
-        fn position(shape: &egui::Shape) -> Option<egui::Pos2> {
-            match shape {
-                egui::Shape::Text(t) if t.galley.job.text == "Send now" => {
-                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(position),
-                _ => None,
-            }
-        }
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|s| position(&s.shape))
-            .unwrap();
+        let _output = render(&mut app, vec![]);
+        let pos = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("queued-send-now", 0_usize))))
+            .expect("queued send now button")
+            .center();
         for pressed in [true, false] {
             render(
                 &mut app,
@@ -796,4 +786,49 @@ fn rejected_prompt_restores_text_and_images_and_removes_optimistic_bubble() {
     let queue = &app.waiting[&PathBuf::from("/fixture/chat.jsonl")];
     assert_eq!(queue[0].text, "reject me");
     assert_eq!(queue[0].images.len(), 1);
+}
+
+#[test]
+fn queued_message_with_trailing_newline_and_two_resized_screenshots_reconciles_cleanly() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let (client, tx) = rpc::Client::stub_with_events();
+    app.client = Some(client);
+    app.state.busy = true;
+    let img =
+        crate::media::Attachment::from_bytes(include_bytes!("../../assets/icon.png")).unwrap();
+    app.draft = "also, sometimes im seeing this gap in @../alteryamvp repo.\n".into();
+    app.draft_images.set_images(vec![img.clone(), img]);
+    app.queue_draft_mode(settings::DeliveryMode::Steer);
+
+    // Next steering window delivers the queued message.
+    app.deliver_waiting_at_window(true);
+    let id = app.deliveries[0].id.clone();
+    inject(
+        &mut app,
+        &tx,
+        json!({"type":"response","command":"steer","id":id,"success":true,"data":{"disposition":"queued"}}),
+    );
+    assert_eq!(app.state.pending_messages.len(), 1);
+    assert_eq!(
+        app.state.pending_messages[0].status,
+        DeliveryStatus::AwaitingAgent
+    );
+
+    // Pi emits canonical user message with two resized image coordinate notes.
+    let norm = json!({"type":"image","data":"pi-resized","mimeType":"image/jpeg"});
+    let user = json!({"role":"user","content":[
+        {"type":"text","text":"also, sometimes im seeing this gap in @../alteryamvp repo.\n\n\n[Image: original 2914x1804, displayed at 2000x1238. Multiply coordinates by 1.46 to map to original image.]\n[Image: original 2914x1804, displayed at 2000x1238. Multiply coordinates by 1.46 to map to original image.]"},
+        norm.clone(),
+        norm,
+    ]});
+    inject(
+        &mut app,
+        &tx,
+        json!({"type":"message_start","message":user}),
+    );
+    assert!(
+        app.state.pending_messages.is_empty(),
+        "Canonical message with trailing newline + 2 resized images must clear Sent to Pi receipt"
+    );
 }

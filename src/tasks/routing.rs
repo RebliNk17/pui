@@ -239,7 +239,10 @@ fn family(id: &str) -> Option<Family> {
     let id = id.to_ascii_lowercase();
     if id.starts_with("claude-") && id.split('-').any(|p| p == "haiku") {
         Some(Family::Haiku)
-    } else if matches!(id.as_str(), "claude-opus-5-5" | "claude-opus-5.5") {
+    } else if matches!(
+        id.as_str(),
+        "claude-opus-5-5" | "claude-opus-5.5" | "claude-opus-5-6" | "claude-opus-5.6"
+    ) {
         Some(Family::Opus)
     } else if id == "gpt-6.1-sol" {
         Some(Family::Sol)
@@ -394,6 +397,7 @@ mod tests {
             input_cost: price,
             output_cost: price * 5.0,
             context_window: 200000,
+            ..Default::default()
         }
     }
     fn pool() -> Vec<Candidate> {
@@ -635,6 +639,13 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn opus_family_covers_current_releases() {
+        for id in ["claude-opus-5-5", "claude-opus-5-6", "claude-opus-5.6"] {
+            assert_eq!(family(id), Some(Family::Opus), "{id}");
+        }
+        assert_eq!(family("claude-opus-4"), None);
     }
     #[test]
     fn standard_can_choose_opus_or_sol_per_stage() {

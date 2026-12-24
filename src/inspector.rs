@@ -1,6 +1,6 @@
 //! Compact session sections: collapse, hide and drag to reorder.
 use crate::icons::{self, Icon};
-use eframe::egui::{self, Align, Layout, Sense, Stroke, Vec2};
+use eframe::egui::{self, Sense, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -12,17 +12,19 @@ pub enum Card {
     Connectors,
     Outputs,
     Pulls,
+    Jira,
     Changes,
     BackgroundTasks,
 }
 impl Card {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Environment,
         Self::Context,
         Self::Outputs,
         Self::Workflow,
         Self::Connectors,
         Self::Pulls,
+        Self::Jira,
         Self::Changes,
         Self::BackgroundTasks,
     ];
@@ -34,6 +36,7 @@ impl Card {
             Self::Connectors => "Connectors",
             Self::Outputs => "Outputs",
             Self::Pulls => "Pull requests",
+            Self::Jira => "Jira tickets",
             Self::Changes => "Changes",
             Self::BackgroundTasks => "Background tasks",
         }
@@ -106,11 +109,31 @@ impl CardLayout {
     }
 }
 
+#[cfg(test)]
 pub fn stack(
     ui: &mut egui::Ui,
     layout: &mut CardLayout,
     summary: impl Fn(Card) -> String,
     header_action: Option<(Card, &str)>,
+    context_fraction: Option<f32>,
+    contents: impl FnMut(&mut egui::Ui, Card),
+) -> Option<Card> {
+    stack_actions(
+        ui,
+        layout,
+        summary,
+        |card| header_action.and_then(|(target, label)| (target == card).then_some(label)),
+        context_fraction,
+        contents,
+    )
+}
+
+/// `header_action` returns the tooltip of a card's open button, if it has one.
+pub fn stack_actions<'a>(
+    ui: &mut egui::Ui,
+    layout: &mut CardLayout,
+    summary: impl Fn(Card) -> String,
+    header_action: impl Fn(Card) -> Option<&'a str>,
     context_fraction: Option<f32>,
     mut contents: impl FnMut(&mut egui::Ui, Card),
 ) -> Option<Card> {
@@ -136,25 +159,38 @@ pub fn stack(
         let drag_layer = egui::LayerId::new(egui::Order::Tooltip, id);
         let layer = if dragging { drag_layer } else { ui.layer_id() };
         let source = ui.scope_builder(egui::UiBuilder::new().id_salt(card).layer_id(layer), |ui| {
-            let frame = egui::Frame::new().fill(if dragging { colors.surface } else { colors.bg });
+            // 10px padding and a 1px border on each side. Missing the border made every card 2px
+            // wider than the last, until the stack pushed the whole pane wider on each repaint.
+            let inner_w = (width - 22.0).max(40.0);
+            let frame = egui::Frame::new()
+                .fill(colors.surface)
+                .stroke(Stroke::new(
+                    1.0,
+                    if dragging {
+                        colors.accent.gamma_multiply(0.55)
+                    } else {
+                        colors.border.gamma_multiply(0.85)
+                    },
+                ))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(10, 6));
             frame.show(ui, |ui| {
-                ui.set_width(width);
-                ui.set_max_width(width);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.spacing_mut().interact_size.y = 20.0;
                 ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
                 ui.horizontal(|ui| {
-                    let button = header_action.filter(|(target, _)| *target == card);
+                    let button = header_action(card);
                     let gear = button.is_none() && !collapsed && card == Card::Connectors;
-                    let button_width = 46.0;
-                    let gear_width = 22.0;
+                    let grip_width = 18.0;
+                    let icon_width = ui.spacing().interact_size.y;
+                    let spacing_x = ui.spacing().item_spacing.x;
                     let label_width = (ui.available_width()
-                        - 20.0
-                        - ui.spacing().item_spacing.x
-                        - if button.is_some() {
-                            button_width + ui.spacing().item_spacing.x
-                        } else if gear {
-                            gear_width + ui.spacing().item_spacing.x
+                        - grip_width
+                        - spacing_x
+                        - if button.is_some() || gear {
+                            icon_width + spacing_x
                         } else {
                             0.0
                         })
@@ -197,14 +233,22 @@ pub fn stack(
                             Vec2::splat(12.0),
                         ),
                         !collapsed,
-                        colors.dim,
+                        if response.hovered() || response.has_focus() {
+                            colors.muted
+                        } else {
+                            colors.dim
+                        },
                     );
-                    if collapsed && button.is_none() {
+                    if collapsed {
                         let text = summary(card);
+                        // Keep all collapsed right-hand summaries (and the Context ring)
+                        // aligned to one exact right edge (`rect.right()`), strictly to the
+                        // left of `grip_rect` so the hover-only move handle never overlaps `64%`.
                         if let Some(fraction) = context_fraction.filter(|_| card == Card::Context) {
-                            let mut summary_rect = rect;
-                            summary_rect.max.x = ui.max_rect().right();
-                            context_ring(ui, summary_rect, fraction, &text);
+                            context_ring(ui, rect, fraction, &text);
+                        } else if rect.right() - summary_left < 12.0 {
+                            // No room beside the title: keep one row, summary on hover.
+                            response.clone().on_hover_text(text);
                         } else {
                             let right = rect.right();
                             let mut job = egui::text::LayoutJob::simple_singleline(
@@ -219,8 +263,12 @@ pub fn stack(
                             if galley.elided {
                                 response.clone().on_hover_text(text);
                             }
+                            let ink_right = galley
+                                .rows
+                                .first()
+                                .map_or(galley.size().x, |row| row.rect().right());
                             let pos = egui::pos2(
-                                right - galley.size().x,
+                                right - ink_right,
                                 rect.center().y - galley.size().y / 2.0,
                             );
                             ui.painter().galley(pos, galley, colors.muted);
@@ -240,33 +288,40 @@ pub fn stack(
                         }
                     }
                     response.context_menu(|ui| layout.menu(ui));
-                    if let Some((_, label)) = button {
-                        let response = ui.add_sized(
-                            [button_width, crate::theme::COMPACT_HEIGHT],
-                            egui::Button::new(egui::RichText::new(label).size(11.0)),
-                        );
+                    let mut action_hot = false;
+                    if let Some(tip) = button {
+                        let open = icons::button(ui, Icon::Expand, tip);
+                        action_hot = open.hovered() || open.has_focus();
                         #[cfg(test)]
                         ui.ctx().data_mut(|d| {
                             d.insert_temp(
                                 egui::Id::new(("inspector-header-action", card)),
-                                response.rect,
+                                open.rect,
                             )
                         });
-                        if response.clicked() {
+                        if open.clicked() {
                             action = Some(card);
                         }
-                    } else if gear
-                        && icons::button(ui, Icon::Settings, "Manage connectors").clicked()
-                    {
-                        action = Some(card);
+                    } else if gear {
+                        let gear_resp = icons::button(ui, Icon::Settings, "Manage connectors");
+                        action_hot = gear_resp.hovered() || gear_resp.has_focus();
+                        if gear_resp.clicked() {
+                            action = Some(card);
+                        }
                     }
                     let (grip_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(20.0, crate::theme::COMPACT_HEIGHT),
+                        Vec2::new(grip_width, crate::theme::COMPACT_HEIGHT),
                         Sense::hover(),
                     );
                     let grip = ui.interact(grip_rect, id.with("grip"), Sense::click_and_drag());
-                    if response.hovered() || grip.hovered() || grip.has_focus() || dragging {
-                        icons::draw(ui, grip_rect, Icon::Grip, colors.dim);
+                    let grip_hot = grip.hovered() || grip.has_focus() || dragging;
+                    if response.hovered() || response.has_focus() || action_hot || grip_hot {
+                        let tint = if grip_hot {
+                            colors.muted
+                        } else {
+                            colors.dim.gamma_multiply(0.85)
+                        };
+                        icons::draw(ui, grip_rect, Icon::Grip, tint);
                     }
                     #[cfg(test)]
                     ui.ctx().data_mut(|d| {
@@ -321,27 +376,11 @@ pub fn stack(
                         layout.menu(ui);
                     });
                 });
-                if collapsed && header_action.is_some_and(|(target, _)| target == card) {
-                    ui.add(egui::Label::new(crate::theme::small(ui, summary(card))).truncate());
-                }
                 if !collapsed {
                     ui.add_space(4.0);
-                    let max_height = (ui.ctx().screen_rect().height() * 0.55).clamp(160.0, 420.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("card-body", card))
-                        .max_height(max_height)
-                        // Reserve the body budget even below the outer viewport, then
-                        // shrink to content. A zero minimum squeezes later cards shut.
-                        .min_scrolled_height(max_height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            // Nested auto-hiding scrollbars must not change the
-                            // body/action right edge relative to section dividers.
-                            let inner_width = width.max(40.0);
-                            ui.set_width(inner_width);
-                            ui.set_max_width(inner_width);
-                            contents(ui, card);
-                        });
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    contents(ui, card);
                 }
             });
         });
@@ -384,12 +423,7 @@ pub fn stack(
             dropped = Some((*payload, card));
         }
         if index + 1 < visible.len() {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), Sense::hover());
-            ui.painter().hline(
-                rect.x_range(),
-                rect.center().y,
-                Stroke::new(1.0, colors.border),
-            );
+            ui.add_space(7.0);
         }
     }
     if let Some((source, target)) = dropped.or(move_by) {
@@ -406,7 +440,8 @@ fn context_ring(ui: &egui::Ui, row: egui::Rect, fraction: f32, text: &str) {
     let colors = crate::theme::palette(ui.ctx());
     let radius = CONTEXT_RING_RADIUS;
     let stroke = 2.0;
-    let center = row.right_center() - egui::vec2(radius + stroke, 0.0);
+    // Outer right edge of the stroked circle lands at exact `row.right()` (`center.x + radius + stroke * 0.5`).
+    let center = row.right_center() - egui::vec2(radius + stroke * 0.5, 0.0);
     let painter = ui.painter();
     painter.circle_stroke(center, radius, egui::Stroke::new(stroke, colors.hover));
     let fraction = fraction.clamp(0.0, 1.0);
@@ -443,15 +478,44 @@ fn context_ring(ui: &egui::Ui, row: egui::Rect, fraction: f32, text: &str) {
 
 pub fn detail(ui: &mut egui::Ui, label: &str, value: &str) {
     let colors = crate::theme::palette(ui.ctx());
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(10.0).color(colors.muted));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(
-                egui::Label::new(egui::RichText::new(value).size(10.0).color(colors.text))
-                    .truncate(),
-            );
-        });
-    });
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(40.0), 18.0),
+        Sense::hover(),
+    );
+    let painter = ui.painter();
+    let label_galley = painter.layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(10.5),
+        colors.muted,
+    );
+    let max_val_w = (rect.width() - label_galley.size().x - 10.0).max(16.0);
+    let mut val_job = egui::text::LayoutJob::simple_singleline(
+        value.to_owned(),
+        egui::FontId::proportional(10.5),
+        colors.text,
+    );
+    val_job.wrap.max_width = max_val_w;
+    val_job.wrap.max_rows = 1;
+    val_job.wrap.break_anywhere = true;
+    val_job.wrap.overflow_character = Some('…');
+    let val_galley = painter.layout_job(val_job);
+    let elided = val_galley.elided;
+    painter.galley(
+        egui::pos2(rect.left(), rect.center().y - label_galley.size().y / 2.0),
+        label_galley,
+        colors.muted,
+    );
+    painter.galley(
+        egui::pos2(
+            rect.right() - val_galley.size().x,
+            rect.center().y - val_galley.size().y / 2.0,
+        ),
+        val_galley,
+        colors.text,
+    );
+    if elided {
+        response.on_hover_text(value);
+    }
 }
 
 #[cfg(test)]
@@ -518,7 +582,7 @@ mod tests {
         }
     }
     #[test]
-    fn cards_fit_short_content_cap_long_content_and_fully_collapse() {
+    fn cards_fit_short_and_long_content_without_nested_scrollbars_and_fully_collapse() {
         for theme in [crate::theme::Theme::Dark, crate::theme::Theme::Light] {
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);
@@ -567,14 +631,14 @@ mod tests {
             let long = render(&mut layout, true);
             assert!(short < 110.0, "Short card must shrink to content: {short}");
             assert!(
-                long > 400.0 && long <= short + 420.0,
-                "Long body must cap at 420pt plus header: {long}"
+                long > 800.0,
+                "Long body must fit full content naturally without an inner 420pt scrollbar cap: {long}"
             );
             layout.collapsed.insert(Card::Environment);
             let collapsed = render(&mut layout, true);
             assert!(
-                (collapsed - (crate::theme::COMPACT_HEIGHT + 8.0)).abs() < 1.0,
-                "Collapsed section must contain only its header and item spacing: {collapsed}"
+                (collapsed - (crate::theme::COMPACT_HEIGHT + 20.0)).abs() < 3.0,
+                "Collapsed card must contain only its header, card margin, and spacing: {collapsed}"
             );
             assert_eq!(renders, 2, "Collapsed content must not be rendered");
         }
@@ -635,7 +699,7 @@ mod tests {
                     |ui, card| {
                         if card == Card::Environment {
                             let top = ui.cursor().top();
-                            for label in ["Status", "Repository", "Branch", "Started", "Cost"] {
+                            for label in ["Repository", "Branch", "Started", "Cost"] {
                                 detail(ui, label, "value");
                             }
                             assert!(ui.cursor().top() - top <= 120.0);
@@ -725,6 +789,130 @@ mod tests {
             Card::Environment,
             "drag should move Environment below another card"
         );
+    }
+    #[test]
+    fn contents_of_any_width_never_resize_a_resizable_side_panel() {
+        for right in [false, true] {
+            for content in [120.0, 302.0, 900.0] {
+                let ctx = egui::Context::default();
+                for _ in 0..20 {
+                    let _ = ctx.run(Default::default(), |ctx| {
+                        let panel = if right {
+                            egui::SidePanel::right("any-pane")
+                        } else {
+                            egui::SidePanel::left("any-pane")
+                        };
+                        let panel = panel
+                            .resizable(true)
+                            .default_width(300.0)
+                            .width_range(220.0..=600.0)
+                            .show(ctx, |ui| {
+                                ui.allocate_exact_size(Vec2::new(content, 20.0), Sense::hover());
+                            });
+                        assert_eq!(panel.response.rect.width(), 300.0, "{right} {content}");
+                    });
+                }
+            }
+        }
+    }
+    #[test]
+    fn many_cards_never_widen_a_side_panel_while_it_repaints() {
+        for collapsed in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut layout = CardLayout::default();
+            layout.hidden.clear();
+            if collapsed {
+                layout.collapsed.extend(Card::ALL);
+            }
+            let mut widths = vec![];
+            for _ in 0..30 {
+                let _ = ctx.run(Default::default(), |ctx| {
+                    let panel = egui::SidePanel::right("details-growth")
+                        .default_width(300.0)
+                        .width_range(220.0..=600.0)
+                        .show(ctx, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width() - 12.0);
+                                    stack(
+                                        ui,
+                                        &mut layout,
+                                        |_| "1".into(),
+                                        None,
+                                        None,
+                                        |ui, _| {
+                                            detail(ui, "Branch", "a-long-branch-name-that-is-cut");
+                                        },
+                                    );
+                                });
+                        });
+                    widths.push(panel.response.rect.width());
+                });
+            }
+            assert!(widths.iter().all(|w| *w == widths[0]), "{widths:?}");
+        }
+    }
+    #[test]
+    fn collapsed_summary_shares_the_title_row_with_the_header_action() {
+        for (width, fits) in [(184.0, false), (280.0, true), (400.0, true)] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut layout = CardLayout {
+                collapsed: Card::ALL.into_iter().collect(),
+                ..Default::default()
+            };
+            let mut labels: Vec<(String, egui::Rect)> = vec![];
+            for _ in 0..2 {
+                let output = ctx.run(Default::default(), |ctx| {
+                    egui::SidePanel::left("summary-row-test")
+                        .exact_width(width)
+                        .show(ctx, |ui| {
+                            stack_actions(
+                                ui,
+                                &mut layout,
+                                |card| if card == Card::Pulls { "3" } else { "" }.into(),
+                                |card| (card == Card::Pulls).then_some("Open pull request"),
+                                None,
+                                |_, _| panic!("collapsed body rendered"),
+                            );
+                        });
+                });
+                labels = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some((
+                            t.galley.text().to_owned(),
+                            t.galley.rect.translate(t.pos.to_vec2()),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            let find = |text: &str| labels.iter().find(|(s, _)| s == text).map(|(_, r)| *r);
+            let title = find("Pull requests").unwrap();
+            let open = ctx
+                .data(|d| {
+                    d.get_temp::<egui::Rect>(egui::Id::new((
+                        "inspector-header-action",
+                        Card::Pulls,
+                    )))
+                })
+                .unwrap();
+            assert!((open.center().y - title.center().y).abs() < 1.5);
+            match find("3") {
+                Some(count) => {
+                    assert!(
+                        (count.center().y - title.center().y).abs() < 1.5,
+                        "{labels:?}"
+                    );
+                    assert!(count.left() > title.right() && count.right() < open.left());
+                }
+                None => assert!(!fits, "count missing at {width}: {labels:?}"),
+            }
+        }
     }
     #[test]
     fn flat_sections_and_collapsed_context_fit_narrow_themed_panels() {
@@ -859,12 +1047,17 @@ mod tests {
                                 .all(|(_, r)| r.left() >= environment.right() + 7.0),
                             "Long status must not collide with its title: {labels:?}"
                         );
-                        assert_eq!(lines, 5, "one rule between each visible section");
+                        assert_eq!(
+                            lines, 0,
+                            "A2 uses rounded cards instead of flat horizontal rules"
+                        );
                         assert!(
-                            !rects
+                            rects
                                 .iter()
-                                .any(|r| r.stroke.width > 0.0 && r.rect.height() > 20.0),
-                            "section boxes must not return"
+                                .filter(|r| r.stroke.width > 0.0 && r.rect.height() > 20.0)
+                                .count()
+                                >= 7,
+                            "each visible A2 section renders inside a rounded card"
                         );
                         let colors = crate::theme::palette(&ctx);
                         let fills: Vec<_> = arcs

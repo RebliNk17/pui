@@ -387,8 +387,6 @@ impl Pui {
                 Ok(()) => {
                     if scope.is_none() {
                         self.finish_delete(&target);
-                    } else {
-                        self.state.notice = Some("Chat and descendant chats deleted. Workflow history, project files and worktrees were kept.".into());
                     }
                     if matches!(target, Target::Chat(_))
                         && notifications::Notifications::supported()
@@ -705,17 +703,20 @@ impl Pui {
             self.interrupt = None;
             self.deliveries.clear();
             self.history_pending = None;
+            self.undo_rewind = None;
             self.history_view = Default::default();
             self.history_drafts.clear();
             self.completion_run = Default::default();
             self.attention_observed = Default::default();
             self.questions = Default::default();
+            self.turn_ux = Default::default();
             self.current_dialog.clear();
             self.pending_dialog = None;
             self.recall = Default::default();
             self.connected = false;
             self.loading_chat = false;
             self.bypass_pending = None;
+            self.autocompact = None;
             self.worker_upgrade_pending = None;
             self.output_revision = u64::MAX;
         }
@@ -730,6 +731,9 @@ impl Pui {
         });
         self.forget_restart_checkpoint(path);
         self.sessions.retain(|s| !same(&s.path, path));
+        if self.chat_prefs(path).is_some_and(|meta| meta.pinned) {
+            self.set_pinned(path, false);
+        }
         self.prefs.chats.retain(|p, _| !same(p, path));
         self.waiting.retain(|p, _| !same(p, path));
         if self
@@ -759,7 +763,6 @@ impl Pui {
                 for path in paths {
                     self.forget_session(&path);
                 }
-                self.state.notice = Some("Task and saved run transcripts deleted. Project files and worktrees were kept.".into());
             }
             Target::Chat(path) => {
                 if let Some(scope) = self.deletion.chats.remove(&sync::identity(path)) {
@@ -776,8 +779,6 @@ impl Pui {
                         .collect();
                     self.finish_deleted_chats(std::slice::from_ref(path), &ids);
                 }
-                self.state.notice =
-                    Some("Chat deleted. Project files and worktrees were kept.".into());
             }
         }
         self.refresh_sessions();

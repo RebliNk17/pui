@@ -88,7 +88,16 @@ impl Pui {
             return;
         }
         let mut response = None;
-        prompt_ui::inline(ui.ctx()).show(ui, |ui| {
+        let frame = if permission.is_some() {
+            egui::Frame::new()
+                .fill(colors.sidebar)
+                .stroke(Stroke::new(1.0, colors.accent.linear_multiply(0.45)))
+                .corner_radius(12)
+                .inner_margin(egui::Margin::symmetric(14, 12))
+        } else {
+            prompt_ui::inline(ui.ctx())
+        };
+        frame.show(ui, |ui| {
                 prompt_ui::style(ui);
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -101,37 +110,52 @@ impl Pui {
                         },
                         colors.accent,
                     );
-                    ui.add(egui::Label::new(RichText::new(if permission.is_some() { "Pui needs your permission" } else { "Agent question" }).size(11.0).color(colors.muted)).wrap());
-                    if self.state.dialogs.len() > 1 {
-                        ui.label(theme::small(ui, format!(
-                            "+{} waiting",
-                            self.state.dialogs.len() - 1
-                        )));
-                    }
+                    let header_title = permission
+                        .as_ref()
+                        .map(|p| p.title.as_str())
+                        .unwrap_or_else(|| protocol::string(&dialog, "title"));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(header_title)
+                                .size(13.0)
+                                .strong()
+                                .color(colors.text),
+                        )
+                        .wrap(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.state.dialogs.len() > 1 {
+                            ui.label(theme::small(
+                                ui,
+                                format!("+{} waiting", self.state.dialogs.len() - 1),
+                            ));
+                        } else if permission.as_ref().is_some_and(|p| p.always) {
+                            ui.label(theme::small(ui, "This chat only"));
+                        }
+                    });
                 });
-                ui.add_space(8.0);
-                prompt_ui::heading(ui, permission.as_ref().map(|p| p.title.as_str()).unwrap_or_else(|| protocol::string(&dialog, "title")), "");
                 ui.add_space(6.0);
                 let message = protocol::string(&dialog, "message");
                 if permission.is_some() || !message.is_empty() {
-                egui::ScrollArea::vertical()
-                    .id_salt(("inline-question", id))
-                    .min_scrolled_height(140.0)
-                    .max_height((ui.ctx().screen_rect().height() * 0.3).clamp(100.0, 260.0))
-                    .show(ui, |ui| {
-                        if let Some(approval) = &permission {
-                            if !approval.explanation.is_empty() {
-                                ui.add(
-                                    egui::Label::new(theme::small(ui, &approval.explanation)).wrap(),
-                                );
-                                ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("inline-question", id))
+                        .min_scrolled_height(110.0)
+                        .max_height((ui.ctx().screen_rect().height() * 0.26).clamp(110.0, 220.0))
+                        .show(ui, |ui| {
+                            if let Some(approval) = &permission {
+                                if !approval.explanation.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(theme::small(ui, &approval.explanation))
+                                            .wrap(),
+                                    );
+                                    ui.add_space(6.0);
+                                }
+                                super::approval_view::arguments(ui, &approval.args);
+                            } else if !message.is_empty() {
+                                ui.add(egui::Label::new(message).wrap().selectable(true));
                             }
-                            super::approval_view::arguments(ui, &approval.args);
-                        } else if !message.is_empty() {
-                            ui.add(egui::Label::new(message).wrap().selectable(true));
-                        }
-                    });
-                ui.add_space(8.0);
+                        });
+                    ui.add_space(8.0);
                 }
                 ui.add_enabled_ui(!waiting, |ui| {
                     if method == "select" && permission.is_none() {
@@ -177,36 +201,106 @@ impl Pui {
                             self.focus_composer = false;
                         }
                     }
-                    ui.add_space(8.0);
-                    prompt_ui::footer(ui, |ui| {
-                            if let Some(permission) = &permission {
-                                if prompt_ui::button(ui, "Allow once", prompt_ui::Button::Primary, true).on_hover_text("⌘Enter / Ctrl+Enter").clicked() {
-                                    response = Some(permission_response(permission, false));
-                                }
-                                if permission.always && prompt_ui::button(ui, "Always allow", prompt_ui::Button::Secondary, true).on_hover_text("Remember this exact tool + arguments + workspace for this chat only. Clears when permission mode changes or the connection closes. Nested tool calls still need their own approval.").clicked() {
-                                    response = Some(permission_response(permission, true));
-                                }
-                            } else if method == "confirm" && prompt_ui::button(ui, "Confirm", prompt_ui::Button::Primary, true).clicked() {
-                                response = Some(json!({"confirmed":true}));
-                            }
-                            if matches!(method, "input" | "editor")
-                                && prompt_ui::button(ui, "Send answer", prompt_ui::Button::Primary, true).clicked()
-                            {
-                                response = Some(json!({"value":self.dialog_text}));
-                            }
-                            if prompt_ui::button(ui, if method == "confirm" || permission.is_some() { "Deny" } else { "Cancel" }, prompt_ui::Button::Secondary, true).clicked()
+                    if let Some(permission) = &permission {
+                        // Composer-docked full-width decision bar (Option 3):
+                        // Deny · Always allow · Allow once cleanly distributed across the full row.
+                        let cmd = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+                        let cols = if permission.always { 3 } else { 2 };
+                        let gap = 8.0_f32;
+                        let [allow, deny] =
+                            [prompt_ui::Button::Primary, prompt_ui::Button::Danger]
+                                .map(|kind| prompt_ui::button_colors(ui.ctx(), kind, false));
+                        let col_w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32)
+                            .max(72.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            if ui
+                                .add_sized(
+                                    Vec2::new(col_w, 30.0),
+                                    egui::Button::new(
+                                        RichText::new("Deny").size(12.0).color(deny.1),
+                                    )
+                                    .fill(deny.0)
+                                    .stroke(Stroke::new(1.0, deny.2))
+                                    .corner_radius(7),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("Deny ({cmd}Backspace)"))
+                                .clicked()
                             {
                                 response = Some(json!({"cancelled":true}));
                             }
-                    });
-                });
-                if permission.is_some() {
-                    let cmd = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
-                    ui.label(theme::small(ui, format!("{cmd}Enter: allow once · {cmd}Backspace: deny")));
-                    if permission.as_ref().is_some_and(|p| p.always) {
-                        ui.add(egui::Label::new(theme::small(ui, "Always allow: exact action, this chat only. Not the whole tool.")).wrap());
+                            if permission.always
+                                && ui
+                                    .add_sized(
+                                        Vec2::new(col_w, 30.0),
+                                        egui::Button::new(
+                                            RichText::new("Always allow")
+                                                .size(12.0)
+                                                .color(colors.text),
+                                        )
+                                        .fill(colors.surface)
+                                        .stroke(Stroke::new(1.0, colors.border))
+                                        .corner_radius(7),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Remember this exact tool + arguments + workspace for this chat only. Clears when permission mode changes or the connection closes. Nested tool calls still need their own approval.")
+                                    .clicked()
+                            {
+                                response = Some(permission_response(permission, true));
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::new(col_w, 30.0),
+                                    egui::Button::new(
+                                        RichText::new("Allow once")
+                                            .size(12.0)
+                                            .color(allow.1),
+                                    )
+                                    .fill(allow.0)
+                                    .stroke(Stroke::new(1.0, allow.2))
+                                    .corner_radius(7),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("Allow once ({cmd}Enter)"))
+                                .clicked()
+                            {
+                                response = Some(permission_response(permission, false));
+                            }
+                        });
+                    } else {
+                        ui.add_space(6.0);
+                        prompt_ui::footer(ui, |ui| {
+                            if method == "confirm"
+                                && prompt_ui::button(ui, "Confirm", prompt_ui::Button::Primary, true)
+                                    .clicked()
+                            {
+                                response = Some(json!({"confirmed":true}));
+                            }
+                            if matches!(method, "input" | "editor")
+                                && prompt_ui::button(
+                                    ui,
+                                    "Send answer",
+                                    prompt_ui::Button::Primary,
+                                    true,
+                                )
+                                .clicked()
+                            {
+                                response = Some(json!({"value":self.dialog_text}));
+                            }
+                            if prompt_ui::button(
+                                ui,
+                                if method == "confirm" { "Deny" } else { "Cancel" },
+                                prompt_ui::Button::Secondary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                response = Some(json!({"cancelled":true}));
+                            }
+                        });
                     }
-                }
+                });
                 if waiting {
                     ui.label(theme::small(ui, "Waiting for the owning window…"));
                 }

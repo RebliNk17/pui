@@ -2,32 +2,47 @@
 
 mod accounts;
 mod activity;
+mod agent_profiles;
 mod app;
 mod chromium;
+mod cli_link;
 mod context;
+mod factory;
 mod file_watch;
+mod git_env;
 mod hex;
 mod history;
+mod hooks;
 mod icons;
 mod inline_visual;
+mod insights;
 mod inspector;
+mod jira;
 mod markdown;
+mod marketplace;
+mod mcp_cli;
 mod media;
+mod memory;
+mod model_names;
 mod pi_migration;
 mod protocol;
 mod pulls;
 mod remote;
 mod rpc;
 mod runtime;
+mod sandbox;
 mod section;
 mod sessions;
+mod skills_cli;
 mod svg_preview;
 mod task_output;
 mod tasks;
+mod teleport;
 mod terminal;
 mod theme;
 mod tool_view;
 mod transcript;
+mod update_gate;
 mod usage;
 mod workspace;
 
@@ -61,12 +76,19 @@ pub struct Options {
     pub demo_approval: bool,
     pub demo_questions: bool,
     pub demo_question_designs: bool,
+    /// `menu`, `size`, `models` or `chats`.
+    pub demo_autocompact: Option<String>,
     pub demo_agents: bool,
     pub demo_sidebar_density: bool,
     pub demo_kanban: bool,
+    pub demo_factory: Option<String>,
     pub demo_automation: bool,
     pub demo_task: bool,
     pub demo_task_proposal: bool,
+    pub demo_workflow: bool,
+    pub demo_agent_detail: bool,
+    pub demo_turn_ux: bool,
+    pub demo_shell_run: bool,
     pub demo_files: bool,
     pub demo_table_grid: bool,
     pub demo_side_chat: bool,
@@ -77,6 +99,7 @@ pub struct Options {
     pub demo_preview_queue: bool,
     pub demo_source_context: bool,
     pub demo_changes: bool,
+    pub demo_pr: bool,
     pub demo_branches: bool,
     pub demo_git_history: bool,
     pub demo_history_filter: bool,
@@ -119,6 +142,9 @@ fn app_icon() -> eframe::egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--install-staged")) {
+        std::process::exit(app::install_staged_update());
+    }
     // Diagnostics only: no GUI, agent prompt, network or provider credentials.
     if std::env::args().nth(1).as_deref() == Some("--runtime-check") {
         if let Err(error) = runtime::check() {
@@ -140,6 +166,15 @@ fn main() -> eframe::Result {
     }
     if svg_preview::worker_requested() {
         std::process::exit(svg_preview::worker_main());
+    }
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        std::process::exit(mcp_cli::run_from_env());
+    }
+    if matches!(std::env::args().nth(1).as_deref(), Some("skills" | "skill")) {
+        std::process::exit(skills_cli::run_from_env());
+    }
+    if std::env::args().nth(1).as_deref() == Some("install-cli") {
+        std::process::exit(cli_link::run_install_from_env());
     }
     let mut options = Options::default();
     let mut args = std::env::args().skip(1);
@@ -262,6 +297,10 @@ fn main() -> eframe::Result {
                 options.demo = true;
                 options.demo_changes = true;
             }
+            "--demo-pr" => {
+                options.demo = true;
+                options.demo_pr = true;
+            }
             "--demo-branches"
             | "--demo-git-history"
             | "--demo-commit-detail"
@@ -316,9 +355,46 @@ fn main() -> eframe::Result {
                 options.demo = true;
                 options.demo_task = true;
             }
+            "--demo-workflow" => {
+                options.demo = true;
+                options.demo_workflow = true;
+            }
+            "--demo-agent-detail" => {
+                options.demo = true;
+                options.demo_workflow = true;
+                options.demo_agent_detail = true;
+            }
+            "--demo-turn-ux" => {
+                options.demo = true;
+                options.demo_turn_ux = true;
+            }
+            "--demo-shell-run" => {
+                options.demo = true;
+                options.demo_shell_run = true;
+            }
             "--demo-automation" => {
                 options.demo = true;
                 options.demo_automation = true;
+            }
+            "--demo-factory"
+            | "--demo-factory=interrupted"
+            | "--demo-factory=chat"
+            | "--demo-factory=narrow"
+            | "--demo-factory=narrow-list"
+            | "--demo-factory=long-request"
+            | "--demo-factory=queue"
+            | "--demo-factory=new-task"
+            | "--demo-factory=new-task-review"
+            | "--demo-factory=narrow-new-task"
+            | "--demo-factory=narrow-queue"
+            | "--demo-factory=narrow-failed-review"
+            | "--demo-factory=failed-review"
+            | "--demo-factory=context"
+            | "--demo-factory=governance"
+            | "--demo-factory=audit" => {
+                options.demo = true;
+                options.demo_factory =
+                    Some(arg.split_once('=').map_or("floor", |(_, tab)| tab).into());
             }
             "--demo-kanban" => {
                 options.demo = true;
@@ -360,6 +436,10 @@ fn main() -> eframe::Result {
             "--demo-question-designs" => {
                 options.demo = true;
                 options.demo_question_designs = true;
+            }
+            "--demo-autocompact" => {
+                options.demo = true;
+                options.demo_autocompact = args.next();
             }
             "--demo-questions" => {
                 options.demo = true;
@@ -407,7 +487,13 @@ fn main() -> eframe::Result {
             "--screenshot" => options.screenshot = args.next().map(PathBuf::from),
             "--help" | "-h" => {
                 println!(
-                    "Pui — a native desktop UI for Pi\n\nUsage: pui [--demo | --demo-expanded | --demo-collapsed] [--light | --dark] [--cwd PATH] [--session PATH] [--open PATH_OR_URL] [--screenshot PATH]\n\nPackaged macOS apps include Pi and Node.js; configure your model provider to begin. Development builds need Pi and Node on PATH. Set PUI_PI_BIN (and PUI_PI_SDK when needed) to use an external Pi."
+                    "Pui — a native desktop UI for Pi\n\n\
+                     Usage:\n  \
+                       pui [--demo | --demo-expanded | --demo-collapsed] [--light | --dark] [--cwd PATH] [--session PATH] [--open PATH_OR_URL] [--screenshot PATH]\n  \
+                       pui mcp <add|add-json|remove|list|get|enable|disable|add-from-claude-desktop|login|logout> [options]\n  \
+                       pui skills <add|remove|list|get|enable|disable|add-from-claude> [options]\n  \
+                       pui install-cli [--dir PATH] [--target PATH] [--force]\n\n\
+                     Packaged macOS apps include Pi and Node.js; configure your model provider to begin. Development builds need Pi and Node on PATH. Set PUI_PI_BIN (and PUI_PI_SDK when needed) to use an external Pi."
                 );
                 return Ok(());
             }
@@ -417,7 +503,30 @@ fn main() -> eframe::Result {
             }
         }
     }
+    if !options.demo && options.screenshot.is_none() {
+        cli_link::sync_on_startup();
+    }
+    // No GUI/persistence is opened while an installer holds the exclusive lock.
+    // Kept until after eframe destruction and Chromium shutdown below.
+    let _update_guard = if options.demo {
+        None
+    } else {
+        match update_gate::enter() {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                eprintln!("{error}");
+                return Ok(());
+            }
+        }
+    };
     chromium::prepare_application();
+    // Narrow viewports are a sample-only fixture, not a change to production minimums.
+    let narrow_factory = matches!(
+        options.demo_factory.as_deref(),
+        Some(
+            "narrow" | "narrow-list" | "narrow-new-task" | "narrow-queue" | "narrow-failed-review"
+        )
+    );
     let native = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(if options.demo_question_designs {
@@ -426,8 +535,16 @@ fn main() -> eframe::Result {
                 "Pui"
             })
             .with_icon(app_icon())
-            .with_inner_size([1480.0, 960.0])
-            .with_min_inner_size([860.0, 620.0])
+            .with_inner_size(if narrow_factory {
+                [510.0, 840.0]
+            } else {
+                [1480.0, 960.0]
+            })
+            .with_min_inner_size(if narrow_factory {
+                [390.0, 620.0]
+            } else {
+                [860.0, 620.0]
+            })
             .with_titlebar_shown(false)
             .with_title_shown(false)
             .with_fullsize_content_view(true),

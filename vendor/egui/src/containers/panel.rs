@@ -114,6 +114,7 @@ pub struct SidePanel {
     show_separator_line: bool,
     default_width: f32,
     width_range: Rangef,
+    constrain_content_width: bool,
 }
 
 impl SidePanel {
@@ -137,6 +138,7 @@ impl SidePanel {
             show_separator_line: true,
             default_width: 200.0,
             width_range: Rangef::new(96.0, f32::INFINITY),
+            constrain_content_width: false,
         }
     }
 
@@ -208,6 +210,14 @@ impl SidePanel {
         self
     }
 
+    /// Clip content to the width chosen by the panel, rather than letting
+    /// overflowing widgets resize it. Pointer and keyboard resizing still work.
+    #[inline]
+    pub fn constrain_content_width(mut self, constrain: bool) -> Self {
+        self.constrain_content_width = constrain;
+        self
+    }
+
     /// Change the background color, margins, etc.
     #[inline]
     pub fn frame(mut self, frame: Frame) -> Self {
@@ -240,6 +250,7 @@ impl SidePanel {
             show_separator_line,
             default_width,
             width_range,
+            constrain_content_width,
         } = self;
 
         let available_rect = ui.available_rect_before_wrap();
@@ -318,12 +329,29 @@ impl SidePanel {
         panel_ui.set_clip_rect(panel_rect); // If we overflow, don't do so visibly (#4475)
 
         let frame = frame.unwrap_or_else(|| Frame::side_top_panel(ui.style()));
-        let inner_response = frame.show(&mut panel_ui, |ui| {
+        let mut inner_response = frame.show(&mut panel_ui, |ui| {
             ui.set_min_height(ui.max_rect().height()); // Make sure the frame fills the full height
             ui.set_min_width((width_range.min - frame.inner_margin.sum().x).at_least(0.0));
-            add_contents(ui)
+            let viewport = ui.max_rect();
+            if constrain_content_width {
+                ui.set_clip_rect(ui.clip_rect().intersect(panel_rect));
+            }
+            let result = add_contents(ui);
+            if constrain_content_width {
+                let mut used = ui.min_rect();
+                used.min.x = viewport.min.x;
+                used.max.x = viewport.max.x;
+                ui.force_set_min_rect(used);
+            }
+            result
         });
 
+        if resizable {
+            // Pui: only dragging or the keyboard resizes a side panel. Contents that are even
+            // slightly too wide would otherwise widen it a little more on every repaint.
+            let rect = &mut inner_response.response.rect;
+            (rect.min.x, rect.max.x) = (panel_rect.min.x, panel_rect.max.x);
+        }
         let rect = inner_response.response.rect;
 
         {
@@ -404,9 +432,15 @@ impl SidePanel {
 
         {
             let stroke = if is_resizing {
-                ui.style().visuals.widgets.active.fg_stroke // highly visible
+                {
+                    let v = &ui.style().visuals;
+                    Stroke::new(v.widgets.active.fg_stroke.width, v.selection.stroke.color) // accent
+                }
             } else if resize_hover {
-                ui.style().visuals.widgets.hovered.fg_stroke // highly visible
+                {
+                    let v = &ui.style().visuals;
+                    Stroke::new(v.widgets.hovered.fg_stroke.width, v.selection.stroke.color) // accent
+                }
             } else if show_separator_line {
                 // TODO(emilk): distinguish resizable from non-resizable
                 ui.style().visuals.widgets.noninteractive.bg_stroke // dim
@@ -958,9 +992,15 @@ impl TopBottomPanel {
 
         {
             let stroke = if is_resizing {
-                ui.style().visuals.widgets.active.fg_stroke // highly visible
+                {
+                    let v = &ui.style().visuals;
+                    Stroke::new(v.widgets.active.fg_stroke.width, v.selection.stroke.color) // accent
+                }
             } else if resize_hover {
-                ui.style().visuals.widgets.hovered.fg_stroke // highly visible
+                {
+                    let v = &ui.style().visuals;
+                    Stroke::new(v.widgets.hovered.fg_stroke.width, v.selection.stroke.color) // accent
+                }
             } else if show_separator_line {
                 // TODO(emilk): distinguish resizable from non-resizable
                 ui.style().visuals.widgets.noninteractive.bg_stroke // dim

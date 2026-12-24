@@ -1,28 +1,38 @@
-//! Preview-only browser storage policy. No access to macOS Keychain.
-//!
-//! Chromium's mock Keychain is deliberate here: preview tabs have no persistent
-//! cookie/password store. It is NOT suitable for a persistent browser profile.
-//! Never point this mode at an existing Chromium/Chrome/Pui profile.
+//! Persistent browser profile for Pui's built-in Browser (cookies & site storage persist
+//! across restarts) without triggering macOS Keychain prompts.
 use cef::*;
 
 const NO_KEYCHAIN_SWITCH: &str = "use-mock-keychain";
-const KEYCHAIN_SERVICE: &str = "Pui Ephemeral Preview (no Keychain)";
-const KEYCHAIN_ACCOUNT: &str = "dev.pi.pui.ephemeral-preview";
+const KEYCHAIN_SERVICE: &str = "Pui Browser (no Keychain)";
+const KEYCHAIN_ACCOUNT: &str = "dev.pi.pui.browser-profile";
 
 pub(super) fn configure_command_line(command_line: &CommandLine) {
     command_line.append_switch(Some(&CefString::from(NO_KEYCHAIN_SWITCH)));
 }
 
-fn runtime_root() -> Result<std::path::PathBuf, String> {
-    // CEF still needs a root for process bookkeeping even with empty per-tab
-    // cache paths. A fresh random root prevents reading data left by an older
-    // Keychain-backed build or reusing a previous mock-encrypted profile.
-    let root = std::env::temp_dir().join(format!("pui-preview-{}", uuid::Uuid::new_v4()));
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&root)
-        .map_err(|e| format!("Cannot create private browser runtime: {e}"))?;
+fn persistent_profile_root() -> Result<std::path::PathBuf, String> {
+    let root = if let Some(override_dir) = std::env::var_os("PUI_BROWSER_PROFILE_DIR")
+        && !override_dir.is_empty()
+    {
+        std::path::PathBuf::from(override_dir)
+    } else if let Some(data_dir) = dirs::data_local_dir() {
+        data_dir.join("pui").join("browser-profile-v1")
+    } else {
+        std::env::temp_dir().join("pui-browser-profile-v1")
+    };
+    if !root.exists() {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .map_err(|e| format!("Cannot create browser profile directory: {e}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+    }
     Ok(root)
 }
 
@@ -33,23 +43,21 @@ pub(super) fn command_line_is_private() -> bool {
 }
 
 pub(super) fn settings() -> Result<Settings, String> {
-    let root = runtime_root()?;
+    let root = persistent_profile_root()?;
+    let root_str = root.display().to_string();
     Ok(Settings {
-        root_cache_path: CefString::from(root.display().to_string().as_str()),
-        cache_path: CefString::default(),
-        persist_session_cookies: 0,
-        // Chromium may still create an unused Default profile for startup.
-        // Never let that global context keep cookies; page-specific in-memory
-        // contexts below explicitly retain normal HTTP/HTTPS cookie behavior.
-        cookieable_schemes_exclude_defaults: 1,
-        // Defense in depth: even if Chromium changes its mock backend, never
-        // select another browser's shared "Chromium Safe Storage" identity.
+        root_cache_path: CefString::from(root_str.as_str()),
+        cache_path: CefString::from(root_str.as_str()),
+        persist_session_cookies: 1,
+        cookieable_schemes_exclude_defaults: 0,
+        // Keep a dedicated service name so Chromium never collides with Chrome's Keychain entry.
         keychain_service_name: CefString::from(KEYCHAIN_SERVICE),
         keychain_account_name: CefString::from(KEYCHAIN_ACCOUNT),
         ..Default::default()
     })
 }
 
+/// Ephemeral context settings for isolated local HTML previews and explicit private groups.
 pub(crate) fn context_settings() -> RequestContextSettings {
     RequestContextSettings {
         cache_path: CefString::default(),
@@ -83,31 +91,25 @@ pub(crate) fn context_handler() -> RequestContextHandler {
 mod tests {
     use super::*;
     #[test]
-    fn preview_storage_never_reuses_a_profile_or_persists_cookies() {
-        // CEF strings call into the loaded framework. Keep ordinary tests
-        // independent of CEF startup; bundled smoke checks exercise settings.
-        let first = runtime_root().unwrap();
-        let second = runtime_root().unwrap();
-        assert_ne!(first, second);
+    fn browser_profile_persists_cookies_with_0700_permissions_and_no_keychain_prompt() {
+        let first = persistent_profile_root().unwrap();
+        let second = persistent_profile_root().unwrap();
+        assert_eq!(
+            first, second,
+            "persistent browser profile path must be stable across launches"
+        );
         use std::os::unix::fs::PermissionsExt;
-        for root in [first, second] {
-            assert_eq!(
-                std::fs::metadata(root).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-        }
+        assert_eq!(
+            std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         let source = include_str!("privacy.rs")
             .split("#[cfg(test)]")
             .next()
             .unwrap();
-        assert_eq!(
-            source.matches("cache_path: CefString::default(),").count(),
-            2
-        );
-        assert_eq!(source.matches("persist_session_cookies: 0,").count(), 2);
+        assert!(source.contains("persist_session_cookies: 1,"));
         assert!(source.contains("keychain_service_name: CefString::from(KEYCHAIN_SERVICE)"));
         assert_ne!(KEYCHAIN_SERVICE, "Chromium Safe Storage");
-        assert_eq!(KEYCHAIN_ACCOUNT, "dev.pi.pui.ephemeral-preview");
     }
     #[test]
     fn no_keychain_switch_is_applied_to_browser_and_child_processes() {

@@ -12,6 +12,7 @@ const PANELS: &[&str] = &[
     "project-terminal",
     "workspace-files-stack",
     "workspace-changes-stack",
+    views::SESSION_DETAILS_PANE,
 ];
 impl Pui {
     pub(super) fn panel_resize_inputs(&mut self, ctx: &egui::Context) {

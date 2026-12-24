@@ -2,6 +2,7 @@
 use super::*;
 
 mod connector;
+pub(super) use connector::connector_needs_login;
 
 #[derive(Default)]
 pub(super) struct Reload {
@@ -12,7 +13,7 @@ pub(super) struct Reload {
     commands: bool,
     started: Option<std::time::Instant>,
     failed: bool,
-    connector_confirm: Option<(String, String)>,
+    connector_confirm: Option<(String, String, bool)>,
     connector_pending: Option<ConnectorRequest>,
     reconnected: std::collections::BTreeSet<String>,
     connector_error: Option<String>,
@@ -20,9 +21,11 @@ pub(super) struct Reload {
 struct ConnectorRequest {
     id: String,
     name: String,
+    login: bool,
     started: std::time::Instant,
     confirmed: bool,
     timed_out: bool,
+    last_error: Option<String>,
 }
 impl Reload {
     pub(super) fn connector_pending(&self) -> bool {

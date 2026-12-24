@@ -15,6 +15,7 @@ enum Page {
         tab: tasks::work_item::Tab,
     },
     Board,
+    Factory,
     Scheduled,
     Settings(String),
     Files,
@@ -98,6 +99,8 @@ impl Pui {
             Page::Settings(self.settings_view.location())
         } else if self.automation.open {
             Page::Scheduled
+        } else if self.factory.open {
+            Page::Factory
         } else if self.kanban.open {
             Page::Board
         } else if self.files.browser_open() {
@@ -283,10 +286,12 @@ impl Pui {
         }
         self.settings_open = false;
         self.kanban.open = false;
+        self.factory.open = false;
         self.automation.open = false;
         self.tasks.open = false;
         self.files.close();
         self.inspector_panel = false;
+        self.pr_pane.close();
         self.close_model_popovers();
         self.terminals.close(&self.ctx);
         if let Some((task, run, tab)) = &location.task {
@@ -302,6 +307,7 @@ impl Pui {
                 self.tasks.views.entry(task.clone()).or_default().tab = *tab;
             }
             Page::Board => self.open_agents_board(),
+            Page::Factory => self.open_factory(),
             Page::Scheduled => self.open_automation(),
             Page::Settings(page) => {
                 self.settings_view.select(page);
@@ -540,6 +546,7 @@ impl Pui {
                         Page::Chat if location.terminal.is_some() => "Terminal".to_owned(),
                         Page::Chat => location.chat.title.clone(),
                         Page::Board => "Agents board".into(),
+                        Page::Factory => "Software Factory".into(),
                         Page::Scheduled => "Scheduled tasks".into(),
                         Page::Task { .. } => self
                             .tasks
@@ -556,6 +563,9 @@ impl Pui {
                         egui::Label::new(RichText::new(&title).size(13.0).color(colors.text))
                             .truncate(),
                     );
+                    if location.page == Page::Factory && ui.available_width() >= 31.0 {
+                        crate::theme::beta_label(ui);
+                    }
                 }
                 // Only blank titlebar space drags the window, never breadcrumb links.
                 let (_, drag) = ui.allocate_exact_size(
@@ -575,46 +585,51 @@ impl Pui {
     }
 
     pub(super) fn compact_view_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Views", |ui| {
-            theme::menu_controls(ui);
-            let mut selected = None;
-            for (label, page) in [
-                ("Chat", Page::Chat),
-                ("Agents board", Page::Board),
-                ("Scheduled tasks", Page::Scheduled),
-                ("Files", Page::Files),
-                ("Browser", Page::Browser),
-                ("Changes", Page::Changes),
-                ("Settings", Page::Settings("General".into())),
-            ] {
-                if ui.button(label).clicked() {
-                    selected = Some(page);
-                    ui.close();
-                }
-            }
-            if let Some(page) = selected {
-                let mut location = self.navigation_location();
-                location.page = page;
-                location.terminal = None;
-                location.task = None;
-                location.file_target = None;
-                self.restore_location(&location);
-            }
-            if ui.button("Terminal").clicked() {
-                self.settings_open = false;
-                self.kanban.open = false;
-                self.automation.open = false;
-                self.terminals.toggle(&self.ctx, &self.prefs.cwd, self.demo);
+        ui.menu_button("Views", |ui| self.compact_view_menu_contents(ui));
+    }
+
+    pub(super) fn compact_view_menu_icon(&mut self, ui: &mut egui::Ui) {
+        let button = icons::button(ui, Icon::Sidebar, "Views");
+        egui::Popup::menu(&button).show(|ui| self.compact_view_menu_contents(ui));
+    }
+
+    fn compact_view_menu_contents(&mut self, ui: &mut egui::Ui) {
+        theme::menu_controls(ui);
+        let mut selected = None;
+        for (label, page) in [
+            ("Chat", Page::Chat),
+            ("Agents board", Page::Board),
+            ("Software Factory", Page::Factory),
+            ("Scheduled tasks", Page::Scheduled),
+            ("Files", Page::Files),
+            ("Browser", Page::Browser),
+            ("Changes", Page::Changes),
+            ("Settings", Page::Settings("General".into())),
+        ] {
+            if ui.button(label).clicked() {
+                selected = Some(page);
                 ui.close();
             }
-            self.prefs.transcript_view.menu(ui);
-            if ui.button("Session details").clicked() {
-                self.files.close();
-                self.inspector_panel = false;
-                self.prefs.hide_inspector = !self.prefs.hide_inspector;
-                ui.close();
-            }
-        });
+        }
+        if let Some(page) = selected {
+            let mut location = self.navigation_location();
+            location.page = page;
+            location.terminal = None;
+            location.task = None;
+            location.file_target = None;
+            self.restore_location(&location);
+        }
+        if ui.button("Terminal").clicked() {
+            self.factory.open = false;
+            self.settings_open = false;
+            self.kanban.open = false;
+            self.automation.open = false;
+            self.terminals.toggle(&self.ctx, &self.prefs.cwd, self.demo);
+            ui.close();
+        }
+        self.prefs.transcript_view.menu(ui);
+        ui.separator();
+        self.chat_panel_choices(ui);
     }
 
     pub(super) fn settings_navigation_header(&mut self, ctx: &egui::Context) {

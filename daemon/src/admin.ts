@@ -916,6 +916,7 @@ export function createCloudWorktree(
   config: DaemonConfig,
   repoDir: string,
   label?: string,
+  startCommit?: string,
 ): { cwd: string; repoDir: string; branch: string | null; baseBranch: string | null } {
   if (!fs.existsSync(repoDir) || !isGitRepo(repoDir)) {
     return { cwd: repoDir, repoDir, branch: null, baseBranch: null };
@@ -933,16 +934,69 @@ export function createCloudWorktree(
   }
 
   const { startRef, baseBranch } = detectBaseRef(repoDir);
+  if (startCommit && !hasCommit(repoDir, startCommit)) {
+    throw Object.assign(
+      new Error(`Commit ${startCommit.slice(0, 12)} is not available on the cloud host. Push it, then try again.`),
+      { status: 409 },
+    );
+  }
   const branch = makeCloudBranchName(label);
   const repoName = path.basename(repoDir) || 'repo';
   const worktreeDir = path.join(config.workspaces_dir, '.worktrees', repoName, branch);
   fs.mkdirSync(path.dirname(worktreeDir), { recursive: true });
 
-  execFileSync('git', ['worktree', 'add', '-b', branch, worktreeDir, startRef], {
+  execFileSync('git', ['worktree', 'add', '-b', branch, worktreeDir, startCommit ?? startRef], {
     cwd: repoDir,
     timeout: 30_000,
     stdio: 'pipe',
   });
 
   return { cwd: worktreeDir, repoDir, branch, baseBranch };
+}
+
+function hasCommit(repoDir: string, commit: string): boolean {
+  try {
+    execFileSync('git', ['cat-file', '-e', `${commit}^{commit}`], {
+      cwd: repoDir,
+      timeout: 5000,
+      stdio: 'ignore',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Applies a desktop working-tree patch to a fresh worktree, leaving the changes uncommitted. */
+export function applyWorktreePatch(cwd: string, patch: string): void {
+  if (!patch) return;
+  try {
+    execFileSync('git', ['apply', '--binary', '--whitespace=nowarn', '-'], {
+      cwd,
+      input: patch,
+      timeout: 60_000,
+      stdio: ['pipe', 'ignore', 'pipe'],
+    });
+  } catch (err: unknown) {
+    const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+    throw Object.assign(
+      new Error(`Local changes could not be applied on the cloud host: ${stderr.split('\n')[0] || 'git apply failed'}`),
+      { status: 409 },
+    );
+  }
+}
+
+/** Removes a worktree and branch that this process just created for a request that then failed. */
+export function discardCloudWorktree(wt: { cwd: string; repoDir: string; branch: string | null }): void {
+  if (!wt.branch || wt.cwd === wt.repoDir) return;
+  for (const args of [
+    ['worktree', 'remove', '--force', wt.cwd],
+    ['branch', '-D', wt.branch],
+  ]) {
+    try {
+      execFileSync('git', args, { cwd: wt.repoDir, timeout: 30_000, stdio: 'ignore' });
+    } catch {
+      // Best effort: the original error is what the caller needs to see.
+    }
+  }
 }

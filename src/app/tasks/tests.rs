@@ -620,6 +620,7 @@ fn routing_catalog() -> Vec<crate::protocol::Model> {
         context_window: 600000,
         input_cost: price,
         output_cost: price * 5.0,
+        ..Default::default()
     })
     .collect()
 }

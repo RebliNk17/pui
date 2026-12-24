@@ -471,12 +471,12 @@ fn resource_dialog_decisions_use_shared_actions_and_escape_never_applies() {
                 let confirm = labels.iter().find(|(label, _)| label == confirm).unwrap().1;
                 assert!(cancel.right() < confirm.left(), "{kind}");
                 assert!((cancel.center().y - confirm.center().y).abs() < 1.0);
-                let colors = theme::palette(&ctx);
-                let fill = if kind == "remove" {
-                    colors.red
+                let action = if kind == "remove" {
+                    prompt_ui::Button::Danger
                 } else {
-                    colors.accent
+                    prompt_ui::Button::Primary
                 };
+                let fill = prompt_ui::button_colors(&ctx, action, false).0;
                 assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Rect(button) if button.fill == fill && button.rect.contains_rect(confirm)
                 )), "{kind}: action must use shared palette styling");

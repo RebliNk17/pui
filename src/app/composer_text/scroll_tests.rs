@@ -69,7 +69,19 @@ fn long_drafts_have_a_bounded_scrolling_editor_and_visible_bottom_controls() {
                     .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("composer-send-rect")))
                     .expect("send control is laid out");
                 assert!(send.bottom() <= ctx.screen_rect().bottom() + 1.0);
-                assert!(send.top() > viewport.bottom(), "controls stay below editor");
+                assert!(
+                    send.left() >= viewport.right(),
+                    "send stays beside the editor"
+                );
+                assert!(
+                    (send.bottom() - viewport.bottom()).abs() < 6.0,
+                    "send stays on the last line"
+                );
+                let settings = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("composer-settings-row")))
+                    .expect("settings row is laid out");
+                assert!(settings.top() > viewport.bottom());
+                assert!(settings.bottom() <= ctx.screen_rect().bottom() + 1.0);
                 assert!(
                     !output.shapes.iter().any(|s| matches!(
                         &s.shape,

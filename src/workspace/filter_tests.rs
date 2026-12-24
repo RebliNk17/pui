@@ -102,3 +102,31 @@ fn effective_included_config_oversize_and_config_errors_never_silently_allow_rea
             .contains("4 KiB")
     );
 }
+
+#[test]
+fn canonical_git_lfs_filters_are_permitted_while_tampered_lfs_fails_closed() {
+    let root = tests::fixture();
+    configure(&root, "filter.lfs.clean", "git-lfs clean -- %f");
+    configure(&root, "filter.lfs.smudge", "git-lfs smudge -- %f");
+    configure(&root, "filter.lfs.process", "git-lfs filter-process");
+    let workspace = inspect(&root);
+    assert!(
+        workspace.is_git && workspace.error.is_none(),
+        "{workspace:?}"
+    );
+    assert!(diff(&root, &tests::file("README.md")).is_ok());
+
+    configure(
+        &root,
+        "filter.lfs.clean",
+        "touch .git/pwn; git-lfs clean -- %f",
+    );
+    assert!(
+        inspect(&root)
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("clean/process filters")
+    );
+    assert!(!root.join(".git/pwn").exists());
+}

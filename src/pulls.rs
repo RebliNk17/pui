@@ -35,6 +35,17 @@ pub struct Status {
     pub updated_at: Option<i64>,
     pub error: Option<String>,
 }
+impl Status {
+    fn needs_refresh(&self) -> bool {
+        self.state != "Merged"
+            || self.error.is_some()
+            || !matches!(
+                self.checks.as_str(),
+                "Checks passed" | "Checks failed" | "No checks"
+            )
+    }
+}
+
 #[derive(Default)]
 pub struct Pulls {
     pub links: Vec<Pull>,
@@ -68,7 +79,7 @@ impl Cache {
     fn due(&self, url: &str, now: i64) -> bool {
         !self.in_flight.contains(url)
             && self.entries.get(url).is_none_or(|entry| {
-                entry.status.state != "Merged"
+                (entry.checked_at == i64::MIN || entry.status.needs_refresh())
                     && !(0..REFRESH_INTERVAL.as_millis() as i64)
                         .contains(&now.saturating_sub(entry.checked_at))
             })
@@ -92,7 +103,7 @@ impl Cache {
             .iter()
             .filter(|pull| !self.in_flight.contains(&pull.url))
             .filter_map(|pull| self.entries.get(&pull.url))
-            .filter(|entry| entry.status.state != "Merged")
+            .filter(|entry| entry.checked_at == i64::MIN || entry.status.needs_refresh())
             .map(|entry| {
                 let elapsed = now.saturating_sub(entry.checked_at).max(0) as u64;
                 REFRESH_INTERVAL.saturating_sub(Duration::from_millis(elapsed))
@@ -102,7 +113,11 @@ impl Cache {
 
     fn record(&mut self, url: String, mut status: Status, now: i64) {
         if let Some(previous) = self.entries.get(&url) {
-            if previous.status.state == "Merged" {
+            // Merge is permanent, but checks can finish (or be rerun) later.
+            if previous.status.state == "Merged"
+                && status.state != "Merged"
+                && status.error.is_none()
+            {
                 return;
             }
             // A transient auth/network failure must not erase a known state.
@@ -127,9 +142,8 @@ impl Cache {
 
     fn refresh(&mut self, links: &[Pull]) {
         for pull in links {
-            if let Some(entry) = self.entries.get_mut(&pull.url)
-                && entry.status.state != "Merged"
-            {
+            if let Some(entry) = self.entries.get_mut(&pull.url) {
+                // Explicit refresh may discover check reruns even after completion.
                 entry.checked_at = i64::MIN;
             }
         }
@@ -148,7 +162,7 @@ fn shared_cache(ctx: &egui::Context) -> SharedCache {
     })
 }
 
-fn parse_url(url: &str) -> Option<Pull> {
+pub fn parse_url(url: &str) -> Option<Pull> {
     let rest = url
         .strip_prefix("https://github.com/")
         .or_else(|| url.strip_prefix("https://www.github.com/"))?;
@@ -270,11 +284,35 @@ impl Pulls {
         links
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    /// Injects a freshly fetched status (e.g. from `pr_pane`) into the shared
+    /// cache and immediate view so inline chat capsules and the Pull requests card
+    /// update on the same frame without waiting for the next 30s background poll.
+    pub fn record_external_status(&mut self, ctx: &egui::Context, url: &str, status: Status) {
+        let Some(pull) = parse_url(url) else {
+            return;
+        };
+        let key = pull.url;
+        let now = chrono::Utc::now().timestamp_millis();
+        let cache = self.cache.get_or_insert_with(|| shared_cache(ctx)).clone();
+        let merged_status = {
+            let mut cached = cache.lock().unwrap();
+            cached.record(key.clone(), status.clone(), now);
+            cached
+                .entries
+                .get(&key)
+                .map(|e| e.status.clone())
+                .unwrap_or(status)
+        };
+        self.results.insert(key, merged_status);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("pull-status-cache"), self.results.clone()));
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
         let colors = theme::palette(ui.ctx());
+        let mut refreshed = false;
         if self.links.is_empty() {
             ui.label(theme::small(ui, "No pull request links in this chat."));
-            return;
+            return false;
         }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -325,15 +363,17 @@ impl Pulls {
                 };
                 ui.label(theme::small(ui, summary).size(10.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::labeled_button(ui, Icon::Refresh, "Refresh", true).clicked()
-                        && let Some(cache) = &self.cache
-                    {
-                        cache.lock().unwrap().refresh(&self.links);
-                        ui.ctx().request_repaint();
+                    if icons::labeled_button(ui, Icon::Refresh, "Refresh", true).clicked() {
+                        refreshed = true;
+                        if let Some(cache) = &self.cache {
+                            cache.lock().unwrap().refresh(&self.links);
+                            ui.ctx().request_repaint();
+                        }
                     }
                 });
             });
         });
+        refreshed
     }
 }
 
@@ -438,17 +478,12 @@ fn pull_row(ui: &mut egui::Ui, pull: &Pull, status: Option<&Status>) -> egui::Re
             }
         })
 }
-pub fn symbol(ctx: &egui::Context, url: &str) -> Option<&'static str> {
-    let url = parse_url(url)?.url;
+pub(crate) fn reference(ctx: &egui::Context, url: &str) -> Option<(Pull, Option<Status>)> {
+    let pull = parse_url(url)?;
     let status = ctx
         .data(|d| d.get_temp::<BTreeMap<String, Status>>(egui::Id::new("pull-status-cache")))
-        .and_then(|m| m.get(&url).cloned());
-    Some(match status {
-        Some(s) if s.checks == "Checks failed" => "×",
-        Some(s) if s.checks == "Checks passed" => "✓",
-        Some(s) if s.state == "Merged" => "●",
-        _ => "○",
-    })
+        .and_then(|m| m.get(&pull.url).cloned());
+    Some((pull, status))
 }
 
 pub fn inline(ctx: &egui::Context, url: &str) -> Option<String> {
@@ -522,6 +557,33 @@ fn fetch(url: &str) -> Status {
         },
     }
 }
+/// Checks that still count. GitHub keeps earlier runs of a re-run check in the rollup, so an
+/// old failure would otherwise outlive the run that fixed it.
+///
+/// A run is replaced only by one of the same workflow and name that started after it ended.
+/// Overlapping runs (for example push and pull_request) are separate results and both count.
+pub fn current_checks(rollup: &[Value]) -> Vec<&Value> {
+    let text = |check: &Value, key: &str| check[key].as_str().unwrap_or_default().to_owned();
+    let replaced = |old: &Value| {
+        let (name, started) = (text(old, "name"), text(old, "startedAt"));
+        let ended = text(old, "completedAt");
+        if name.is_empty() || started.is_empty() || ended.is_empty() || old["status"] != "COMPLETED"
+        {
+            return false;
+        }
+        let cancelled = old["conclusion"] == "CANCELLED";
+        rollup.iter().any(|new| {
+            let start = text(new, "startedAt");
+            // GitHub's UTC timestamps sort as text. A newer run may cancel the older one.
+            start > started
+                && (start >= ended || cancelled)
+                && text(new, "name") == name
+                && new["workflowName"] == old["workflowName"]
+        })
+    };
+    rollup.iter().filter(|check| !replaced(check)).collect()
+}
+
 fn from_json(raw: &Value) -> Status {
     let state = if raw["mergedAt"].is_string() || raw["state"] == "MERGED" {
         "Merged"
@@ -535,8 +597,14 @@ fn from_json(raw: &Value) -> Status {
     let checks = raw["statusCheckRollup"]
         .as_array()
         .map(|checks| {
+            let checks = current_checks(checks);
             if checks.is_empty() {
                 "No checks"
+            } else if checks.iter().any(|c| {
+                c["status"].as_str().is_some_and(|s| s != "COMPLETED") || c["state"] == "PENDING"
+            }) {
+                // A failed job does not mean the remaining jobs have finished.
+                "Checks running"
             } else if checks.iter().any(|c| {
                 matches!(
                     c["conclusion"].as_str().or(c["state"].as_str()),
@@ -544,10 +612,6 @@ fn from_json(raw: &Value) -> Status {
                 )
             }) {
                 "Checks failed"
-            } else if checks.iter().any(|c| {
-                c["status"].as_str().is_some_and(|s| s != "COMPLETED") || c["state"] == "PENDING"
-            }) {
-                "Checks running"
             } else {
                 "Checks passed"
             }

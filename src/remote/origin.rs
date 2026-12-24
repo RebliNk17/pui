@@ -1,4 +1,4 @@
-//! Durable session origin metadata (Desktop vs Android vs iOS vs Web vs CLI).
+//! Durable session origin metadata (Desktop vs Android vs iOS vs Web vs Slack vs CLI).
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -10,6 +10,7 @@ pub enum OriginPlatform {
     Android,
     Ios,
     Web,
+    Slack,
     Cli,
 }
 
@@ -20,6 +21,7 @@ impl OriginPlatform {
             Self::Android => "Android",
             Self::Ios => "iOS",
             Self::Web => "Web",
+            Self::Slack => "Slack",
             Self::Cli => "CLI",
         }
     }
@@ -75,11 +77,20 @@ impl SessionOrigin {
     }
 
     pub fn badge_tooltip(&self) -> String {
+        let label = self.platform.label();
         match &self.device {
             Some(device) if !device.is_empty() => {
-                format!("Started from {} ({device})", self.platform.label())
+                if device == label {
+                    format!("Started from {label}")
+                } else if let Some(rest) = device.strip_prefix(label).map(str::trim)
+                    && !rest.is_empty()
+                {
+                    format!("Started from {label} {rest}")
+                } else {
+                    format!("Started from {label} ({device})")
+                }
             }
-            _ => format!("Started from {}", self.platform.label()),
+            _ => format!("Started from {label}"),
         }
     }
 

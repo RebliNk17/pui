@@ -40,6 +40,22 @@ impl ReadState {
         self.marks.clear();
     }
 
+    pub(super) fn mark_read(
+        &mut self,
+        git: bool,
+        path: &str,
+        summary_sig: u64,
+        diff_sig: Option<u64>,
+    ) {
+        self.marks.insert(
+            (git, path.to_owned()),
+            ReadMark {
+                summary_sig,
+                diff_sig,
+            },
+        );
+    }
+
     pub(super) fn toggle(
         &mut self,
         git: bool,

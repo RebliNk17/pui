@@ -24,7 +24,8 @@ impl Pui {
         let Some(path) = node.path.as_ref() else {
             return false;
         };
-        if !node.settled
+        if self.owns_factory_work(id)
+            || !node.settled
             || node.stopped
             || node.failure.is_some()
             || node.setup_pending()
@@ -41,7 +42,13 @@ impl Pui {
                 .agents
                 .mail
                 .values()
-                .any(|(target, report)| target == id || report.as_deref() == Some(id))
+                .any(|(target, reports)| target == id || reports.iter().any(|r| r == id))
+            || self.agents.pending_side_reports.contains_key(id)
+            || self
+                .agents
+                .pending_side_reports
+                .values()
+                .any(|reports| reports.iter().any(|r| r.agent_id == id))
             || self
                 .agents
                 .waits

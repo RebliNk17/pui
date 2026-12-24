@@ -358,3 +358,72 @@ fn untracked_is_neutral_without_worker_or_empty_tinted_selectable_code() {
     assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
         egui::Shape::Text(text) if text.galley.job.text.contains("+chosen"))));
 }
+
+#[test]
+fn ask_in_side_chat_attaches_file_and_per_hunk_context_without_touching_main_draft() {
+    let (ctx, mut app) = setup(false, DIFF);
+    app.demo = false;
+    app.connected = true;
+    app.new_chat = false;
+    let commands = approval(&mut app);
+    let image = crate::media::Attachment::from_bytes(include_bytes!("../../../../assets/icon.png"))
+        .unwrap();
+    app.draft_images.set_images(vec![image]);
+    app.draft = "Main draft stays untouched".into();
+    app.ensure_agent();
+
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+
+    // 1. Click file-level "Ask in side chat" on expanded inline diff row
+    let ask_file_rect = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("diff-ask-side-chat")))
+        .expect("Ask in side chat rendered on inline diff");
+    for pressed in [true, false] {
+        frame(&ctx, &mut app, pointer(ask_file_rect.center(), pressed));
+    }
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+
+    let side = app
+        .docked_side_chat_target()
+        .expect("docked side chat opened");
+    assert_eq!(app.draft, "Main draft stays untouched");
+    assert_eq!(app.draft_images.images().len(), 1);
+    assert_eq!(app.state.dialogs.len(), 1);
+    assert!(commands.try_recv().is_err());
+
+    let side_editor = egui::Id::new(("btw-editor", side.as_str()));
+    assert!(
+        ctx.memory(|m| m.has_focus(side_editor) || m.had_focus_last_frame(side_editor)),
+        "side chat input focused"
+    );
+    assert_eq!(
+        app.agents.parked[&side].context_chips.labels(),
+        vec!["src/inline.rs · Recorded edits (not net Git) diff"]
+    );
+
+    // 2. Reopen Changes and click per-hunk `Ask` icon on hunk 2 specifically!
+    app.inspector_panel = true;
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let hunk2_rect = ctx
+        .data(|d| {
+            d.get_temp::<egui::Rect>(egui::Id::new(("diff-hunk-ask-side", PATH, true, 2usize)))
+        })
+        .expect("per-hunk Ask button rendered on hunk 2");
+    for pressed in [true, false] {
+        frame(&ctx, &mut app, pointer(hunk2_rect.center(), pressed));
+    }
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+
+    assert_eq!(app.draft, "Main draft stays untouched");
+    let side_composed = app.agents.parked[&side].context_chips.compose("");
+    assert!(side_composed.contains("src/inline.rs (hunk 2/2)"));
+    assert!(side_composed.contains("+chosen second"));
+}

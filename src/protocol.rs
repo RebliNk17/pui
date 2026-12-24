@@ -74,7 +74,7 @@ impl PendingMessage {
     }
 
     pub(crate) fn matches_content(&self, text: &str, images: &[crate::media::Attachment]) -> bool {
-        self.text == text
+        self.text.trim_end() == text.trim_end()
             && self.images.len() == images.len()
             && self.images.iter().zip(images).all(|(a, b)| {
                 // Pi normalizes inline images before emitting the canonical user
@@ -105,6 +105,27 @@ pub struct InlineVisual {
     pub height: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DenialKind {
+    AutoMode,
+    ClassifierUnavailable,
+    Sandbox,
+    PolicyRule,
+    Guard,
+}
+
+impl DenialKind {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::AutoMode => "Blocked by Auto",
+            Self::ClassifierUnavailable => "Classifier unavailable",
+            Self::Sandbox => "Blocked by sandbox",
+            Self::PolicyRule => "Blocked by mode",
+            Self::Guard => "Blocked by guard",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Tool {
     pub id: String,
@@ -131,9 +152,21 @@ pub struct Tool {
     pub open_target: Option<String>,
     #[serde(default)]
     pub open_queued: bool,
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub workflow_title: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub agent_title: Option<String>,
+    #[serde(default)]
+    pub denial_kind: Option<DenialKind>,
+    #[serde(default)]
+    pub denial_reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
     pub name: String,
@@ -141,6 +174,10 @@ pub struct Model {
     pub context_window: u64,
     pub input_cost: f64,
     pub output_cost: f64,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub rank: Option<i64>,
 }
 
 impl Model {
@@ -152,6 +189,11 @@ impl Model {
             context_window: value["contextWindow"].as_u64().unwrap_or_default(),
             input_cost: value["cost"]["input"].as_f64().unwrap_or_default(),
             output_cost: value["cost"]["output"].as_f64().unwrap_or_default(),
+            label: value["label"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            rank: value["rank"].as_i64(),
         }
     }
 }
@@ -219,6 +261,8 @@ pub struct State {
     pub permission_cost: f64,
     pub compaction_settings_error: Option<String>,
     pub compact_percent: Option<u32>,
+    /// Token limit from /autocompact when one applies to this chat and model.
+    pub compact_tokens: Option<u64>,
     pub pending: bool,
     pub cost: f64,
     pub context_tokens: Option<f64>,
@@ -484,6 +528,7 @@ impl State {
                             .as_u64()
                             .filter(|p| (50..=95).contains(p))
                             .map(|p| p as u32);
+                        self.compact_tokens = value["limitTokens"].as_u64().filter(|t| *t > 0);
                         self.compaction_settings_error = value["error"].as_str().map(str::to_owned);
                         return;
                     }
@@ -543,6 +588,7 @@ impl State {
                                 .map(Vec::as_slice)
                                 .unwrap_or_default(),
                         );
+                        self.reconcile_pending_messages();
                     }
                     "get_commands" => {
                         self.commands = data["commands"]
@@ -780,10 +826,18 @@ impl State {
                     if finished {
                         tool.set_answers(result);
                         tool.set_open_result(result);
+                        tool.set_workflow_result(result);
+                        tool.set_agent_result(result);
                     }
                     tool.finished = finished;
                     tool.failed = event["isError"] == true;
                     tool.duration_ms = event["durationMs"].as_u64();
+                    if finished {
+                        tool.refresh_denial();
+                    } else {
+                        tool.denial_kind = None;
+                        tool.denial_reason = None;
+                    }
                 }
             }
             "session_info_changed" => self.session_name = string(&event, "name").into(),
@@ -806,12 +860,47 @@ impl State {
             }
             "extension_ui_request" => match string(&event, "method") {
                 "confirm" | "select" | "input" | "editor" => self.dialogs.push_back(event),
-                "notify" => self.add_diagnostic(string(&event, "message").into()),
+                "notify" => {
+                    let message = string(&event, "message");
+                    dismiss_completed_mcp_signin_dialogs(&mut self.dialogs, message);
+                    self.add_diagnostic(message.into());
+                }
                 _ => {}
             },
             _ => {}
         }
     }
+}
+
+/// Pi's RPC mode aborts `ctx.ui.input` silently when loopback OAuth finishes,
+/// so dismiss the orphaned `"Waiting for sign-in to \"<name>\"."` dialog once
+/// Pi emits the terminal sign-in notification.
+pub(crate) fn dismiss_completed_mcp_signin_dialogs(
+    dialogs: &mut std::collections::VecDeque<Value>,
+    notify_message: &str,
+) {
+    if let Some(rest) = notify_message.strip_prefix("Signed in to MCP server \"")
+        && let Some((name, _)) = rest.split_once('"')
+    {
+        dismiss_mcp_signin_dialog_for(dialogs, name);
+        return;
+    }
+    if notify_message == "Sign-in cancelled."
+        || notify_message.starts_with("Sign-in failed:")
+        || notify_message.starts_with("Signed in, but ")
+    {
+        dialogs.retain(|d| {
+            !(d["method"] == "input" && string(d, "title").starts_with("Waiting for sign-in to \""))
+        });
+    }
+}
+
+pub(crate) fn dismiss_mcp_signin_dialog_for(
+    dialogs: &mut std::collections::VecDeque<Value>,
+    server_name: &str,
+) {
+    let prefix = format!("Waiting for sign-in to \"{server_name}\".");
+    dialogs.retain(|d| !(d["method"] == "input" && string(d, "title").starts_with(&prefix)));
 }
 
 /// Reconstruct a finalized history on a worker, with O(1) tool-result lookup.
@@ -832,8 +921,11 @@ pub fn parse_history_iter<'a>(raw: impl IntoIterator<Item = &'a Value>) -> Vec<M
                 tool.finished = true;
                 tool.failed = raw["isError"] == true;
                 tool.duration_ms = raw["durationMs"].as_u64();
+                tool.refresh_denial();
                 tool.set_answers(raw);
                 tool.set_open_result(raw);
+                tool.set_workflow_result(raw);
+                tool.set_agent_result(raw);
                 if tool.name == "codemode" {
                     tool.set_nested(raw);
                 }
@@ -1330,5 +1422,68 @@ mod tests {
             messages[0].tools[3].edited_html_files(),
             vec!["campaign-map-designs.html"]
         );
+    }
+
+    #[test]
+    fn denial_classification_populates_on_live_end_and_history_replay() {
+        let raw = vec![
+            json!({"role":"assistant","content":[
+                {"type":"toolCall","id":"t-auto","name":"bash","arguments":{"command":"rm -rf /etc/hosts"}},
+                {"type":"toolCall","id":"t-sandbox","name":"bash","arguments":{"command":"cat ~/.ssh/id_rsa"}},
+                {"type":"toolCall","id":"t-unavail","name":"edit","arguments":{"path":"src/main.rs","oldText":"a","newText":"b"}},
+                {"type":"toolCall","id":"t-err","name":"bash","arguments":{"command":"cargo test"}}
+            ]}),
+            json!({"role":"toolResult","toolCallId":"t-auto","content":[{"type":"text","text":"Auto blocked bash: Built-in safety rule: destructive action.\nPui Auto mode: blocked tool calls are non-terminal."}],"isError":true}),
+            json!({"role":"toolResult","toolCallId":"t-sandbox","content":[{"type":"text","text":"sandbox-exec: /bin/bash: /Users/dev/.ssh/id_rsa: Operation not permitted"}],"isError":true}),
+            json!({"role":"toolResult","toolCallId":"t-unavail","content":[{"type":"text","text":"Auto blocked edit: Classifier check unavailable — google/flash: timeout.\nPui Auto mode: ..."}],"isError":true}),
+            json!({"role":"toolResult","toolCallId":"t-err","content":[{"type":"text","text":"test result: FAILED. 2 passed; 1 failed"}],"isError":true}),
+        ];
+
+        // 1. History replay
+        let history = parse_history(&raw);
+        let tools = &history[0].tools;
+        assert_eq!(tools[0].denial_kind, Some(DenialKind::AutoMode));
+        assert_eq!(
+            tools[0].denial_reason.as_deref(),
+            Some("Built-in safety rule: destructive action.")
+        );
+        assert_eq!(tools[1].denial_kind, Some(DenialKind::Sandbox));
+        assert!(
+            tools[1]
+                .denial_reason
+                .as_deref()
+                .unwrap()
+                .contains("Operation not permitted")
+        );
+        assert_eq!(
+            tools[2].denial_kind,
+            Some(DenialKind::ClassifierUnavailable)
+        );
+        assert!(
+            tools[2]
+                .denial_reason
+                .as_deref()
+                .unwrap()
+                .contains("Classifier check unavailable")
+        );
+        assert_eq!(tools[3].denial_kind, None);
+        assert_eq!(tools[3].denial_reason, None);
+
+        // 2. Live execution events
+        let mut state = State::default();
+        state.apply(json!({"type":"message_start","message":raw[0]}));
+        for result in &raw[1..] {
+            state.apply(json!({
+                "type": "tool_execution_end",
+                "toolCallId": result["toolCallId"],
+                "result": {"content": result["content"]},
+                "isError": result["isError"],
+            }));
+        }
+        let live_tools = &state.messages[0].tools;
+        for i in 0..4 {
+            assert_eq!(live_tools[i].denial_kind, tools[i].denial_kind);
+            assert_eq!(live_tools[i].denial_reason, tools[i].denial_reason);
+        }
     }
 }

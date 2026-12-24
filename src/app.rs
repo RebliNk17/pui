@@ -4,13 +4,17 @@ mod approval_view;
 mod attachments;
 mod attention;
 mod auth_prompt;
+mod autocompact;
 mod automation;
+mod background_tasks;
 mod catalog;
 mod changes;
 mod chat_find;
 mod completions;
 mod composer_hints;
 mod composer_history;
+mod composer_menu;
+mod composer_rail;
 pub(crate) mod composer_text;
 mod composer_toolbar;
 mod confirmations;
@@ -19,8 +23,11 @@ mod deletion;
 mod diagnostics;
 mod dictation;
 mod diff_viewer;
+mod environments;
+mod factory;
 mod files;
 mod kanban;
+mod mentions;
 mod menu;
 mod model_cache;
 mod model_picker;
@@ -30,19 +37,27 @@ mod navigation;
 mod new_chat;
 mod notifications;
 mod panel_resize;
+mod parallel_attempts;
 mod permission_picker;
 mod permission_worker;
 #[cfg(test)]
 mod persistence_tests;
 mod pi_folder;
+mod pins;
+mod power_tools;
+mod pr_pane;
+mod prewarm;
 mod prompt_ui;
 #[cfg(test)]
 mod prompt_ui_tests;
 mod prompts;
 mod questions;
+mod quick_entry;
+mod remote_handoff;
 mod remote_host;
 mod resource_reload;
 mod restart;
+mod reveal;
 mod rewind;
 mod run_status;
 mod search;
@@ -54,12 +69,18 @@ mod sidebar;
 mod sidebar_order;
 mod sidebar_tree;
 mod sidebar_view;
+mod split_view;
 mod sync;
 mod tasks;
 mod terminal;
+mod text_autocomplete;
+mod toasts;
+mod turn_ux;
 mod updates;
+pub(crate) use updates::install_staged_update;
 mod views;
 mod webview;
+mod worktree_cleanup;
 
 use crate::{
     Options,
@@ -93,6 +114,7 @@ struct Preferences {
     color_styles: theme::Styles,
     agent_concurrency: usize,
     agent_tree: Vec<agents::AgentRecord>,
+    saved_background_tasks: background_tasks::SavedBackgroundTasks,
     hide_sidebar: bool,
     hide_inspector: bool,
     /// Set by "Don't ask again" on the Bypass confirmation; reset in Settings → Permissions.
@@ -114,6 +136,8 @@ struct Preferences {
     model_catalogs: Vec<model_cache::Catalog>,
     hidden_models: std::collections::BTreeSet<String>,
     restart_checkpoints: Vec<restart::Checkpoint>,
+    /// Acknowledges the synchronous pre-update recovery snapshot after normal save.
+    update_recovery_id: Option<String>,
     usage_cache: Option<crate::usage::CachedUsage>,
     /// Models from providers registered by Pui's Pi extension (e.g.
     /// Antigravity accounts), learned from Pi and kept app-wide so Settings
@@ -126,22 +150,22 @@ struct Preferences {
     pi_migration_dismissed: bool,
     /// Give Pi provider API keys from environment variables (off by default).
     use_environment_keys: bool,
+    /// Disable phased parallel dynamic workflows (enabled by default).
+    dynamic_workflows_disabled: bool,
+    environments: Vec<environments::Environment>,
+    git_accounts: Vec<crate::git_env::GitAccount>,
+    active_environment_id: Option<String>,
+    /// Auto-archive inactive saved chats older than N days (`None` = default 30, `Some(0)` = off).
+    auto_archive_days: Option<u32>,
 }
 
+pub(super) const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 30;
+
 impl Preferences {
-    /// Bypass is confirmed per chat and is never a default for new chats or
-    /// workers. Existing chats that inherited it keep it explicitly.
-    fn normalize_default_permission(&mut self) {
-        if self.settings.permission != settings::PermissionMode::Bypass {
-            return;
-        }
-        for record in &mut self.agent_tree {
-            if record.permission.is_none() && record.access != "read-only" {
-                record.permission = Some(settings::PermissionMode::Bypass);
-            }
-        }
-        self.settings.permission = settings::PermissionMode::Auto;
+    pub(super) fn auto_archive_after_days(&self) -> u32 {
+        self.auto_archive_days.unwrap_or(DEFAULT_AUTO_ARCHIVE_DAYS)
     }
+
     fn startup_session(&self, options: &Options) -> Option<PathBuf> {
         if options.demo {
             return None;
@@ -168,6 +192,12 @@ pub(super) struct CloudSessionMeta {
     pub(super) branch: Option<String>,
 }
 
+/// Space beside the message for the + button, and for Dictate and Send.
+const ADD_WIDTH: f32 = 30.0;
+const ACTIONS_WIDTH: f32 = 60.0;
+/// Centers a one-line message on the 28-point buttons.
+const EDITOR_INSET: f32 = 3.5;
+
 /// Cloud session list refresh: sessions plus per-session cloud metadata.
 type CloudSessionsUpdate = (
     Vec<Session>,
@@ -181,6 +211,9 @@ pub struct Pui {
     menu: menu::Menu,
     navigation: navigation::Navigation,
     updates: updates::Updates,
+    update_install_requested: bool,
+    update_idle: updates::Idle,
+    update_recovery: Option<restart::Recovery>,
     /// App-level model catalog and Pi defaults; never tied to a chat.
     catalog: catalog::AppCatalog,
     pi_folder: pi_folder::PiFolder,
@@ -194,6 +227,8 @@ pub struct Pui {
     restart_pending: Vec<restart::Checkpoint>,
     tasks: tasks::Tasks,
     kanban: kanban::Board,
+    factory: factory::Factory,
+    power_tools: power_tools::PowerTools,
     automation: automation::Automation,
     deletion: deletion::View,
     ultracode: bool,
@@ -210,10 +245,16 @@ pub struct Pui {
     settings_open: bool,
     settings_view: settings::View,
     bypass_pending: Option<String>,
+    autocompact: Option<autocompact::Card>,
     worker_upgrade_pending: Option<(String, settings::PermissionMode)>,
     history_view: rewind::View,
     history_pending: Option<rewind::Pending>,
+    undo_rewind: Option<rewind::UndoRewind>,
     history_drafts: Vec<run_status::WaitingMessage>,
+    composer_rail: composer_rail::ComposerRail,
+    handoff: remote_handoff::Handoff,
+    prewarm: prewarm::Prewarm,
+    quick_entry: quick_entry::QuickEntry,
     waiting: std::collections::BTreeMap<PathBuf, Vec<run_status::WaitingMessage>>,
     deliveries: Vec<run_status::Delivery>,
     interrupt: Option<run_status::Interrupt>,
@@ -222,6 +263,7 @@ pub struct Pui {
     context_chips: context_capture::Draft,
     recall: composer_history::Recall,
     composer_hints: composer_hints::Hints,
+    text_autocomplete: text_autocomplete::TextAutocomplete,
     demo_composer_hints: bool,
     recall_width: f32,
     completions: completions::View,
@@ -231,6 +273,7 @@ pub struct Pui {
     chat_folder_rx: Option<Receiver<Option<PathBuf>>>,
     chat_folder_target: Option<String>,
     project_picker: new_chat::project_picker::Picker,
+    env_view: environments::EnvironmentView,
     paste_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "macos")]
     _paste_monitor: Option<attachments::PasteMonitor>,
@@ -239,6 +282,8 @@ pub struct Pui {
     spotlight: search::Search,
     projects: bool,
     model_picker_open: bool,
+    /// Picker request awaiting Pi's acknowledgement before it becomes the default.
+    model_default_pending: Option<(String, Value)>,
     effort_picker_open: bool,
     effort_anchor: Option<(egui::Rect, egui::LayerId)>,
     effort_picker_focus: bool,
@@ -251,6 +296,7 @@ pub struct Pui {
     closed_projects: std::collections::BTreeSet<PathBuf>,
     expanded_projects: std::collections::BTreeSet<PathBuf>,
     sidebar_cache: sidebar_tree::ListingCache,
+    pins: pins::Pins,
     sidebar_running: sidebar_order::RunningOrder,
     section_view: sidebar::sections::View,
     rename_chat: Option<PathBuf>,
@@ -268,13 +314,22 @@ pub struct Pui {
     session_watch: Option<sessions::Watch>,
     workspace: Workspace,
     workspace_rx: Option<workspace::read_only::Request<Workspace>>,
+    /// Folder that `workspace` and `workspace_rx` describe.
+    workspace_cwd: PathBuf,
+    known_branches: std::collections::HashMap<PathBuf, String>,
     workspace_retry: bool,
     ctx: egui::Context,
     transcript: Transcript,
     outputs: Vec<RecordedFile>,
     pulls: crate::pulls::Pulls,
+    jira: crate::jira::Jira,
     output_revision: u64,
     inspector_panel: bool,
+    background_tasks: background_tasks::BackgroundTasks,
+    pr_pane: pr_pane::PrPane,
+    parallel_attempts: parallel_attempts::ParallelAttempts,
+    split_view: split_view::SplitView,
+    worktree_cleanup: worktree_cleanup::WorktreeCleanup,
     files: files::Browser,
     preview_opens: Vec<String>,
     session_layouts: session_layout::SessionLayouts,
@@ -283,6 +338,7 @@ pub struct Pui {
     diff_rx: Option<workspace::read_only::Request<changes::git_files::Loaded>>,
     dialog_text: String,
     questions: questions::View,
+    turn_ux: turn_ux::TurnUx,
     question_designs: Option<questions::designs::Preview>,
     current_dialog: String,
     pending_dialog: Option<String>,
@@ -294,16 +350,39 @@ pub struct Pui {
     remote: crate::remote::RemoteServer,
     pending_origins: std::collections::BTreeMap<String, crate::remote::SessionOrigin>,
     remote_snapshot_tick: u64,
+    toasts: toasts::ToastDeck,
 }
 
 impl Pui {
     pub fn new(cc: &eframe::CreationContext<'_>, options: Options) -> Self {
         theme::install(&cc.egui_ctx);
-        let mut prefs: Preferences = cc
-            .storage
-            .and_then(|s| eframe::get_value(s, "preferences"))
-            .unwrap_or_default();
-        prefs.normalize_default_permission();
+        let (recovery, recovery_error) = if options.demo || cfg!(test) {
+            (None, None)
+        } else {
+            match restart::Recovery::location()
+                .map(|path| restart::Recovery::load(&path, cc.storage))
+                .transpose()
+            {
+                Ok(recovery) => (recovery.flatten(), None),
+                Err(error) => (None, Some(error)),
+            }
+        };
+        let storage = recovery
+            .as_ref()
+            .map(|s| s as &dyn eframe::Storage)
+            .or(cc.storage);
+        let saved_prefs: Option<Preferences> =
+            storage.and_then(|s| eframe::get_value(s, "preferences"));
+        // Defaults would be saved over settings we failed to read; keep a copy first.
+        let unreadable_settings = (saved_prefs.is_none() && !options.demo && !cfg!(test))
+            .then(|| eframe::storage_dir("Pui"))
+            .flatten()
+            .and_then(|dir| pins::keep_unreadable_settings(&dir.join("app.ron")));
+        let mut prefs = saved_prefs.unwrap_or_default();
+        prefs.settings.normalize_update_preferences();
+        prefs.settings.normalize_sandbox_preferences();
+        prefs.settings.normalize_auto_rules();
+        prefs.settings.normalize_status_line_command();
         // Before any Pi process or session discovery: adopt or offer Pui's Pi folder.
         let pi_folder = if options.demo || cfg!(test) {
             pi_folder::PiFolder::default()
@@ -319,6 +398,7 @@ impl Pui {
             prefs.theme = theme;
         }
         let session = prefs.startup_session(&options);
+        let restore_composers = options.cwd.is_none() && options.session.is_none() && !options.demo;
         let restore_blank = session.is_none() && options.cwd.is_none() && !options.demo;
         let projects = prefs.projects_view;
         let closed_projects = prefs.closed_projects.clone();
@@ -356,11 +436,14 @@ impl Pui {
             menu: menu::Menu::new(&cc.egui_ctx),
             navigation: Default::default(),
             updates: Default::default(),
+            update_install_requested: false,
+            update_idle: Default::default(),
+            update_recovery: recovery.clone(),
             catalog: Default::default(),
             pi_folder,
             completion_run: Default::default(),
             attention: attention::Attention::restore(
-                cc.storage
+                storage
                     .and_then(|s| eframe::get_value::<attention::Stored>(s, "attention-v1"))
                     .unwrap_or_default()
                     .0,
@@ -368,6 +451,8 @@ impl Pui {
             attention_observed: Default::default(),
             attention_dock: attention::DockWindow::new(options.demo && options.demo_attention_dock),
             restart_pending: prefs.restart_checkpoints.clone(),
+            factory: factory::Factory::load(options.demo, &prefs.cwd),
+            power_tools: power_tools::PowerTools::load(options.demo, &prefs.cwd),
             prefs,
             demo: options.demo,
             agents: Default::default(),
@@ -390,10 +475,16 @@ impl Pui {
             settings_open: false,
             settings_view: Default::default(),
             bypass_pending: None,
+            autocompact: None,
             worker_upgrade_pending: None,
             history_view: Default::default(),
             history_pending: None,
+            undo_rewind: None,
             history_drafts: Vec::new(),
+            composer_rail: Default::default(),
+            handoff: Default::default(),
+            prewarm: Default::default(),
+            quick_entry: Default::default(),
             waiting: Default::default(),
             deliveries: Vec::new(),
             interrupt: None,
@@ -402,6 +493,7 @@ impl Pui {
             context_chips: Default::default(),
             recall: Default::default(),
             composer_hints: Default::default(),
+            text_autocomplete: Default::default(),
             demo_composer_hints: options.demo_composer_hints,
             recall_width: 700.0,
             completions: Default::default(),
@@ -411,6 +503,7 @@ impl Pui {
             chat_folder_rx: None,
             chat_folder_target: None,
             project_picker: Default::default(),
+            env_view: Default::default(),
             paste_requested,
             #[cfg(target_os = "macos")]
             _paste_monitor: paste_monitor,
@@ -419,6 +512,7 @@ impl Pui {
             spotlight: Default::default(),
             projects,
             model_picker_open: false,
+            model_default_pending: None,
             effort_picker_open: false,
             effort_anchor: None,
             effort_picker_focus: false,
@@ -431,6 +525,7 @@ impl Pui {
             closed_projects,
             expanded_projects,
             sidebar_cache: Default::default(),
+            pins: Default::default(),
             sidebar_running: Default::default(),
             section_view: Default::default(),
             rename_chat: None,
@@ -458,13 +553,21 @@ impl Pui {
             },
             workspace: Workspace::default(),
             workspace_rx: None,
+            workspace_cwd: PathBuf::new(),
+            known_branches: Default::default(),
             workspace_retry: false,
             ctx: cc.egui_ctx.clone(),
             transcript: Transcript::default(),
             outputs: Vec::new(),
             pulls: Default::default(),
+            jira: Default::default(),
             output_revision: u64::MAX,
             inspector_panel: false,
+            background_tasks: Default::default(),
+            pr_pane: Default::default(),
+            parallel_attempts: Default::default(),
+            split_view: Default::default(),
+            worktree_cleanup: Default::default(),
             files: Default::default(),
             preview_opens: Vec::new(),
             session_layouts: Default::default(),
@@ -473,6 +576,7 @@ impl Pui {
             diff_rx: None,
             dialog_text: String::new(),
             questions: Default::default(),
+            turn_ux: Default::default(),
             question_designs: options.demo_question_designs.then(Default::default),
             current_dialog: String::new(),
             pending_dialog: None,
@@ -484,6 +588,7 @@ impl Pui {
             remote,
             pending_origins: Default::default(),
             remote_snapshot_tick: 0,
+            toasts: Default::default(),
         };
         app.settings_open = options.settings || options.demo_settings;
         if let Some(page) = options.settings_page.as_deref() {
@@ -491,7 +596,7 @@ impl Pui {
         }
         // Dedicated, corruption-isolated local data; restores no review/editor/action.
         if !app.demo {
-            app.changes.review_comments.restore_checkpoint(cc.storage);
+            app.changes.review_comments.restore_checkpoint(storage);
         }
         if app.demo {
             app.load_demo();
@@ -589,6 +694,9 @@ impl Pui {
                 app.state.busy = true;
                 app.state.dialogs.push_back(questions::demo_dialog());
             }
+            if let Some(page) = options.demo_autocompact.as_deref() {
+                app.demo_autocompact(page);
+            }
             if options.demo_model_picker || options.demo_effort_picker {
                 app.model_picker_open = options.demo_model_picker;
                 app.effort_picker_open = options.demo_effort_picker;
@@ -597,6 +705,25 @@ impl Pui {
             if options.demo_automation {
                 app.demo_automation();
                 app.open_automation();
+            } else if let Some(tab) = options.demo_factory.as_deref() {
+                app.open_factory();
+                // The narrow variants only change the window size.
+                let tab = match tab {
+                    "narrow-new-task" => "new-task-review",
+                    "narrow-queue" => "queue",
+                    "narrow-failed-review" => "failed-review",
+                    tab => tab,
+                };
+                // Keep the native sample exhibit independent of session titles in the global sidebar.
+                app.prefs.hide_sidebar = true;
+                app.factory.tab = match tab {
+                    "queue" | "new-task" | "new-task-review" => factory::FactoryTab::Queue,
+                    "context" => factory::FactoryTab::Context,
+                    "governance" => factory::FactoryTab::Governance,
+                    "audit" => factory::FactoryTab::Observability,
+                    _ => factory::FactoryTab::Floor,
+                };
+                app.open_factory_desk_sample(tab);
             } else if options.demo_kanban {
                 app.demo_kanban_agents();
                 app.open_agents_board();
@@ -611,6 +738,18 @@ impl Pui {
                 if options.demo_task_proposal {
                     app.tasks.demo_proposal();
                 }
+            }
+            if options.demo_workflow {
+                app.demo_workflow();
+                if options.demo_agent_detail {
+                    app.demo_agent_detail();
+                }
+            }
+            if options.demo_turn_ux {
+                app.demo_turn_ux();
+            }
+            if options.demo_shell_run {
+                app.demo_shell_run();
             }
             if options.demo_working {
                 app.state.busy = true;
@@ -682,6 +821,9 @@ impl Pui {
             }
             if options.demo_changes {
                 app.inspector_panel = true;
+            }
+            if options.demo_pr {
+                app.demo_pr();
             }
             if options.demo_inline_review {
                 let source=(0..4).map(|n|format!("@@ -{} +{} @@ synthetic hunk {}\n-old value\n+new literal value 世界\n",n*20+1,n*20+1,n+1)).collect::<String>();
@@ -833,7 +975,13 @@ impl Pui {
             }
         } else {
             app.notifications.initialize(&cc.egui_ctx);
+            if !cfg!(test) {
+                app.open_pins(dirs::data_local_dir().map(|dir| dir.join("pui/chat-pins-v1")));
+            }
             app.restore_agents();
+            if restore_composers {
+                app.restore_parked_composers();
+            }
             app.refresh_sessions();
             app.refresh_workspace();
             if let Some(id) = session.as_deref().and_then(|path| app.agent_for_path(path)) {
@@ -861,6 +1009,15 @@ impl Pui {
             }
         } else if options.browser_console {
             let _ = app.files.configure_browser("responsive", true);
+        }
+        if let Some(copy) = unreadable_settings {
+            app.state.error = Some(format!(
+                "Pui could not read its saved settings and started with defaults. The old file was kept at {}.",
+                copy.display()
+            ));
+        }
+        if let Some(error) = recovery_error {
+            app.state.error = Some(error);
         }
         app.remember_navigation();
         app
@@ -890,7 +1047,18 @@ impl Pui {
     }
 
     fn refresh_workspace(&mut self) {
-        if self.workspace_rx.is_some() || self.demo {
+        if self.demo {
+            return;
+        }
+        if self.workspace_cwd != self.prefs.cwd {
+            // Never show or act on the previous chat's repository.
+            if !self.workspace_cwd.as_os_str().is_empty() {
+                self.workspace_rx = None;
+                self.workspace = Workspace::default();
+            }
+            self.workspace_cwd = self.prefs.cwd.clone();
+        }
+        if self.workspace_rx.is_some() {
             return;
         }
         if changes::git_files::workspace_worker_busy(&self.ctx) {
@@ -904,6 +1072,24 @@ impl Pui {
             &self.ctx,
             self.prefs.cwd.clone(),
         ));
+    }
+
+    /// Last known branch while Git is still being read. Display only: file lists
+    /// and Git actions always wait for the real result.
+    fn pending_branch(&self) -> Option<&str> {
+        (self.workspace.branch.is_empty()
+            && self.workspace.error.is_none()
+            && (self.workspace_rx.is_some() || self.workspace_retry))
+            .then(|| self.known_branches.get(&self.prefs.cwd))
+            .flatten()
+            .map(String::as_str)
+    }
+
+    /// The local branch to show for this chat, if its folder is a repository.
+    fn local_branch(&self) -> Option<&str> {
+        (self.workspace.is_git && !self.workspace.branch.is_empty())
+            .then_some(self.workspace.branch.as_str())
+            .or_else(|| self.pending_branch())
     }
 
     fn connect(&mut self, ctx: &egui::Context, session: Option<PathBuf>) {
@@ -992,19 +1178,21 @@ impl Pui {
         self.preview_rx = None;
         self.preview_partial = false;
         self.uncertain_deliveries();
-        let restart_notice = if session.is_some()
-            && self.state.session_file.as_deref().map(std::path::Path::new) == session.as_deref()
-        {
+        let same_session = session.is_some()
+            && self.state.session_file.as_deref().map(std::path::Path::new) == session.as_deref();
+        if !same_session {
+            self.turn_ux = Default::default();
+        }
+        let restart_notice = if same_session {
             std::mem::take(&mut self.state.restart_notice)
         } else {
             String::new()
         };
-        let pending_messages =
-            if self.state.session_file.as_deref().map(std::path::Path::new) == session.as_deref() {
-                std::mem::take(&mut self.state.pending_messages)
-            } else {
-                Vec::new()
-            };
+        let pending_messages = if same_session {
+            std::mem::take(&mut self.state.pending_messages)
+        } else {
+            Vec::new()
+        };
         self.state = State {
             pending_messages,
             restart_notice,
@@ -1055,12 +1243,16 @@ impl Pui {
                     ctx.clone(),
                 ));
             } else {
+                let family_notes_dir = (!self.agents.active.is_empty())
+                    .then(|| self.family_notes_dir(&self.agents.active))
+                    .flatten();
                 self.client = Some(rpc::Client::start_with(
                     &self.prefs.cwd,
                     session.as_deref(),
                     ctx.clone(),
                     rpc::Launch {
                         settings: self.agent_settings(&self.agents.active).payload(),
+                        family_notes_dir,
                         ..Default::default()
                     },
                 ));
@@ -1096,6 +1288,8 @@ impl Pui {
             || self.resource_reload.connector_pending()
             || !self.draft.is_empty()
             || !self.draft_images.is_empty()
+            || self.undo_rewind.is_some()
+            || self.pr_pane.has_active_autofix(&self.agents.active)
             || self.sync_live_owner()
             || (!self.is_mirror()
                 && self.client.is_some()
@@ -1107,6 +1301,7 @@ impl Pui {
             return;
         }
         self.kanban.open = false;
+        self.factory.open = false;
         self.automation.open = false;
         self.tasks.open = false;
         let path = session.path.clone();
@@ -1134,10 +1329,13 @@ impl Pui {
             if self.agents.nodes[&id].stopped && self.agents.nodes[&id].status != "Saved" {
                 return;
             }
-            if self.has_tree() {
-                if self.client.is_none() && !self.resume_agent() {
+            if self.client.is_none() {
+                if !self.resume_agent() {
                     self.connect(&self.ctx.clone(), Some(path));
                 }
+                return;
+            }
+            if self.has_tree() {
                 return;
             }
         }
@@ -1185,6 +1383,7 @@ impl Pui {
             self.prefs.cwd = session.cwd;
         }
         self.workspace_rx = None;
+        self.undo_rewind = None;
         self.draft.clear();
         self.context_chips.clear();
         self.context_chips.clear_quotes();
@@ -1254,6 +1453,8 @@ impl Pui {
         self.updates
             .maybe_auto_check(&self.ctx, self.prefs.settings.auto_check_updates, self.demo);
         self.updates.poll();
+        self.updates
+            .maybe_auto_download(&self.ctx, &mut self.prefs.settings, self.demo);
         self.settings_view.resources.poll();
         self.settings_view.providers.poll();
         if let Some(host_name) = self.settings_view.providers.take_cloud_auth_completed() {
@@ -1293,8 +1494,19 @@ impl Pui {
         self.poll_rpc();
         self.poll_history();
         self.poll_other_agents();
+        self.poll_background_tasks();
+        self.poll_pr_pane();
+        self.poll_parallel_attempts();
+        self.poll_split_view();
+        self.poll_worktree_cleanup();
+        self.poll_composer_rail();
+        self.poll_quick_entry();
+        self.poll_factory();
+        self.poll_power_tools();
         self.poll_automation();
         self.poll_views();
+        self.poll_pins();
+        self.poll_browser_auto_verify();
         self.publish_live();
         self.poll_window_sync();
         self.poll_remote();
@@ -1355,6 +1567,7 @@ impl Pui {
                     }
                     self.resource_reload_record(&record);
                     self.completion_event(&record);
+                    self.observe_review_meter(&record);
                     self.agent_event(&record);
                     if record["type"] == "extension_ui_request"
                         && record["method"] == "input"
@@ -1381,6 +1594,9 @@ impl Pui {
                         continue;
                     }
                     if self.open_request(&record) {
+                        continue;
+                    }
+                    if self.factory_conversation_rpc(&record) {
                         continue;
                     }
                     if self.control_request(&record) {
@@ -1461,10 +1677,61 @@ impl Pui {
                         && record["result"].is_object()
                         && record["aborted"] != true
                         && !record["errorMessage"].is_string();
+                    let settled_clean = kind == "agent_settled"
+                        && record["aborted"] != true
+                        && !record["errorMessage"].is_string();
+                    if matches!(kind.as_str(), "agent_start" | "turn_start") {
+                        self.files.on_agent_turn_start(&self.state.messages);
+                    }
                     let user_message = matches!(kind.as_str(), "message_start" | "message_end")
                         && record["message"]["role"] == "user";
+                    let pre_tool_hook = (kind == "tool_execution_start").then(|| {
+                        let tool_name = protocol::string(&record, "toolName");
+                        let call_id = protocol::string(&record, "toolCallId");
+                        let file_path = record["args"]["path"]
+                            .as_str()
+                            .or_else(|| record["args"]["file"].as_str())
+                            .map(str::to_owned);
+                        if !call_id.is_empty()
+                            && let Some(ref fp) = file_path
+                        {
+                            if self.power_tools.tool_call_paths.len() >= 256 {
+                                self.power_tools.tool_call_paths.clear();
+                            }
+                            self.power_tools
+                                .tool_call_paths
+                                .insert(call_id.to_owned(), fp.clone());
+                        }
+                        (
+                            (!tool_name.is_empty()).then(|| tool_name.to_owned()),
+                            file_path,
+                        )
+                    });
+                    let post_tool_hook = (kind == "tool_execution_end").then(|| {
+                        let tool_name = protocol::string(&record, "toolName");
+                        let call_id = protocol::string(&record, "toolCallId");
+                        let remembered = (!call_id.is_empty())
+                            .then(|| self.power_tools.tool_call_paths.remove(call_id))
+                            .flatten();
+                        let file_path = remembered.or_else(|| {
+                            record["args"]["path"]
+                                .as_str()
+                                .or_else(|| record["args"]["file"].as_str())
+                                .or_else(|| record["result"]["details"]["path"].as_str())
+                                .map(str::to_owned)
+                        });
+                        (
+                            (!tool_name.is_empty()).then(|| tool_name.to_owned()),
+                            file_path,
+                        )
+                    });
                     let was_compacting = self.state.compacting;
                     self.state.apply(record);
+                    if kind == "response"
+                        && matches!(command.as_str(), "set_model" | "set_thinking_level")
+                    {
+                        self.remember_model_default(&command, success);
+                    }
                     if kind == "response"
                         && success
                         && matches!(
@@ -1487,7 +1754,10 @@ impl Pui {
                         }
                         self.remember_model_catalog(&command);
                     }
-                    if user_message || (kind == "response" && command == "get_entries") {
+                    if user_message
+                        || (kind == "response"
+                            && matches!(command.as_str(), "get_entries" | "get_messages"))
+                    {
                         self.state.reconcile_pending_messages();
                     }
                     self.interrupt_response(&record_for_interrupt);
@@ -1527,6 +1797,22 @@ impl Pui {
                     if kind == "response" && success && command == "prompt" {
                         self.send(protocol::command("get_commands"));
                     }
+                    if let Some((tool_name, file_path)) = pre_tool_hook {
+                        self.fire_lifecycle_hooks(
+                            crate::hooks::HookEvent::PreToolUse,
+                            tool_name,
+                            file_path,
+                            None,
+                        );
+                    }
+                    if let Some((tool_name, file_path)) = post_tool_hook {
+                        self.fire_lifecycle_hooks(
+                            crate::hooks::HookEvent::PostToolUse,
+                            tool_name,
+                            file_path,
+                            None,
+                        );
+                    }
                     if kind == "agent_settled" {
                         if !self.demo {
                             self.usage.refresh(&self.ctx, false);
@@ -1534,8 +1820,21 @@ impl Pui {
                         self.send(protocol::command("get_session_stats"));
                         self.send(protocol::command("get_state"));
                         if !self.agents.background {
+                            self.mark_status_line_dirty();
                             self.refresh_workspace();
                             self.refresh_sessions();
+                            if settled_clean {
+                                self.fire_lifecycle_hooks(
+                                    crate::hooks::HookEvent::Stop,
+                                    None,
+                                    None,
+                                    self.state.chat_title(),
+                                );
+                            }
+                            if settled_clean && !self.demo && !self.is_mirror() {
+                                self.files.on_agent_turn_settled(&self.state.messages);
+                            }
+                            self.terminals.clear_agent_driving();
                         }
                     }
                     if success
@@ -1549,16 +1848,28 @@ impl Pui {
                         if command == "new_session" {
                             self.send(protocol::command("get_entries"));
                             self.send(protocol::command("get_session_stats"));
+                            if !self.agents.background {
+                                self.fire_lifecycle_hooks(
+                                    crate::hooks::HookEvent::SessionStart,
+                                    None,
+                                    None,
+                                    self.state.chat_title(),
+                                );
+                            }
                         }
                     }
                 }
                 rpc::Event::Error(error) => {
                     self.attention_failure();
                     self.uncertain_deliveries();
-                    self.agent_failed(&error);
-                    self.state.error = Some(error);
+                    // A transport error after genuine settle is not a lost or failed review.
+                    if !self.factory_clean_settled_worker() {
+                        self.agent_failed(&error);
+                        self.state.error = Some(error);
+                    }
                 }
                 rpc::Event::Exited => {
+                    self.observe_review_exit();
                     self.attention_failure();
                     self.attention_observed = Default::default();
                     self.cancel_workflows_for(&self.agents.active.clone());
@@ -1624,6 +1935,50 @@ impl Pui {
         }
         combined.sort_by_key(|s| std::cmp::Reverse(s.modified));
         self.sessions = combined;
+        self.apply_auto_archive_stale_chats();
+    }
+
+    pub(super) fn apply_auto_archive_stale_chats(&mut self) {
+        if self.demo {
+            return;
+        }
+        let days = self.prefs.auto_archive_after_days();
+        if days == 0 {
+            return;
+        }
+        let Some(cutoff) =
+            std::time::SystemTime::now().checked_sub(Duration::from_secs(u64::from(days) * 86_400))
+        else {
+            return;
+        };
+        let active_path = self.state.session_file.as_deref().map(PathBuf::from);
+        let live_paths: Vec<PathBuf> = self
+            .agents
+            .nodes
+            .values()
+            .filter_map(|n| n.path.clone())
+            .collect();
+        let sessions = self.sessions.clone();
+        for session in &sessions {
+            if session.modified == std::time::SystemTime::UNIX_EPOCH || session.modified >= cutoff {
+                continue;
+            }
+            if active_path
+                .as_deref()
+                .is_some_and(|p| sidebar_tree::same_path(p, &session.path))
+                || live_paths
+                    .iter()
+                    .any(|p| sidebar_tree::same_path(p, &session.path))
+            {
+                continue;
+            }
+            let key = self.chat_prefs_path(&session.path);
+            let meta = self.prefs.chats.entry(key).or_default();
+            if meta.pinned || meta.archived || meta.hidden || meta.auto_archive_exempt {
+                continue;
+            }
+            meta.archived = true;
+        }
     }
 
     pub(super) fn refresh_cloud_sessions(&mut self, force: bool) {
@@ -1758,7 +2113,14 @@ impl Pui {
                     .request_repaint_after(std::time::Duration::from_millis(80));
             } else {
                 self.workspace_retry = false;
+                if result.is_git && !result.branch.is_empty() {
+                    self.known_branches
+                        .insert(self.workspace_cwd.clone(), result.branch.clone());
+                } else {
+                    self.known_branches.remove(&self.workspace_cwd);
+                }
                 self.workspace = result;
+                self.mark_status_line_dirty();
                 self.diff_rx = None; // a refreshed repository snapshot invalidates an in-flight open
                 self.changes.invalidate();
             }
@@ -1774,6 +2136,7 @@ impl Pui {
         self.cancel_git_open_for_file_navigation();
         let git_review_overlay = self.settings_open
             || self.search_open
+            || self.quick_entry.is_open()
             || self.kanban.open
             || self.automation.open
             || self.tasks.open
@@ -1819,6 +2182,35 @@ impl Pui {
         if self.output_revision != self.state.outputs_revision {
             self.outputs = activity::recorded_files(&self.state.messages);
             self.output_revision = self.state.outputs_revision;
+        }
+    }
+
+    pub(super) fn poll_browser_auto_verify(&mut self) {
+        if !self.files.auto_verify_pending() {
+            return;
+        }
+        if self.demo
+            || self.agents.background
+            || self.is_mirror()
+            || !self.connected
+            || self.client.is_none()
+            || !self.state.ready()
+            || !self.state.dialogs.is_empty()
+        {
+            self.ctx
+                .request_repaint_after(std::time::Duration::from_millis(120));
+            return;
+        }
+        if let Some(prompt) = self.files.take_ready_auto_verify() {
+            let message = run_status::WaitingMessage {
+                text: prompt,
+                images: Vec::new(),
+                mode: self.prefs.settings.delivery,
+            };
+            let _ = self.deliver_message(message, "prompt");
+        } else {
+            self.ctx
+                .request_repaint_after(std::time::Duration::from_millis(120));
         }
     }
 
@@ -1878,16 +2270,42 @@ impl Pui {
                 Some("Connecting to Pi. Your draft is preserved; send when connected.".into());
             return;
         }
+        if self.try_submit_parallel_attempts() {
+            return;
+        }
+        let mut outgoing = self.outgoing_text().trim().to_owned();
+        if self.composer_rail.auto_worktree && self.workspace.is_git {
+            self.composer_rail.auto_worktree = false;
+            let base = if self.workspace.branch.is_empty() {
+                "HEAD"
+            } else {
+                self.workspace.branch.as_str()
+            };
+            outgoing = format!(
+                "[Worktree mode enabled: Before modifying files or running mutating commands, call `enter_worktree` to create and switch into an isolated Git worktree branched from `{base}`.]\n\n{outgoing}"
+            );
+        }
         let message = run_status::WaitingMessage {
-            text: self.outgoing_text().trim().to_owned(),
+            text: outgoing,
             images: self.draft_images.images(),
             mode,
         };
+        let submitted_raw = self.draft.clone();
         self.prepare_initial_title(&message);
         if !self.deliver_message(message, "prompt") {
             return;
         }
+        self.grant_tagged(&submitted_raw);
+        self.maybe_auto_capture_memory(&submitted_raw);
+        self.fire_lifecycle_hooks(
+            crate::hooks::HookEvent::UserPromptSubmit,
+            None,
+            None,
+            Some(submitted_raw.chars().take(160).collect()),
+        );
         self.state.restart_notice.clear();
+        self.turn_ux.on_user_submit();
+        self.files.on_user_turn_submitted(&self.state.messages);
         self.draft_images.clear();
         self.draft.clear();
         self.context_chips.clear();
@@ -2005,23 +2423,8 @@ impl Pui {
             self.state.notice = Some(notice);
         }
         let colors = crate::theme::palette(ui.ctx());
-        if let Some(error) = self.state.error.clone() {
-            egui::Frame::new()
-                .fill(colors.error_bg)
-                .corner_radius(7)
-                .inner_margin(10)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&error).size(11.0).color(colors.red));
-                        if ui.small_button("Dismiss").clicked() {
-                            self.state.error = None;
-                        }
-                    });
-                });
-            ui.add_space(8.0);
-        }
-        // Optional extension/MCP diagnostics live in a fixed top-bar popover.
-        // Inserting multiline notifications here moves the viewport and composer.
+        // Transient notices & errors float in the bottom-right Sonner toast deck
+        // (`self.show_toasts`) so they never shift the composer or transcript.
         if self.demo && !self.side_chat.rendering {
             ui.horizontal(|ui| {
                 icons::inline(ui, Icon::Spark, colors.accent);
@@ -2037,33 +2440,50 @@ impl Pui {
         self.restart_recovery(ui);
         self.history_draft_recovery(ui);
         self.recover_shared_draft(ui);
-        self.waiting_messages(ui);
         self.agent_question(ui);
         let settings_before = self.prefs.settings.clone();
         self.permission_confirmation(ui);
+        self.autocompact_card(ui);
         self.propagate_settings(&settings_before);
         self.auth_error_banner(ui, ctx);
         self.usage_limit_banner(ui);
+        self.composer_rail(ui, ctx);
         let mut submit = false;
         let mut alternate = false;
         let mut completion_anchor = None;
         egui::Frame::new()
             .fill(colors.sidebar)
             .stroke(Stroke::new(1.0, colors.border))
-            .corner_radius(18)
-            .inner_margin(egui::Margin {
-                left: 14,
-                right: 10,
-                top: 12,
-                bottom: 7,
-            })
+            .corner_radius(12)
+            .inner_margin(egui::Margin::ZERO)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.waiting_messages(ui);
+                egui::Frame::NONE
+                    .inner_margin(7)
+                    .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 self.draft_images.show(ui);
                 self.context_chips(ui);
-                self.recall_width = ui.available_width();
+                // [+] [message] [dictate] [send]: the buttons stay on the last line
+                // while the message grows upward.
+                let row_top = ui.cursor().min;
+                let row_width = ui.available_width();
+                let editor_width = (row_width - ADD_WIDTH - ACTIONS_WIDTH).max(24.0);
+                let mut editor = ui.new_child(egui::UiBuilder::new().max_rect(
+                    egui::Rect::from_min_size(
+                        row_top + egui::vec2(ADD_WIDTH, EDITOR_INSET),
+                        egui::vec2(editor_width, (ui.available_height() - 2.0 * EDITOR_INSET).max(0.0)),
+                    ),
+                ));
+                self.recall_width = editor_width;
                 let completing = self.completion_active(ctx);
                 self.completion_keys(ctx);
+                let ghost_completing = if !completing {
+                    self.handle_text_autocomplete_keys(ctx)
+                } else {
+                    false
+                };
                 self.recall_before_edit(ctx);
                 if self.composer_formatting_available(ctx) {
                     let events_before = ctx.input(|input| input.events.len());
@@ -2090,7 +2510,7 @@ impl Pui {
                             .is_some_and(|last| last != cursor_before)
                     });
                 let mut layouter = composer_text::layout;
-                // Only the editor scrolls: delivery/model controls stay below it.
+                // Only the editor scrolls: the settings row stays below it.
                 // Bound growth on short windows and at higher UI zoom as well.
                 let max_height = if self.side_chat.rendering { 72.0 } else { (ctx.screen_rect().height() * 0.3).clamp(48.0, 240.0) };
                 let scroll = egui::ScrollArea::vertical()
@@ -2101,7 +2521,7 @@ impl Pui {
                     .min_scrolled_height(max_height)
                     .auto_shrink([false, true])
                     .animated(false)
-                    .show(ui, |ui| {
+                    .show(&mut editor, |ui| {
                         let decorations = ui.painter().add(egui::Shape::Noop);
                         let mut buffer = composer_text::Buffer {
                             text: &mut self.draft,
@@ -2112,7 +2532,7 @@ impl Pui {
                             .font(FontId::proportional(14.0))
                             .layouter(&mut layouter)
                             .frame(false)
-                            .lock_focus(completing || list_focus)
+                            .lock_focus(completing || list_focus || ghost_completing)
                             .desired_width(f32::INFINITY)
                             .desired_rows(1)
                             .return_key(egui::KeyboardShortcut::new(
@@ -2146,7 +2566,7 @@ impl Pui {
                                 d.insert_temp(composer_text::widget_id(ctx, "composer-caret-rect"), caret)
                             });
                         }
-                        output.response
+                        output
                     });
                 // egui 0.32 returns the pre-auto-shrink budget in inner_rect.
                 // Anchor popups to the actual editor viewport, even for short drafts.
@@ -2164,9 +2584,11 @@ impl Pui {
                         (editor_rect, scroll.content_size, scroll.state.offset.y),
                     )
                 });
-                let response = scroll.inner;
+                let output = scroll.inner;
+                let response = &output.response;
                 if response.changed() {
                     self.context_chips.clear();
+                    self.maybe_prewarm_composer(ctx);
                 }
                 // The full editor rect may extend well beyond its viewport.
                 completion_anchor = Some((editor_rect, ui.layer_id()));
@@ -2174,7 +2596,9 @@ impl Pui {
                     response.request_focus();
                     self.focus_composer = false;
                 }
-                self.composer_hints(ui, editor_rect, &response);
+                self.composer_hints(ui, &output);
+                self.paint_text_autocomplete(ui, &output);
+                self.paint_autocompact_hint(ui, &output);
                 if response.has_focus()
                     && !self.attention.open
                     && !self.model_picker_open
@@ -2184,120 +2608,81 @@ impl Pui {
                     submit = true;
                     alternate = ctx.input(|i| i.modifiers.command);
                 }
-                ui.add_space(4.0);
-                let toolbar = self.composer_toolbar_layout(ui, 4.0);
-                if toolbar.wrap {
-                    ui.horizontal(|ui| {
-                        ui.set_height(theme::COMPACT_HEIGHT);
-                        theme::compact_controls(ui);
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        self.composer_pickers(ui, &toolbar);
-                    });
-                }
-                ui.horizontal(|ui| {
-                    ui.set_height(theme::COMPACT_HEIGHT);
-                    theme::compact_controls(ui);
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let attach = icons::button(
-                        ui,
-                        Icon::Plus,
-                        "Attach files · right-click to paste an image",
-                    );
-                    if attach.clicked() {
-                        self.pick_images();
-                    }
-                    attach.context_menu(|ui| {
-                        theme::menu_controls(ui);
-                        if ui.button("Paste image from clipboard").clicked() {
-                            self.draft_images.clipboard(ctx);
-                            ui.close();
-                        }
-                    });
-
-                    if !toolbar.wrap {
-                        self.composer_pickers(ui, &toolbar);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let row = egui::Rect::from_min_max(
+                    row_top,
+                    egui::pos2(
+                        row_top.x + row_width,
+                        (editor_rect.bottom() + EDITOR_INSET).max(row_top.y + 28.0),
+                    ),
+                );
+                let buttons = egui::Rect::from_min_max(
+                    egui::pos2(row.left(), row.bottom() - 28.0),
+                    row.max,
+                );
+                let mut add = ui.new_child(egui::UiBuilder::new().id_salt("add").max_rect(buttons));
+                self.composer_add_menu(&mut add, ctx);
+                let mut actions = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("actions")
+                        .max_rect(buttons)
+                        .layout(Layout::right_to_left(Align::Center)),
+                );
+                actions.spacing_mut().item_spacing.x = 4.0;
+                {
+                    let ui = &mut actions;
                         let busy = !self.state.ready();
+                        let has_payload = !self.draft.trim().is_empty()
+                            || self.context_chips.has_quotes()
+                            || self.draft_images.ready();
                         let enabled = !self.loading_chat
                             && self.history_pending.is_none()
                             && !self.restoring_code()
-                            && (!self.draft.trim().is_empty()
-                                || self.context_chips.has_quotes()
-                                || self.draft_images.ready())
+                            && has_payload
                             && (self.draft_images.is_empty() || self.draft_images.ready())
                             && !self.demo;
-                        let (rect, response) =
-                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-                        #[cfg(test)]
-                        ctx.data_mut(|d| d.insert_temp(composer_text::widget_id(ctx, "composer-send-rect"), rect));
-                        let response = if enabled {
-                            response.on_hover_cursor(egui::CursorIcon::PointingHand)
-                        } else {
-                            response
-                        };
-                        ui.painter().rect_filled(
-                            rect,
-                            9,
-                            if enabled {
-                                colors.accent
-                            } else {
-                                colors.surface
-                            },
-                        );
-                        icons::draw(
-                            ui,
-                            rect,
-                            Icon::ArrowUp,
-                            if enabled { colors.bg } else { colors.dim },
-                        );
-                        response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                enabled,
-                                "Send message",
-                            )
-                        });
-                        if response
-                            .on_hover_text({
-                                let command = if ctx.os() == egui::os::OperatingSystem::Mac {
-                                    "⌘"
+                        // Single-slot Stop vs Send/Queue swap: when working with an empty draft,
+                        // Stop cleanly replaces Send; typing hides Stop and restores Queue ↑.
+                        if busy && !has_payload {
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                            #[cfg(test)]
+                            ctx.data_mut(|d| {
+                                d.insert_temp(
+                                    composer_text::widget_id(ctx, "composer-send-rect"),
+                                    rect,
+                                )
+                            });
+                            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                rect,
+                                9,
+                                colors.red.linear_multiply(if response.hovered() {
+                                    0.28
                                 } else {
-                                    "Ctrl+"
-                                };
-                                if busy {
-                                    format!(
-                                        "{} · Enter\n{command}Enter to {}\nShift+Enter for a new line",
-                                        self.prefs.settings.delivery.label(),
-                                        self.prefs.settings.delivery.opposite().label().to_lowercase()
-                                    )
-                                } else {
-                                    "Send · Enter\nShift+Enter for a new line".to_owned()
-                                }
-                            })
-                            .clicked()
-                            && enabled
-                        {
-                            submit = true;
-                        }
-                        if busy {
-                            let stop = icons::button(
-                                ui,
-                                Icon::Stop,
-                                "Stop · Escape (also clears waiting messages)",
+                                    0.16
+                                }),
                             );
-                            stop.widget_info(|| {
+                            ui.painter().rect_stroke(
+                                rect,
+                                9,
+                                Stroke::new(1.0, colors.red.linear_multiply(0.5)),
+                                egui::StrokeKind::Inside,
+                            );
+                            icons::draw(ui, rect, Icon::Stop, colors.red);
+                            response.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button,
                                     true,
                                     "Stop agent",
                                 )
                             });
-                            if stop.clicked() {
+                            let response = response
+                                .on_hover_text("Stop · Escape (also clears waiting messages)");
+                            if response.clicked() {
                                 self.stop();
                             }
                             if self.has_tree() {
-                                stop.context_menu(|ui| {
+                                response.context_menu(|ui| {
                                     theme::menu_controls(ui);
                                     if ui.button("Stop tree").clicked() {
                                         let active = self.agents.active.clone();
@@ -2306,11 +2691,77 @@ impl Pui {
                                     }
                                 });
                             }
+                        } else {
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                            #[cfg(test)]
+                            ctx.data_mut(|d| {
+                                d.insert_temp(
+                                    composer_text::widget_id(ctx, "composer-send-rect"),
+                                    rect,
+                                )
+                            });
+                            let response = if enabled {
+                                response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            } else {
+                                response
+                            };
+                            ui.painter().rect_filled(
+                                rect,
+                                9,
+                                if enabled {
+                                    colors.accent
+                                } else {
+                                    colors.surface
+                                },
+                            );
+                            icons::draw(
+                                ui,
+                                rect,
+                                Icon::ArrowUp,
+                                if enabled { colors.bg } else { colors.dim },
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    enabled,
+                                    "Send message",
+                                )
+                            });
+                            if response
+                                .on_hover_text({
+                                    let command = if ctx.os() == egui::os::OperatingSystem::Mac {
+                                        "⌘"
+                                    } else {
+                                        "Ctrl+"
+                                    };
+                                    if busy {
+                                        format!(
+                                            "{} · Enter\n{command}Enter to {}\nShift+Enter for a new line · Esc to stop",
+                                            self.prefs.settings.delivery.label(),
+                                            self.prefs.settings.delivery.opposite().label().to_lowercase()
+                                        )
+                                    } else {
+                                        "Send · Enter\nShift+Enter for a new line".to_owned()
+                                    }
+                                })
+                                .clicked()
+                                && enabled
+                            {
+                                submit = true;
+                            }
                         }
-                        self.composer_context_ring(ui);
                         self.composer_mic_button(ui, ctx);
+                }
+                ui.advance_cursor_after_rect(row);
                     });
-                });
+                let (line, _) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter()
+                    .hline(line.x_range(), line.center().y, Stroke::new(1.0, colors.border));
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(7, 4))
+                    .show(ui, |ui| self.composer_settings_row(ui, ctx));
             });
         if let Some((anchor, layer)) = completion_anchor {
             self.completion_popup(ctx, anchor, layer);
@@ -2470,8 +2921,11 @@ impl Pui {
             return;
         };
         let colors = crate::theme::palette(ui.ctx());
-        let compact_threshold =
-            (self.prefs.settings.compact_percent as f32 / 100.0).clamp(0.1, 0.99);
+        let compact_threshold = crate::context::compact_threshold(&self.state)
+            .map_or(self.prefs.settings.compact_percent as f32 / 100.0, |t| {
+                (t / self.state.context_window) as f32
+            })
+            .clamp(0.01, 0.99);
         let ring_color = if fraction >= 0.90 {
             colors.red
         } else if fraction >= compact_threshold {
@@ -2488,8 +2942,8 @@ impl Pui {
         }
 
         let center = rect.center();
-        let radius = 7.5_f32;
-        let stroke_w = 2.0_f32;
+        let stroke_w = 1.8_f32;
+        let radius = (composer_toolbar::ICON - stroke_w) / 2.0;
         ui.painter()
             .circle_stroke(center, radius, Stroke::new(stroke_w, colors.border));
 
@@ -2592,6 +3046,7 @@ impl Pui {
             self.changes.bind_git_files(&self.workspace);
         }
         self.inspector_panel = true;
+        self.pr_pane.close();
         self.files.close();
         self.settings_open = false;
         self.kanban.open = false;
@@ -2614,6 +3069,7 @@ impl Pui {
                 context_window: 600000,
                 input_cost: 2.0,
                 output_cost: 10.0,
+                ..Default::default()
             },
             crate::protocol::Model {
                 id: "claude-opus-5-5".into(),
@@ -2622,6 +3078,7 @@ impl Pui {
                 context_window: 200000,
                 input_cost: 5.0,
                 output_cost: 25.0,
+                ..Default::default()
             },
         ];
         self.state.levels = ["low", "medium", "high", "xhigh"]
@@ -2766,6 +3223,14 @@ impl Pui {
 
 impl eframe::App for Pui {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.update_idle.observe(ctx);
+        // Apply recovered conditional keys to real storage, not just startup reads.
+        if let Some(recovery) = self.update_recovery.take() {
+            if let Some(storage) = frame.storage_mut() {
+                recovery.copy_to(storage);
+            }
+            // The snapshot is deleted only at a later launch after disk acknowledgement.
+        }
         crate::chromium::Runtime::pump(ctx);
         self.files.begin_frame();
         let side_keyboard = self.side_chat_owns_keyboard(ctx);
@@ -2827,14 +3292,14 @@ impl eframe::App for Pui {
             !self.search_blocked(),
         );
         if let Some(command) = crate::markdown::take_terminal_command(ctx) {
-            self.terminals
-                .run_command(ctx, &self.prefs.cwd, self.demo, &command);
+            self.run_in_terminal(ctx, &command);
         }
         self.terminals.context_inputs(
             ctx,
             !self.settings_open && !self.search_open && !self.kanban.open && !self.automation.open,
         );
         self.sidebar_view_inputs(ctx);
+        self.quick_entry_inputs(ctx);
         self.search_inputs(ctx);
         self.navigation_inputs(ctx);
         if !self.attention.open {
@@ -2843,7 +3308,8 @@ impl eframe::App for Pui {
         if self.screenshot.is_none() || self.agents.close_prompt {
             self.agent_close_guard(ctx);
         }
-        let confirming = self.changes.review_comments.confirming()
+        let confirming = ctx.memory(|m| m.top_modal_layer().is_some())
+            || self.changes.review_comments.confirming()
             || self.section_view.confirming()
             || self.tasks.attachment_confirming()
             || self.task_operations_confirming()
@@ -2854,10 +3320,17 @@ impl eframe::App for Pui {
             || self.menu.about
             || self.resource_reload.confirming()
             || self.updates.open
+            || self.pr_pane.confirming()
+            || self.parallel_attempts.confirming()
+            || self.worktree_cleanup.any_dialog_open()
             || self.settings_view.providers.any_modal_open()
+            || self.env_view.dialog_open()
+            || self.handoff.dialog_open()
             || self.search_open
+            || self.quick_entry.is_open()
             || self.attention.open;
         let terminal_input = !self.settings_open
+            && !self.factory.open
             && !self.kanban.open
             && !self.automation.open
             && self.terminals.focused(ctx);
@@ -2867,6 +3340,7 @@ impl eframe::App for Pui {
             && !self.tasks.open
             && !self.automation.open
             && !terminal_input
+            && !self.factory.open
             && !self.side_chat_image_inputs(ctx)
         {
             self.image_inputs(ctx);
@@ -2890,14 +3364,26 @@ impl eframe::App for Pui {
             self.state.prose_revision,
             self.demo,
         );
+        self.jira.update(
+            ctx,
+            &self.prefs.cwd,
+            &self.workspace.branch,
+            &self.state.messages,
+            self.state
+                .prose_revision
+                .wrapping_add(self.state.outputs_revision),
+            self.demo,
+        );
+        self.sync_bound_prs_from_pulls();
         if !self.attention.open
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
         {
             self.settings_open = !self.settings_open;
             self.close_model_popovers();
         }
-        let composer_formatting =
-            self.composer_formatting_available(ctx) || self.side_chat_owns_keyboard(ctx);
+        let composer_formatting = self.composer_formatting_available(ctx)
+            || self.side_chat_owns_keyboard(ctx)
+            || self.split_view_owns_keyboard(ctx);
         if !self.attention.open
             && !self.settings_open
             && !composer_formatting
@@ -2916,6 +3402,9 @@ impl eframe::App for Pui {
             self.automation.open = false;
             self.files.close();
             self.inspector_panel = false;
+            self.background_tasks.open = false;
+            self.background_tasks.expanded = false;
+            self.pr_pane.close();
             self.prefs.hide_inspector = !self.prefs.hide_inspector;
         }
         if !self.settings_open
@@ -2929,10 +3418,19 @@ impl eframe::App for Pui {
         let leaving_board = !searching
             && !confirming
             && !self.settings_open
-            && (self.kanban.open || self.automation.open)
+            && !ctx.wants_keyboard_input()
+            && (self.kanban.open || self.factory.open || self.automation.open)
+            && !self
+                .factory
+                .inspector
+                .as_ref()
+                .is_some_and(|i| self.factory.open && i.confirm_cancel)
+            // Factory closes its own panes, menus and search first.
+            && !(self.factory.open && self.factory_handles_escape(ctx))
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if leaving_board {
+        if leaving_board && !(self.factory.open && self.factory.inspector.take().is_some()) {
             self.kanban.open = false;
+            self.factory.open = false;
             self.automation.open = false;
             self.focus_composer = true;
         }
@@ -2942,16 +3440,20 @@ impl eframe::App for Pui {
             && !searching
             && !self.settings_open
             && !self.automation.open
+            && !self.factory.open
             && !self.kanban.open
             && !confirming
             && !terminal_input
             && !self.side_chat_owns_keyboard(ctx)
+            && !self.split_view_owns_keyboard(ctx)
             && !self.files.focused(ctx)
             && !self.diagnostics_open
             && self.rename_chat.is_none()
             && !self.section_view.editing()
             && self.state.dialogs.is_empty()
             && !self.completion_active(ctx)
+            && self.active_ghost_suggestion(ctx).is_none()
+            && !self.autocompact_owns_escape(ctx)
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && !self.transcript.gallery.is_open()
             && !self.draft_images.gallery.is_open()
@@ -2973,14 +3475,20 @@ impl eframe::App for Pui {
                 self.sidebar(ctx);
             }
             self.top_bar(ctx);
-            self.side_chat_bar(ctx);
+            if !self.factory.open {
+                self.side_chat_bar(ctx);
+            }
             if !attention_was_open
                 || self.attention.popup_rect.is_none()
                 || attention_layout_deferred
             {
                 self.attention_panel(ctx);
             }
-            let terminal_expanded = !self.kanban.open
+            let worker_browser_visible =
+                self.agents.worker_browser.showing() && self.files.browser_open();
+            let terminal_expanded = !worker_browser_visible
+                && !self.kanban.open
+                && !self.factory.open
                 && !self.automation.open
                 && self.terminals.is_open()
                 && self.terminals.show(ctx, &self.prefs.cwd, self.demo);
@@ -2995,11 +3503,17 @@ impl eframe::App for Pui {
                 self.files
                     .bind_browser_owner(&self.prefs.cwd, &capture_owner);
             }
-            let side_chat_workspace = self.side_chat_workspace(ctx);
+            let side_chat_workspace = !worker_browser_visible && self.side_chat_workspace(ctx);
+            if worker_browser_visible {
+                self.worker_browser_banner(ctx);
+            }
             let central = if side_chat_workspace {
                 false
             } else if self.automation.open {
                 self.automation_panel(ctx);
+                true
+            } else if self.factory.open && !worker_browser_visible {
+                self.factory_panel(ctx);
                 true
             } else if self.kanban.open {
                 self.agents_board(ctx);
@@ -3007,8 +3521,34 @@ impl eframe::App for Pui {
             } else if terminal_expanded {
                 true
             } else if self.files.is_open() {
-                self.files
-                    .show(ctx, &self.prefs.cwd, &mut self.prefs.table_headers)
+                let review_owner = self.review_comment_owner();
+                let changes_count = self.workspace.files.len().max(self.outputs.len());
+                let cwd = self.prefs.cwd.clone();
+                let loading = self.workspace_rx.is_some();
+                let workspace = &self.workspace;
+                let outputs = &self.outputs;
+                let output_revision = self.output_revision;
+                let changes = &mut self.changes;
+                self.files.show_with_changes(
+                    ctx,
+                    &cwd,
+                    &mut self.prefs.table_headers,
+                    changes_count,
+                    |ui| {
+                        changes.show_embedded(
+                            ui,
+                            &cwd,
+                            &review_owner,
+                            workspace,
+                            (outputs, output_revision),
+                            loading,
+                        );
+                    },
+                )
+            } else if self.background_tasks.open {
+                self.background_tasks_panel(ctx)
+            } else if self.pr_pane.open {
+                self.pr_pane_panel(ctx)
             } else if self.inspector_panel {
                 let review_owner = self.review_comment_owner();
                 self.changes.show(
@@ -3020,13 +3560,20 @@ impl eframe::App for Pui {
                     self.workspace_rx.is_some(),
                 )
             } else {
-                if !self.prefs.hide_inspector && ctx.screen_rect().width() > 1110.0 {
+                let split_shown = self.split_view_panel(ctx);
+                if !split_shown
+                    && !self.prefs.hide_inspector
+                    && ctx.screen_rect().width() > views::DETAILS_MIN_WIDTH
+                {
                     self.inspector(ctx);
                 }
                 false
             };
             if self.changes.take_close() {
                 self.inspector_panel = false;
+                if self.files.is_changes_mode() {
+                    self.files.close();
+                }
                 context_capture::clear_source(ctx);
             }
             if self.changes.take_refresh() {
@@ -3055,8 +3602,13 @@ impl eframe::App for Pui {
             self.history_confirmation(ctx);
         }
         self.pi_folder_prompt(ctx);
+        self.sync_git_env_bindings();
+        self.show_environment_dialogs(ctx);
         if !self.settings_open {
             self.settings_view.providers.show_modals(ctx);
+            self.show_worktree_cleanup_dialog(ctx);
+            self.pr_pane_confirmation(ctx);
+            self.parallel_attempts_confirmation(ctx);
         }
         if !theater {
             self.transcript.gallery.viewer(ctx);
@@ -3074,12 +3626,18 @@ impl eframe::App for Pui {
         self.task_attachment_confirmation(ctx);
         self.task_operation_confirmation(ctx);
         self.spotlight(ctx);
+        self.show_quick_entry(ctx);
+        self.teleport_dialog(ctx);
+        self.handoff_dialog(ctx);
+        self.worker_browser_dialog(ctx);
+        self.show_toasts(ctx);
         self.task_watch_source();
         self.menu_windows(ctx);
         self.cancel_git_open_for_file_navigation();
         self.remember_navigation();
         self.refresh_menu(ctx);
         self.update_attention_dock();
+        self.maybe_install_update(ctx, frame);
         if self.screenshot.is_some() && self.frames == 25 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
@@ -3119,6 +3677,7 @@ impl eframe::App for Pui {
                 &attention::Stored(self.attention.persisted()),
             );
             self.prefs.agent_tree = self.agent_records();
+            self.prefs.saved_background_tasks = self.snapshot_saved_background_tasks();
             self.prefs.chats.retain(|_, meta| !meta.is_empty());
             self.prefs.projects_view = self.projects;
             self.prefs.last_session = self.pending_session.clone().or_else(|| {
@@ -3154,6 +3713,7 @@ impl eframe::App for Pui {
         self.changes.cancel_git_read();
         self.changes.cancel_inline_reads();
         self.changes.close_branches(&self.ctx);
+        self.files.shutdown();
         self.agents.exiting = true;
         self.terminals.shutdown();
         self.tasks.shutdown();

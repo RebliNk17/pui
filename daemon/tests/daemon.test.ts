@@ -6,14 +6,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { isAllowedCloudWorktreeGitAction } from '../../scripts/permissions.ts';
 import {
+  applyWorktreePatch,
   createCloudWorktree,
+  discardCloudWorktree,
   inferRepoDirName,
   makeCloudBranchName,
   validateGitCloneUrl,
 } from '../src/admin.ts';
 import { buildPairingUri, isTailscaleIpv4, type DaemonConfig } from '../src/config.ts';
+import { LiveAgent } from '../src/agent.ts';
 import { PuiDaemonServer } from '../src/server.ts';
-import { createEmptySessionFile } from '../src/sessions.ts';
+import { createEmptySessionFile, importSessionFile, parseHandoff } from '../src/sessions.ts';
 import { encodeWsText, parseWsFrames } from '../src/ws.ts';
 
 describe('pui-daemon v1 remote server', () => {
@@ -329,6 +332,126 @@ describe('pui-daemon v1 remote server', () => {
       assert.equal(isAllowedCloudWorktreeGitAction('git push -u origin main', 'main'), false);
     } finally {
       await srv.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('continues a handed-off conversation from the exact commit with its uncommitted changes', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pui-daemon-handoff-'));
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = path.join(tmp, 'pi-agent');
+    try {
+      const ws = path.join(tmp, 'workspaces');
+      const repo = path.join(ws, 'app');
+      fs.mkdirSync(repo, { recursive: true });
+      const git = (...args: string[]) =>
+        execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      git('init', '-b', 'main');
+      git('config', 'user.email', 'test@example.com');
+      git('config', 'user.name', 'Test User');
+      fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n');
+      git('add', '.');
+      git('commit', '-m', 'first');
+      const first = git('rev-parse', 'HEAD').trim();
+      fs.writeFileSync(path.join(repo, 'a.txt'), 'two\n');
+      git('commit', '-am', 'second');
+
+      const config = { workspaces_dir: ws } as DaemonConfig;
+      const wt = createCloudWorktree(config, repo, 'Move me', first);
+      assert.equal(fs.readFileSync(path.join(wt.cwd, 'a.txt'), 'utf8'), 'one\n');
+      applyWorktreePatch(
+        wt.cwd,
+        'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+local\n' +
+          'diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hi\n',
+      );
+      assert.equal(fs.readFileSync(path.join(wt.cwd, 'a.txt'), 'utf8'), 'local\n');
+      assert.equal(fs.readFileSync(path.join(wt.cwd, 'new.txt'), 'utf8'), 'hi\n');
+      assert.throws(() => applyWorktreePatch(wt.cwd, 'not a patch\n'), /could not be applied/);
+
+      const transcript = [
+        { type: 'session', version: 3, id: 'local', cwd: '/Users/me/app', parentSession: '/Users/me/x.jsonl' },
+        { type: 'message', id: 'm1', parentId: null, message: { role: 'user', content: 'hello' } },
+        { type: 'message', id: 'm2', parentId: 'm1', message: { role: 'assistant', content: [] } },
+      ]
+        .map((entry) => JSON.stringify(entry))
+        .join('\n');
+      const handoff = parseHandoff({
+        transcript_jsonl: transcript,
+        base_commit: first,
+        source_cwd: '/Users/me/app',
+      });
+      assert.ok(handoff);
+      const file = importSessionFile(wt.cwd, { platform: 'macos' }, handoff);
+      const entries = fs
+        .readFileSync(file, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      assert.equal(entries[0].cwd, wt.cwd);
+      assert.notEqual(entries[0].id, 'local');
+      assert.equal(entries[0].parentSession, undefined);
+      // Following parentId from the last entry must reach the first message.
+      const byId = new Map(entries.slice(1).map((e) => [e.id, e]));
+      const chain: string[] = [];
+      for (let e = entries.at(-1); e; e = byId.get(e.parentId)) chain.unshift(e.id);
+      assert.deepEqual(chain.slice(0, 2), ['m1', 'm2']);
+      assert.equal(chain.length, 4);
+      assert.match(entries.at(-1).content, /\/Users\/me\/app/);
+
+      discardCloudWorktree(wt);
+      assert.equal(fs.existsSync(wt.cwd), false);
+      assert.equal(git('branch', '--list', wt.branch!).trim(), '');
+      assert.throws(() => createCloudWorktree(config, repo, 'x', 'f'.repeat(40)), /Push it/);
+      assert.equal(parseHandoff(undefined), null);
+      assert.throws(() => parseHandoff({ transcript_jsonl: transcript, base_commit: '--help' }), /base_commit/);
+      assert.throws(
+        () => importSessionFile(wt.cwd, { platform: 'macos' }, { ...handoff, transcript_jsonl: '{}' }),
+        /session header/,
+      );
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves historical last-event modified_ms for idle live cloud sessions instead of pinning them to now', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pui-daemon-activity-'));
+    try {
+      const oldMs = Date.now() - 3 * 3600 * 1000;
+      const oldDate = new Date(oldMs);
+      const sessionFile = path.join(tmp, 'old-cloud-session.jsonl');
+      fs.writeFileSync(
+        sessionFile,
+        [
+          JSON.stringify({ type: 'session', version: 3, id: 'old-1', timestamp: oldDate.toISOString(), cwd: tmp }),
+          JSON.stringify({
+            type: 'message',
+            id: 'm1',
+            timestamp: oldDate.toISOString(),
+            message: { role: 'user', content: [{ type: 'text', text: 'Earlier cloud prompt' }], timestamp: oldMs },
+          }),
+        ].join('\n') + '\n',
+      );
+      fs.utimesSync(sessionFile, oldDate, oldDate);
+
+      const agent = new LiveAgent(
+        sessionFile,
+        tmp,
+        'Earlier cloud prompt',
+        { platform: 'android', device: 'Phone', created_at: oldMs },
+        'auto',
+        () => {},
+        () => {},
+      );
+      // Hydrating an idle cloud agent must keep its historical last-event timestamp,
+      // not jump to Date.now() and pin it at the top of the session list.
+      assert.ok(
+        Math.abs(agent.lastActivityMs - oldMs) < 2000,
+        `expected lastActivityMs (~${oldMs}) to stay near historical timestamp, got ${agent.lastActivityMs}`,
+      );
+      assert.ok(Date.now() - agent.lastActivityMs > 2 * 3600 * 1000);
+    } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

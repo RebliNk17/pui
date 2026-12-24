@@ -4,8 +4,10 @@ import http from 'node:http';
 import path from 'node:path';
 import { LiveAgent, type NotificationEvent, type SessionDetail } from './agent.ts';
 import {
+  applyWorktreePatch,
   cloneRepoIntoWorkspace,
   createCloudWorktree,
+  discardCloudWorktree,
   getAdminStatus,
   invalidateGithubSshCheck,
   listCatalogProjects,
@@ -37,7 +39,9 @@ import {
   defaultCloudOrigin,
   extractArtifacts,
   forkSessionFile,
+  importSessionFile,
   loadAllMeta,
+  parseHandoff,
   parseSessionFile,
   saveAllMeta,
   scanSavedSessions,
@@ -79,6 +83,9 @@ function constantTimeEq(a: string, b: string): boolean {
   return crypto.timingSafeEqual(ba, bb);
 }
 
+/** A handed-off conversation can carry images and a binary patch. */
+const MAX_HANDOFF_BYTES = 64 * 1024 * 1024;
+
 function readBody(req: http.IncomingMessage, maxBytes = 16 * 1024 * 1024): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -115,6 +122,7 @@ export class PuiDaemonServer {
   readonly tailscaleIp: string | null;
   private meta: Record<string, ChatMeta>;
   private liveAgents = new Map<string, LiveAgent>();
+  private allowedArtifacts = new Set<string>();
   private clients = new Set<WsClient>();
   private revision = 1;
   private server: http.Server;
@@ -195,7 +203,7 @@ export class PuiDaemonServer {
         unread: false,
         has_pending_dialog: Boolean(live && live.dialogs.length > 0),
         model: live?.model || s.model,
-        modified_ms: live ? Math.max(s.modified_ms, Date.now()) : s.modified_ms,
+        modified_ms: live ? Math.max(s.modified_ms, live.lastActivityMs) : s.modified_ms,
         created_ms: s.created_ms,
         origin: m?.origin || live?.origin || s.origin,
         parent_session: m?.parent_session || s.parent_session,
@@ -220,8 +228,8 @@ export class PuiDaemonServer {
         unread: false,
         has_pending_dialog: live.dialogs.length > 0,
         model: live.model,
-        modified_ms: Date.now(),
-        created_ms: live.origin.created_at ?? Date.now(),
+        modified_ms: live.lastActivityMs,
+        created_ms: live.origin.created_at ?? live.lastActivityMs,
         origin: m?.origin || live.origin,
         parent_session: m?.parent_session ?? null,
         pinned: Boolean(m?.pinned),
@@ -229,6 +237,7 @@ export class PuiDaemonServer {
       });
     }
 
+    list.sort((a, b) => b.modified_ms - a.modified_ms);
     return list;
   }
 
@@ -469,6 +478,7 @@ export class PuiDaemonServer {
           projects: this.projects(),
           catalog_projects: listCatalogProjects(this.config.workspaces_dir),
           permission_modes: PERMISSION_MODES,
+          capabilities: ['session_handoff'],
           connected_devices: Array.from(this.clients).map((c) => ({
             id: c.id,
             platform: c.platform,
@@ -672,15 +682,21 @@ export class PuiDaemonServer {
           sendJson(res, 404, { error: 'Session not found.' });
           return;
         }
+        for (const art of detail.artifacts ?? []) {
+          if (art.path && !/^https?:\/\//i.test(art.path)) {
+            this.allowedArtifacts.add(art.path);
+          }
+        }
         sendJson(res, 200, detail);
         return;
       }
 
       if (method === 'POST' && url.pathname === '/v1/sessions') {
-        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as Record<
+        const body = JSON.parse((await readBody(req, MAX_HANDOFF_BYTES)).toString('utf8') || '{}') as Record<
           string,
           unknown
         >;
+        const handoff = parseHandoff(body.handoff);
         let cwd: string | null = null;
         const catalog = listCatalogProjects(this.config.workspaces_dir);
         const catalogMatch =
@@ -718,17 +734,39 @@ export class PuiDaemonServer {
           (typeof body.prompt === 'string' && body.prompt.trim()) ||
           (typeof body.repo_name === 'string' && body.repo_name.trim()) ||
           undefined;
-        const wt = createCloudWorktree(this.config, cwd, labelHint);
+        const wt = createCloudWorktree(this.config, cwd, labelHint, handoff?.base_commit);
         const sessionCwd = wt.cwd;
 
         const origin: SessionOrigin =
           body.origin && typeof body.origin === 'object'
             ? (body.origin as SessionOrigin)
             : { platform: 'android', device: 'Pui Mobile', client: 'pui-mobile', created_at: Date.now() };
-        // Cloud agents always run in Auto mode.
-        const perm = 'auto';
-        const sessionPath = createEmptySessionFile(sessionCwd, origin);
+        const requestedPerm =
+          typeof body.permission_mode === 'string' &&
+          PERMISSION_MODES.some((m) => m.key === body.permission_mode)
+            ? body.permission_mode
+            : 'auto';
+        const perm = requestedPerm;
+        let sessionPath: string;
+        if (handoff) {
+          if (!wt.branch) {
+            sendJson(res, 409, { error: 'The project on the cloud host is not a Git repository.' });
+            return;
+          }
+          try {
+            applyWorktreePatch(sessionCwd, handoff.patch);
+            sessionPath = importSessionFile(sessionCwd, origin, handoff);
+          } catch (err) {
+            discardCloudWorktree(wt);
+            throw err;
+          }
+        } else {
+          sessionPath = createEmptySessionFile(sessionCwd, origin);
+        }
         this.meta[sessionPath] = {
+          ...(handoff && typeof body.title === 'string' && body.title.trim()
+            ? { title: body.title.trim() }
+            : {}),
           origin,
           branch: wt.branch ?? undefined,
           base_branch: wt.baseBranch ?? undefined,
@@ -777,12 +815,20 @@ export class PuiDaemonServer {
         return;
       }
 
-      if (method === 'POST' && url.pathname === '/v1/sessions/send') {
+      if (
+        method === 'POST' &&
+        (url.pathname === '/v1/sessions/send' || url.pathname === '/v1/sessions/message')
+      ) {
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as Record<
           string,
           unknown
         >;
-        const target = typeof body.path === 'string' ? body.path : '';
+        const target =
+          typeof body.path === 'string' && body.path
+            ? body.path
+            : typeof body.session_path === 'string'
+              ? body.session_path
+              : '';
         if (!target) {
           sendJson(res, 400, { error: 'Missing session path.' });
           return;
@@ -959,17 +1005,31 @@ export class PuiDaemonServer {
           body.origin && typeof body.origin === 'object'
             ? (body.origin as SessionOrigin)
             : defaultCloudOrigin();
-        const target = forkSessionFile(source, origin);
-        const sourceTitle = this.meta[source]?.title || parseSessionFile(source, false).title;
+        const parsedSource = parseSessionFile(source, false);
+        const sourceTitle = this.meta[source]?.title || parsedSource.title;
+        const baseRepo =
+          this.meta[source]?.repo_dir || parsedSource.cwd || this.projects()[0] || this.config.workspaces_dir;
+        // Isolate forked cloud sessions in their own worktree & branch instead of sharing the parent tree.
+        const wt = createCloudWorktree(this.config, baseRepo, `${sourceTitle}-fork`);
+        const target = forkSessionFile(source, origin, wt.cwd);
         this.meta[target] = {
           title: `${sourceTitle} (fork)`,
           origin,
           parent_session: source,
+          branch: wt.branch ?? undefined,
+          base_branch: wt.baseBranch ?? undefined,
+          repo_dir: wt.repoDir,
         };
         saveAllMeta(this.meta);
-        this.ensureLiveAgent(target);
+        this.ensureLiveAgent(target, wt.cwd);
         this.broadcastSessions();
-        sendJson(res, 201, { ok: true, path: target });
+        sendJson(res, 201, {
+          ok: true,
+          path: target,
+          cwd: wt.cwd,
+          branch: wt.branch,
+          base_branch: wt.baseBranch,
+        });
         return;
       }
 
@@ -1003,14 +1063,14 @@ export class PuiDaemonServer {
       if (method === 'GET' && url.pathname === '/v1/files/content') {
         const cwd = url.searchParams.get('cwd') || this.projects()[0] || this.config.workspaces_dir;
         const filePath = url.searchParams.get('path') || '';
-        sendJson(res, 200, readFileContent(cwd, filePath, this.projects()));
+        sendJson(res, 200, readFileContent(cwd, filePath, this.projects(), this.allowedArtifacts));
         return;
       }
 
       if (method === 'GET' && url.pathname === '/v1/files/raw') {
         const cwd = url.searchParams.get('cwd') || this.projects()[0] || this.config.workspaces_dir;
         const filePath = url.searchParams.get('path') || '';
-        const resolved = resolveSafeFile(cwd, filePath, this.projects());
+        const resolved = resolveSafeFile(cwd, filePath, this.projects(), this.allowedArtifacts);
         if (!resolved) {
           sendJson(res, 404, { error: 'File not found.' });
           return;

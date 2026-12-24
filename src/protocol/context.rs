@@ -265,6 +265,21 @@ mod tests {
     }
 
     #[test]
+    fn autocompact_token_limit_overrides_the_percentage_and_clears() {
+        let mut state = State {
+            context_window: 1_000_000.0,
+            ..Default::default()
+        };
+        for (limit, expected) in [(json!(400_000), 400_000.0), (json!(null), 850_000.0)] {
+            state.apply(json!({"type":"extension_ui_request","method":"setStatus","statusKey":"pui-compaction",
+                "statusText":json!({"percent":85,"limitTokens":limit,"working":false}).to_string()}));
+            let restored: State =
+                serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+            assert_eq!(crate::context::compact_threshold(&restored), Some(expected));
+        }
+    }
+
+    #[test]
     fn compaction_drops_old_split_and_allows_new_estimate_without_reported_total() {
         let mut state = State {
             session_file: Some("current".into()),

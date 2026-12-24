@@ -151,22 +151,22 @@ fn second_toolbar_button_opens_changes_and_inline_recorded_diff_in_both_themes()
         let mut app = app(&ctx);
         app.prefs.theme = theme;
         frame(&ctx, &mut app, vec![]);
-        let output = frame(&ctx, &mut app, vec![]);
-        // Folder button is the rightmost toolbar action; Changes is immediately left.
-        let folder = output
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                egui::Shape::Path(p) if p.closed && p.points.len() == 6 => {
-                    Some(egui::Rect::from_points(&p.points).center())
-                }
-                _ => None,
-            })
-            .unwrap();
-        click(&ctx, &mut app, folder - egui::vec2(36.0, 0.0));
+        frame(&ctx, &mut app, vec![]);
+        // Open the unified Files & Changes pane via the toolbar icon, then switch to Changes.
+        let folder = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("files-toolbar-button")))
+            .expect("Files & Changes toolbar button")
+            .center();
+        click(&ctx, &mut app, folder);
+        frame(&ctx, &mut app, vec![]);
+        let changes_tab = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("browser-control", "Changes"))))
+            .expect("Changes segment inside unified pane")
+            .center();
+        click(&ctx, &mut app, changes_tab);
         assert!(
-            app.inspector_panel,
-            "Second toolbar action must open Changes"
+            app.files.is_changes_mode(),
+            "Unified Files & Changes pane must switch to Changes mode"
         );
         frame(&ctx, &mut app, vec![]);
         let output = frame(&ctx, &mut app, vec![]);
@@ -251,23 +251,22 @@ fn changes_search_expand_refresh_and_file_panel_switching() {
         .center();
     click(&ctx, &mut app, refresh);
     assert!(app.changes.diffs.is_empty());
-    let output = frame(&ctx, &mut app, vec![]);
-    let folder = output
-        .shapes
-        .iter()
-        .find_map(|s| match &s.shape {
-            egui::Shape::Path(p) if p.closed && p.points.len() == 6 => {
-                Some(egui::Rect::from_points(&p.points).center())
-            }
-            _ => None,
-        })
-        .unwrap();
+    frame(&ctx, &mut app, vec![]);
+    let folder = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("files-toolbar-button")))
+        .expect("Files & Changes toolbar button")
+        .center();
     click(&ctx, &mut app, folder);
     assert!(app.files.is_open());
     assert!(!app.inspector_panel);
-    click(&ctx, &mut app, folder - egui::vec2(36.0, 0.0));
-    assert!(!app.files.is_open());
-    assert!(app.inspector_panel);
+    frame(&ctx, &mut app, vec![]);
+    let changes_tab = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("browser-control", "Changes"))))
+        .expect("Changes segment inside unified pane")
+        .center();
+    click(&ctx, &mut app, changes_tab);
+    assert!(app.files.is_open());
+    assert!(app.files.is_changes_mode());
     app.state.session_file = Some("another-chat".into());
     frame(&ctx, &mut app, vec![]);
     assert!(app.changes.query.is_empty());
