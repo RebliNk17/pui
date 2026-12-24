@@ -173,6 +173,7 @@ fn section_order_roundtrip_has_presentation_only_and_retained_metadata_is_bounde
     draw(&ctx, &mut app, vec![egui::Event::PointerGone], 2.0);
     let mut output = None;
     for time in 3..30 {
+        crate::media::wait_decodes(&ctx);
         output = Some(draw(&ctx, &mut app, vec![], time as f64));
     }
     assert!(app.section_view.drag.is_none());

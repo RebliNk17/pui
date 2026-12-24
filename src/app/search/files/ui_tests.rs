@@ -164,6 +164,7 @@ fn narrow_theme_zoom_error_results_fit_and_settled_frames_keep_projection_and_wo
             let size = Vec2::new(360.0, 560.0);
             for _ in 0..100 {
                 frame(&mut app, size, vec![]);
+                crate::media::wait_decodes(&app.ctx);
             }
             let paths = app.spotlight.files.paths.as_ptr();
             let hits = app.spotlight.hits.as_ptr();

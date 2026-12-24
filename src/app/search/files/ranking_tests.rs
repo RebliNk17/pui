@@ -172,6 +172,7 @@ fn ranked_results_narrow_light_dark_zoom_keep_cached_projection_and_no_worker_ti
             let hits = app.spotlight.hits.as_ptr();
             for _ in 0..100 {
                 frame(&mut app, size, vec![]);
+                crate::media::wait_decodes(&app.ctx);
             }
             let output = frame(&mut app, size, vec![]);
             assert_eq!(paths, app.spotlight.files.paths.as_ptr());

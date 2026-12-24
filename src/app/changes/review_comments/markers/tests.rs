@@ -468,6 +468,7 @@ fn bounded_64_note_projection_and_settled_marker_frames_add_no_source_retention_
     app.state.busy = false;
     let mut output = None;
     for _ in 0..100 {
+        crate::media::wait_decodes(&ctx);
         output = Some(frame(&ctx, &mut app, vec![]));
     }
     assert!(

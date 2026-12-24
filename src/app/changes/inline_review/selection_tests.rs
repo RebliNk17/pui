@@ -151,6 +151,7 @@ fn wrap_limits_and_narrow_light_dark_zoom_keep_unmodified_bounded_navigation() {
             draw(vec![egui::Event::PointerGone]);
             for _ in 0..20 {
                 draw(vec![]);
+                crate::media::wait_decodes(&ctx);
             }
             let output = draw(vec![]);
             assert!(

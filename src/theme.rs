@@ -276,11 +276,12 @@ pub fn allow_motion(ctx: &egui::Context) -> bool {
     if ctx.style().animation_time <= 0.0 {
         return false;
     }
-    #[cfg(target_os = "macos")]
+    // Tests must not depend on the accessibility settings of the machine running them.
+    #[cfg(all(target_os = "macos", not(test)))]
     {
         !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(not(target_os = "macos"), test))]
     {
         true
     }

@@ -885,3 +885,52 @@ fn ranked_and_labelled_models_sort_by_rank_and_match_label_in_search() {
     assert!(filtered.iter().any(|(t, _)| t == "Qwen 3.8 Cache"));
     assert!(!filtered.iter().any(|(t, _)| t == "Qwen 3.8 Preset"));
 }
+
+#[test]
+fn provider_filter_list_stays_above_the_model_picker() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    live(&mut app);
+    app.state.models = ["alpha", "beta"]
+        .iter()
+        .flat_map(|provider| {
+            (0..6).map(move |i| protocol::Model {
+                id: format!("{provider}-{i}"),
+                name: format!("{provider} model {i}"),
+                provider: (*provider).into(),
+                context_window: 1000,
+                input_cost: 1.0,
+                output_cost: 2.0,
+                ..Default::default()
+            })
+        })
+        .collect();
+    app.model_picker_open = true;
+    settle(&ctx, &mut app);
+    let control = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("model-provider-control")))
+        .unwrap();
+    click(&ctx, &mut app, control.center());
+    settle(&ctx, &mut app);
+    assert!(egui::Popup::is_any_open(&ctx), "provider list opens");
+    // Anything that raises the picker's layer (a press inside it, a frame where it was not
+    // visible) used to leave the already-open provider list underneath it.
+    let picker = ctx
+        .read_response(egui::Id::new("model-picker-dropdown"))
+        .unwrap()
+        .layer_id;
+    ctx.move_to_top(picker);
+    let output = settle(&ctx, &mut app);
+    assert!(egui::Popup::is_any_open(&ctx), "provider list is open");
+    let item = texts(&output)
+        .into_iter()
+        .filter(|(s, _)| s == "beta")
+        .map(|(_, r)| r.center())
+        .next()
+        .expect("provider list item painted");
+    let top = ctx.layer_id_at(item).unwrap();
+    assert_ne!(
+        top, picker,
+        "provider list must be drawn above the model picker"
+    );
+}
