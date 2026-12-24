@@ -557,6 +557,33 @@ fn fetch(url: &str) -> Status {
         },
     }
 }
+/// Checks that still count. GitHub keeps earlier runs of a re-run check in the rollup, so an
+/// old failure would otherwise outlive the run that fixed it.
+///
+/// A run is replaced only by one of the same workflow and name that started after it ended.
+/// Overlapping runs (for example push and pull_request) are separate results and both count.
+pub fn current_checks(rollup: &[Value]) -> Vec<&Value> {
+    let text = |check: &Value, key: &str| check[key].as_str().unwrap_or_default().to_owned();
+    let replaced = |old: &Value| {
+        let (name, started) = (text(old, "name"), text(old, "startedAt"));
+        let ended = text(old, "completedAt");
+        if name.is_empty() || started.is_empty() || ended.is_empty() || old["status"] != "COMPLETED"
+        {
+            return false;
+        }
+        let cancelled = old["conclusion"] == "CANCELLED";
+        rollup.iter().any(|new| {
+            let start = text(new, "startedAt");
+            // GitHub's UTC timestamps sort as text. A newer run may cancel the older one.
+            start > started
+                && (start >= ended || cancelled)
+                && text(new, "name") == name
+                && new["workflowName"] == old["workflowName"]
+        })
+    };
+    rollup.iter().filter(|check| !replaced(check)).collect()
+}
+
 fn from_json(raw: &Value) -> Status {
     let state = if raw["mergedAt"].is_string() || raw["state"] == "MERGED" {
         "Merged"
@@ -570,6 +597,7 @@ fn from_json(raw: &Value) -> Status {
     let checks = raw["statusCheckRollup"]
         .as_array()
         .map(|checks| {
+            let checks = current_checks(checks);
             if checks.is_empty() {
                 "No checks"
             } else if checks.iter().any(|c| {

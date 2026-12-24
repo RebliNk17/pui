@@ -35,6 +35,7 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Fixed
 
+- A pull request no longer stays on "CI failed" after a failed check is run again and passes.
 - Typing your own answer to a design question no longer reads as approval: agents are told to show the updated design and wait before changing files.
 - The usage popup no longer scrolls when the window has room for all of it.
 - Finished background helpers and Factory workers no longer appear as chats after a restart, and leftover ones are removed.

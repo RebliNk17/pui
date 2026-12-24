@@ -329,6 +329,71 @@ fn merged_does_not_imply_checks_passed_and_mixed_jobs_keep_refreshing() {
 }
 
 #[test]
+fn only_the_latest_run_of_a_rerun_check_decides_the_result() {
+    let run = |workflow: &str, status: &str, conclusion: &str, start: &str, end: &str| {
+        serde_json::json!({
+            "__typename": "CheckRun", "name": "rules", "workflowName": workflow,
+            "status": status, "conclusion": conclusion, "startedAt": start, "completedAt": end
+        })
+    };
+    let checks = |runs: &[&serde_json::Value]| {
+        from_json(&serde_json::json!({"state": "OPEN", "statusCheckRollup": runs})).checks
+    };
+    let failed = run(
+        "A",
+        "COMPLETED",
+        "FAILURE",
+        "2026-12-23T21:38:55Z",
+        "2026-12-23T21:39:00Z",
+    );
+    let passed = run(
+        "A",
+        "COMPLETED",
+        "SUCCESS",
+        "2026-12-24T08:56:28Z",
+        "2026-12-24T08:56:34Z",
+    );
+    assert_eq!(checks(&[&failed, &passed]), "Checks passed");
+    assert_eq!(checks(&[&passed, &failed]), "Checks passed", "any order");
+    // The newest result wins in both directions.
+    let broke = run(
+        "A",
+        "COMPLETED",
+        "FAILURE",
+        "2026-12-24T09:00:00Z",
+        "2026-12-24T09:00:05Z",
+    );
+    assert_eq!(checks(&[&failed, &passed, &broke]), "Checks failed");
+    // The same job name in another workflow is another check.
+    let other = run(
+        "B",
+        "COMPLETED",
+        "SUCCESS",
+        "2026-12-24T08:56:28Z",
+        "2026-12-24T08:56:34Z",
+    );
+    assert_eq!(checks(&[&failed, &other]), "Checks failed");
+    // A queued rerun has placeholder times and must not be dropped.
+    let queued = run(
+        "A",
+        "QUEUED",
+        "",
+        "0001-01-01T00:00:00Z",
+        "0001-01-01T00:00:00Z",
+    );
+    assert_eq!(checks(&[&passed, &queued]), "Checks running");
+    // A run cancelled by its replacement may end just after the replacement starts.
+    let cancelled = run(
+        "A",
+        "COMPLETED",
+        "CANCELLED",
+        "2026-12-24T08:56:00Z",
+        "2026-12-24T08:56:30Z",
+    );
+    assert_eq!(checks(&[&cancelled, &passed]), "Checks passed");
+}
+
+#[test]
 fn polling_is_bounded_deduplicated_and_prioritizes_unseen_then_oldest() {
     let links: Vec<_> = (1..=9).map(|number| pull("a/b", number)).collect();
     let mut cache = Cache::default();

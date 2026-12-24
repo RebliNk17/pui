@@ -655,8 +655,8 @@ pub fn parse_pr_detail_json(raw: &Value, fallback: Option<&crate::pulls::Pull>) 
         raw["statusCheckRollup"]
             .as_array()
             .map(|items| {
-                items
-                    .iter()
+                crate::pulls::current_checks(items)
+                    .into_iter()
                     .map(|c| {
                         let name = c["name"]
                             .as_str()
@@ -3787,6 +3787,31 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[test]
+    fn a_rerun_that_passed_clears_the_failure_but_overlapping_runs_both_count() {
+        let mut raw = sample_pr_json();
+        let run = |start: &str, end: &str, conclusion: &str| {
+            json!({
+                "name": "branch-rules", "workflowName": "Branch", "status": "COMPLETED",
+                "startedAt": start, "completedAt": end, "conclusion": conclusion
+            })
+        };
+        let failed = run("2026-12-23T21:38:55Z", "2026-12-23T21:39:00Z", "FAILURE");
+        let later = run("2026-12-24T08:56:28Z", "2026-12-24T08:56:34Z", "SUCCESS");
+        raw["mergeable"] = json!("MERGEABLE");
+        raw["mergeStateStatus"] = json!("CLEAN");
+        raw["reviewDecision"] = json!("APPROVED");
+        raw["statusCheckRollup"] = json!([failed, later]);
+        let detail = parse_pr_detail_json(&raw, None);
+        assert_eq!(detail.check_counts(), (1, 0, 0));
+        assert!(detail.ready_for_strict_auto_merge());
+        let overlapping = run("2026-12-23T21:38:57Z", "2026-12-23T21:39:10Z", "SUCCESS");
+        raw["statusCheckRollup"] = json!([failed, overlapping]);
+        let detail = parse_pr_detail_json(&raw, None);
+        assert_eq!(detail.check_counts(), (1, 1, 0));
+        assert!(!detail.ready_for_strict_auto_merge());
     }
 
     #[test]
