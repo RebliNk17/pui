@@ -2,9 +2,11 @@
 
 ## Behavior
 
-- The latest settled assistant error has a right-aligned **Continue** button. Long error text wraps to its left.
-- Clicking sends an explicit follow-up through the existing permission-controlled prompt/delivery path in the same session, asking the agent to continue from retained context/completed work rather than restart.
-- The draft, attachments, recorded changes and canonical conversation are not replaced or rewound. This is a contextual follow-up, not replay of failed tools or restoration of an exact provider execution checkpoint.
+- The latest settled assistant error has a right-aligned **Retry** button (formerly **Continue**). Long error text wraps to its left.
+- Clicking runs `/pui-retry`, which sends the failed request again. No user message is added. Pi can only start a run from a message, so `scripts/retry.ts` stores a hidden marker and leaves it, and the failed response, out of every request. `tests/retry.test.mjs` checks against real Pi that the retried request body is identical.
+- Completed tool work stays in the request, so the agent carries on from there. Output from the failed response itself is not sent back.
+- A chat whose adapter does not list `/pui-retry` (for example an older cloud host) still sends the previous follow-up message.
+- The draft, attachments, recorded changes and canonical conversation are not replaced or rewound. This does not replay failed tools or restoration of an exact provider execution checkpoint.
 - Automatic retries/running turns hide the action. Connection, adapter, approval, history, pending-delivery and queued-message guards disable it; dispatch revalidates the latest error and message index. Pending delivery prevents double sends.
 - Historical errors do not offer continuation after a newer request. Shared-window mirrors use the existing disabled history-action guard; continuation must be requested in the owning connected chat.
 

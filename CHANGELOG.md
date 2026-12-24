@@ -18,6 +18,7 @@ Git tags (`vX.Y.Z`). Only the selected version's section is published to GitLab.
 
 ### Changed
 
+- **Retry** replaces **Continue** after a chat error. It sends the failed request again instead of adding a message you did not write.
 - **Fewer notices:** Pui no longer pops up a message for something already visible on screen, such as an edited prompt, a deleted chat or a started Factory task. Errors still appear.
 - **Settings search** has a magnifier and centered text.
 - Session details cards open with an icon instead of a "View" or "Open" button.

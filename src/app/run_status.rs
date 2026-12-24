@@ -66,6 +66,25 @@ impl Pui {
         {
             return;
         }
+        // Send the failed request again, without adding a message the user did not write.
+        if self.state.commands.iter().any(|c| c.name == "pui-retry") {
+            let sent = self
+                .client
+                .as_mut()
+                .map(|client| client.enqueue(json!({"type":"prompt","message":"/pui-retry"})));
+            match sent {
+                Some(Ok(_)) => {
+                    self.undo_rewind = None;
+                    self.agent_user_turn();
+                    self.state.pending = true;
+                    self.state.error = None;
+                }
+                Some(Err(error)) => self.state.error = Some(error),
+                None => {}
+            }
+            return;
+        }
+        // A cloud host may still run an older adapter, which would treat the command as text.
         self.deliver_message(
             WaitingMessage {
                 text: "Continue from where you stopped before the error. Use the existing conversation and completed work; do not restart the task or repeat completed actions.".into(),

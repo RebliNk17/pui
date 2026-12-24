@@ -16,6 +16,7 @@ import { installWorkflows, WORKFLOW_GUIDANCE } from "./workflows.ts";
 import { installAntigravity } from "./antigravity.ts";
 import { installAccounts } from "./accounts.ts";
 import { installModelFallback } from "./model-fallback.ts";
+import { installRetry } from "./retry.ts";
 import { installShellEnv } from "./shellenv.ts";
 
 export const AGENT_GUIDANCE = `Pui has two subagent types plus background shell commands — choose the right one:
@@ -61,6 +62,7 @@ export default function puiExtension(pi: any) {
   installTitles(pi);
   installAntigravity(pi);
   installModelFallback(pi);
+  installRetry(pi);
   const shellEnv = installShellEnv(pi, undefined, { settings: initial });
   pi.registerCommand("pui-settings", {
     description: "Apply native Pui permission and compaction settings",
