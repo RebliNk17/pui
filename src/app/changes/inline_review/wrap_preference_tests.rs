@@ -52,6 +52,7 @@ fn real_embedded_wrap_remembers_new_files_but_large_document_cannot_erase_prefer
     app.state.busy = false;
     let mut last = None;
     for _ in 0..100 {
+        crate::media::wait_decodes(&ctx);
         last = Some(frame(&ctx, &mut app, vec![]));
     }
     assert!(

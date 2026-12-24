@@ -491,6 +491,7 @@ fn deletion_resource_cost_and_settled_surface_are_bounded() {
     draw(vec![egui::Event::PointerGone]);
     for _ in 0..25 {
         draw(vec![]);
+        crate::media::wait_decodes(&ctx);
     }
     let output = draw(vec![]);
     assert!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay > Duration::from_secs(1));

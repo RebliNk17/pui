@@ -492,6 +492,7 @@ fn editing_payload_and_settled_frame_add_no_idle_work() {
     draw(vec![egui::Event::PointerGone]);
     for _ in 0..20 {
         draw(vec![]);
+        crate::media::wait_decodes(&ctx);
     }
     let out = draw(vec![]);
     assert!(

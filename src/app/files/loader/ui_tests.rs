@@ -89,6 +89,7 @@ fn queue_overflow_error_keeps_approval_draft_run_and_retry_needs_explicit_refres
             };
             for _ in 0..50 {
                 draw();
+                crate::media::wait_decodes(&ctx);
             }
             let output = draw();
             let (clip, text) = output

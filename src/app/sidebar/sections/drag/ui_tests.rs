@@ -171,19 +171,20 @@ fn section_order_roundtrip_has_presentation_only_and_retained_metadata_is_bounde
         draw(&ctx, &mut app, vec![], 1.0);
     }
     draw(&ctx, &mut app, vec![egui::Event::PointerGone], 2.0);
-    let mut immediate = 0;
+    let mut output = None;
     for time in 3..30 {
-        let output = draw(&ctx, &mut app, vec![], time as f64);
-        let root = &output.viewport_output[&egui::ViewportId::ROOT];
-        immediate += usize::from(root.repaint_delay.is_zero());
+        crate::media::wait_decodes(&ctx);
+        output = Some(draw(&ctx, &mut app, vec![], time as f64));
     }
     assert!(app.section_view.drag.is_none());
     assert!(app.section_view.drag_controls.capacity() <= LIMIT * 2);
     assert!(app.workspace_rx.is_none() && app.diff_rx.is_none());
     // Existing demo content/caret deadlines are not a zero-idle comparator.
-    // Background workers may wake any single frame, so count instead of checking
-    // the last one: a repaint loop would ask for an immediate redraw on all 27.
-    assert!(immediate <= 5, "{immediate} of 27 frames");
+    assert!(
+        !output.unwrap().viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero()
+    );
     let mut items = (0..LIMIT)
         .map(|index| Section::new(format!("Section {index}")))
         .collect::<Vec<_>>();
