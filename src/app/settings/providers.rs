@@ -3125,7 +3125,10 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                model.endpoint_config("openai-completions").get("compat").is_none(),
+                model
+                    .endpoint_config("openai-completions")
+                    .get("compat")
+                    .is_none(),
                 "did not expect compat for non-Claude model {id}"
             );
         }
@@ -3169,7 +3172,10 @@ mod tests {
                 "maxTokensField": "max_tokens",
             })
         );
-        assert_eq!(entry["models"][1]["compat"], json!({ "supportsStore": false }));
+        assert_eq!(
+            entry["models"][1]["compat"],
+            json!({ "supportsStore": false })
+        );
     }
 
     #[test]

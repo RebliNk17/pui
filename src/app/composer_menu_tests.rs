@@ -123,6 +123,9 @@ fn settings_stay_on_one_row_and_location_needs_a_connected_host() {
                 app.state.thinking = "high".into();
                 app.workspace.is_git = true;
                 app.workspace.branch = "master".into();
+                // The chip shows the folder name; pin it so the checkout's own
+                // name does not decide which labels fit.
+                app.prefs.cwd = "/tmp/example-project".into();
                 app.prefs.remote.cloud_host = connected.then(Default::default);
                 let size = egui::vec2(width, 600.0);
                 frame(&ctx, &mut app, size, vec![]);
